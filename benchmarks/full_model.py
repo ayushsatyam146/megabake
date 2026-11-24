@@ -183,11 +183,16 @@ def _measure(name: str, build, call, args) -> dict:
         # add ~15 ms to one call.
         gc.collect()
         torch.cuda.synchronize()
+        # The window nsys/ncu capture with --capture-range=cudaProfilerApi /
+        # --profile-from-start off; a no-op without a profiler attached.
+        torch.cuda.profiler.start()
         started = time.perf_counter()
-        for _ in range(args.samples):
-            call(function, next(index))
+        with torch.cuda.nvtx.range(name):
+            for _ in range(args.samples):
+                call(function, next(index))
         torch.cuda.synchronize()
         pipelined = (time.perf_counter() - started) * 1e6 / args.samples
+        torch.cuda.profiler.stop()
         trace = kernel_trace(lambda: call(function, next(index)), args.out / "traces" / f"{name}.json")
         entry = {
             "setup_s": setup,

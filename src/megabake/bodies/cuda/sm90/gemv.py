@@ -159,7 +159,12 @@ def _post_code(program: TensorProgram) -> str:
     return _cast_expression(value, program.store.dtype).code
 
 
-def emit_gemv_body(program: TensorProgram, config: BodyConfig) -> GeneratedGemvBody:
+def emit_gemv_body(program: TensorProgram, config: BodyConfig, wait_block: int = 0) -> GeneratedGemvBody:
+    """``wait_block``: a counted GEMV (schedule._count_gemm_inputs). Its
+    activation's K elements come in blocks of that size, each block ready once
+    its producer counter is nonzero; the body issues a K step's weight loads,
+    then waits for the blocks that step reads, then loads the activation. The
+    ``epilogue`` argument is then (counters, mode, base); mode 2 waits."""
     threads = config.participants.participating_threads
     rows = config.tiles.cta_shape[1]
     warps = threads // 32
@@ -191,7 +196,9 @@ def emit_gemv_body(program: TensorProgram, config: BodyConfig) -> GeneratedGemvB
     ]
     lines += [f"        acc_{r} = cutlass.Float32(0.0)" for r in range(rows)]
     lines.append(f"        for base in cutlass.range(0, {vectors}, {threads * unroll}):")
-    for u in range(unroll):
+    if wait_block:
+        lines += _counted_step(rows, unroll, threads, vectors, row_stride, wait_block, vector)
+    for u in range(0 if wait_block else unroll):
         lines.append(f"            j_{u} = base + {u * threads} + thread")
         lines.append(f"            if j_{u} < {vectors}:")
         lines.append(f"                x_{u} = {vector('x_base', f'j_{u} * 8')}")
@@ -224,6 +231,7 @@ def emit_gemv_body(program: TensorProgram, config: BodyConfig) -> GeneratedGemvB
     lines.append("                cute.make_tensor(output.iterator + o1, cute.make_layout(1))[0] = stored")
     lines.append("        cute.arch.sync_threads()")
     body = "\n".join(lines)
+    counted_unpack = "    counters, wait_mode, wait_base = epilogue\n" if wait_block else ""
 
     source = f'''import cutlass
 import cutlass.cute as cute
@@ -244,7 +252,7 @@ def run(
     w_base = tensor_bindings[{w_index}].iterator
     lane = thread % 32
     warp = thread // 32
-    for tile in cutlass.range(block, {tiles}, workers):
+{counted_unpack}    for tile in cutlass.range(block, {tiles}, workers):
         n0 = cutlass.Int32(tile) * {rows}
 {body}
 '''
@@ -254,6 +262,44 @@ def run(
         tile_count=tiles,
         scratch_elements=warps * rows,
     )
+
+
+def _counted_step(
+    rows: int, unroll: int, threads: int, vectors: int, row_stride: int, block: int, vector
+) -> list[str]:
+    """One K step of a counted GEMV: weight loads (clamped to the last vector
+    so every lane loads), then a warp-uniform wait on the counters of the
+    activation blocks this lane's vectors read (each lane acquires its own
+    block's counter), then the activation and the products."""
+    lines = []
+    for u in range(unroll):
+        lines.append(f"            j_{u} = base + {u * threads} + thread")
+        lines.append(f"            c_{u} = j_{u}")
+        lines.append(f"            if c_{u} >= {vectors}:\n                c_{u} = cutlass.Int32({vectors - 1})")
+        for r in range(rows):
+            lines.append(
+                f"            w_{u}_{r} = "
+                + vector("w_base", f"cutlass.Int64(row_{r}) * {row_stride} + cutlass.Int64(c_{u}) * 8")
+            )
+    lines.append("            if wait_mode == 2:")
+    for u in range(unroll):
+        counter = f"counters.iterator + wait_base + c_{u} * 8 // {block}"
+        lines.append(
+            f"                seen_{u} = cute.arch.load({counter}, cutlass.Int32, sem=\"acquire\", scope=\"gpu\")"
+        )
+        lines.append(f"                while cute.arch.vote_any_sync(seen_{u} < cutlass.Int32(1)):")
+        lines.append(
+            f"                    seen_{u} = cute.arch.load({counter}, cutlass.Int32, sem=\"acquire\", scope=\"gpu\")"
+        )
+    for u in range(unroll):
+        lines.append(f"            if j_{u} < {vectors}:")
+        lines.append(f"                x_{u} = {vector('x_base', f'j_{u} * 8')}")
+        for r in range(rows):
+            lines.append(
+                f"                acc_{r} = acc_{r} + "
+                f"(x_{u} * w_{u}_{r}).reduce(cute.ReductionOp.ADD, cutlass.Float32(0.0), 0)"
+            )
+    return lines
 
 
 def gemv_config(
@@ -338,9 +384,10 @@ class GemvBodyProvider:
         *,
         defer_length_publish: bool = False,
         workers: int | None = None,
+        wait_block: int = 0,
     ) -> GeneratedGemvBody:
         del defer_length_publish, workers
-        return emit_gemv_body(program, config)
+        return emit_gemv_body(program, config, wait_block)
 
     def widen(self, program: TensorProgram, config: BodyConfig, threads: int) -> BodyConfig:
         warps = threads // 32

@@ -111,11 +111,16 @@ class AttentionBodyProvider:
         *,
         defer_length_publish: bool = False,
         workers: int | None = None,
+        publish_heads: bool = False,
     ) -> GeneratedAttentionBody:
         if config.name == linear_attention.BODY_NAME:
             return linear_attention.emit(program, config)
         return emit_attention_body(
-            program, config, defer_length_publish=defer_length_publish, workers=workers
+            program,
+            config,
+            defer_length_publish=defer_length_publish,
+            workers=workers,
+            publish_heads=publish_heads,
         )
 
     def widen(self, program: Any, config: BodyConfig, threads: int) -> BodyConfig:
@@ -539,8 +544,14 @@ def emit_attention_body(
     *,
     defer_length_publish: bool = False,
     workers: int | None = None,
+    publish_heads: bool = False,
 ) -> GeneratedAttentionBody:
     """Emit an attention device body.
+
+    With ``publish_heads`` the split-context decode body publishes one
+    counter per query head once that head's output is final, for a counted
+    consumer in its interval (schedule._count_gemm_inputs); its epilogue
+    argument then carries the counters' base as a fifth element.
 
     With ``defer_length_publish`` the stateful decode body leaves the KV
     valid-length increment to the enclosing kernel, which must perform it after
@@ -599,8 +610,10 @@ def emit_attention_body(
                 program, loads, batch, query_heads // group_size, group_size, head_dim,
                 kv_length, scale, threads, workers, config.scratch.size_bytes,
                 prologues, decode_window(attention), attention.softcap,
-                decode_rates_of(config),
+                decode_rates_of(config), publish_heads,
             )
+        if publish_heads:
+            raise UnsupportedAttentionBody("only split-context decode publishes head counters")
         if attention.mask.window_offsets is not None or attention.softcap:
             raise UnsupportedAttentionBody(
                 "sliding windows and soft caps need the split-context decode body"
@@ -1289,6 +1302,7 @@ def _split_decode_attention_body(
     window: int = 0,
     softcap: float = 0.0,
     rates: DecodeRates | None = None,
+    publish_heads: bool = False,
 ) -> GeneratedAttentionBody:
     """One-token decode with each row's visible keys split into chunks that
     run on different CTAs (flash decoding), keeping the captured rounding
@@ -1315,7 +1329,7 @@ def _split_decode_attention_body(
             _decode_variant(
                 program, loads, batch, kv_heads, group_size, head_dim, kv_length, scale,
                 threads, workers, scratch_bytes, prologues or {}, heads, stamp_base,
-                window, softcap, rates,
+                window, softcap, rates, publish_heads,
             )
             for heads in dict.fromkeys((1, packed))
         ]
@@ -1356,7 +1370,7 @@ def run(
     block, _, _ = cute.arch.block_idx()
     thread, _, _ = cute.arch.thread_idx()
     workers, _, _ = cute.arch.grid_dim()
-    floats, counters, float_base, counter_base = epilogue
+    floats, counters, float_base, counter_base{", publish_base" if publish_heads else ""} = epilogue
     current_length = tensor_bindings[{length_index}][0].to(cutlass.Int32)
     trap_if(current_length < 0 or current_length + cutlass.Int32(1) > cutlass.Int32({kv_length}))
     keys = current_length + cutlass.Int32(1)
@@ -1393,6 +1407,7 @@ def _decode_variant(
     window: int = 0,
     softcap: float = 0.0,
     rates: DecodeRates | None = None,
+    publish_heads: bool = False,
 ) -> _DecodeVariant:
     """The item loop of split-context decode with ``heads_per_item`` query
     heads of one KV group per row, so each cached key and value row is read
@@ -1860,6 +1875,30 @@ def _decode_variant(
         )
     # The new key's score (thread 0) uses the whole query row.
     new_key_query = hoisted_query if vector_keys else ""
+    # A counted consumer (schedule._count_gemm_inputs) waits on one counter
+    # per query head. The row's output is final once its single chunk or the
+    # merging last chunk has stored it and passed the CTA barrier after the
+    # stores, so thread 0's release is cumulative over every thread's store.
+    publish = (
+        "            if publish_base != cutlass.Int32(0):\n"
+        "                if thread == 0:\n"
+        "                    final = cutlass.Int32(1)\n"
+        "                    if in_use > cutlass.Int32(1):\n"
+        "                        if scratch[0] == cutlass.Float32(0.0):\n"
+        "                            final = cutlass.Int32(0)\n"
+        "                    if final == cutlass.Int32(1):\n"
+        f"                        for g in cutlass.range_constexpr({groups}):\n"
+        "                            cute.arch.red(\n"
+        f"                                counters.iterator + publish_base + b * {query_heads} + head_base + g,\n"
+        "                                cutlass.Int32(1),\n"
+        '                                op="add",\n'
+        '                                dtype="s32",\n'
+        '                                sem="release",\n'
+        '                                scope="gpu",\n'
+        "                            )\n"
+        if publish_heads
+        else ""
+    )
     block = f'''{choose_in_use}    chunk_keys = (visible + in_use - cutlass.Int32(1)) // in_use
     # Only the chunks in use are items, row-major so a row's items are
     # consecutive (see the deadlock note above).
@@ -1961,7 +2000,7 @@ def _decode_variant(
                                 scope="gpu",
                             )
                 cute.arch.sync_threads()
-{stamp(8)}            # Keys before current_length come from the cache and the new key
+{stamp(8)}{publish}            # Keys before current_length come from the cache and the new key
             # from new_k, so appending here cannot race with readers.
             if chunk == 0 and row % {tiles} == 0:
                 if warp == 0:

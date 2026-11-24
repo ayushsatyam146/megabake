@@ -82,3 +82,19 @@ def test_gemv_source_parses_and_covers_every_column(k):
     assert generated.tile_count * 16 >= 2048 > (generated.tile_count - 1) * 16
     assert generated.scratch_elements == (256 // 32) * 16
     assert "def run(" in generated.source and "warp_reduction_sum" in generated.source
+
+
+@pytest.mark.parametrize("k", [2048, 8192])
+def test_counted_gemv_loads_weights_before_waiting_on_its_blocks(k):
+    program = _program(1, 2048, k)
+    source = emit_gemv_body(program, gemv_config(_region(program), program, 132), wait_block=64).source
+    ast.parse(source)
+    assert "counters, wait_mode, wait_base = epilogue" in source
+    lines = source.splitlines()
+    weights = next(i for i, line in enumerate(lines) if "w_0_0 =" in line)
+    wait = next(i for i, line in enumerate(lines) if "if wait_mode == 2:" in line)
+    activation = next(i for i, line in enumerate(lines) if "x_0 =" in line)
+    assert weights < wait < activation
+    assert "wait_base + c_0 * 8 // 64" in source
+    # Without a wait block the body is the plain GEMV.
+    assert "wait_mode" not in emit_gemv_body(program, gemv_config(_region(program), program, 132)).source

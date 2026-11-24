@@ -374,8 +374,10 @@ def make_phase_schedule(
             )
         )
 
-    if counted_gemm_enabled() and _ring_possible(phases):
-        phases = _count_gemm_inputs(phases, dependencies, selected_by_region)
+    if counted_gemm_enabled() or counted_gemv_enabled():
+        phases = _count_gemm_inputs(
+            phases, dependencies, selected_by_region, ring=_ring_possible(phases)
+        )
     return PhaseSchedule(
         tuple(phases),
         worker_count,
@@ -392,6 +394,16 @@ def counted_gemm_enabled() -> bool:
     import os
 
     return os.environ.get("MEGABAKE_COUNTED_GEMM", "1") == "1"
+
+
+def counted_gemv_enabled() -> bool:
+    """A decode GEMV whose activation is exactly one producer's output (a
+    GEMM or decode attention) joins the producer's interval and waits per K
+    block on the producer's tile or head counters (MEGABAKE_COUNTED_GEMV=0:
+    a grid barrier as before)."""
+    import os
+
+    return os.environ.get("MEGABAKE_COUNTED_GEMV", "1") == "1"
 
 
 def _ring_possible(phases: list[ScheduledPhase]) -> bool:
@@ -411,15 +423,26 @@ def _ring_possible(phases: list[ScheduledPhase]) -> bool:
 
 
 def _count_gemm_inputs(
-    phases: list[ScheduledPhase], dependencies: DependencyPlan, selected_by_region
+    phases: list[ScheduledPhase],
+    dependencies: DependencyPlan,
+    selected_by_region,
+    *,
+    ring: bool = True,
 ) -> list[ScheduledPhase]:
-    """Drop the grid barrier in front of a GEMM whose prerequisites in the
-    previous interval are one unsplit GEMM producing its whole activation
-    (_counted_gemm_consumer); the consumer then waits on the producer's tile
-    counters, K tile by K tile, and overlaps the producer's last tiles.
+    """Drop the grid barrier in front of a decode contraction whose only
+    prerequisite in the previous interval produces its whole activation
+    (_counted_source); the consumer then waits on the producer's counters,
+    K block by K block, and overlaps the producer's last tiles.
 
-    Measured on Llama-3.2-1B decode (2026-11-19, 60 SMs): gate.up -> down,
-    1,529 -> 1,454 us. Doing the same for decode attention after q/k/v
+    Consumers: a swapAB GEMM, which waits in the ring's B loader (``ring``),
+    and a GEMV, which waits in its own K loop. Producers: an unsplit swapAB
+    GEMM (a counter per 64 output columns) and, for GEMVs, split-context
+    decode attention (a counter per query head).
+
+    Measured on Llama-3.2-1B decode (2026-11-19, 60 SMs): gate.up -> down as
+    GEMMs, 1,529 -> 1,454 us. As GEMVs on a 132-SM H200 (2026-11-23, Nsight
+    Systems kernel time, attention -> o and gate.up -> down counted): 1,079
+    -> 1,058 us at 16 cached tokens, 1,194 -> 1,180 us at 4,000. Doing the same for decode attention after q/k/v
     (waiting on its heads' tiles) was 1,564 us and was removed. The memory
     planner releases storage at the barrier that closes its last use, so the
     merged interval keeps every buffer it touches distinct."""
@@ -427,7 +450,8 @@ def _count_gemm_inputs(
     for index, phase in enumerate(phases):
         if index == 0 or phases[index - 1].barrier is None:
             continue
-        if not _counted_gemm_consumer(phase, dependencies, selected_by_region):
+        producer_region = _counted_source(phase, dependencies, selected_by_region, ring)
+        if producer_region is None:
             continue
         # The interval that ends at index - 1 began after the barrier before it.
         start = max(
@@ -436,21 +460,28 @@ def _count_gemm_inputs(
         )
         interval = {item.region_id: item for item in phases[start:index]}
         needed = dependencies.prerequisites_for(phase.region_id) & set(interval)
-        if len(needed) == 1 and _counted_producer(interval[next(iter(needed))]):
+        if needed == {producer_region} and not interval[producer_region].recompute:
             phases[index - 1] = replace(phases[index - 1], barrier=None)
-            phases[index] = replace(phase, counted=tuple(needed))
+            phases[index] = replace(phase, counted=(producer_region,))
     return phases
 
 
-def _counted_gemm_consumer(phase: ScheduledPhase, dependencies, selected_by_region) -> bool:
-    """An unsplit swapAB GEMM with one token row whose activation (CUTLASS B,
-    the program's first load) is one GEMM's whole output, its K tile k that
-    GEMM's output tile k."""
-    if selected_by_region is None or not _counted_producer(phase):
-        return False
+def _counted_source(
+    phase: ScheduledPhase, dependencies, selected_by_region, ring: bool
+) -> str | None:
+    """The region whose counters ``phase`` can wait on instead of a barrier:
+    the single producer of its activation (the program's first load), whose
+    output is exactly the K extent the consumer reduces over."""
+    if selected_by_region is None or phase.recompute:
+        return None
+    if phase.body.provider == "g0_range":
+        if not (counted_gemm_enabled() and ring and _counted_producer(phase)):
+            return None
+    elif phase.body.provider != "gemv" or not counted_gemv_enabled():
+        return None
     program = selected_by_region[phase.region_id].program
     if program.store.shape[0] != 1:
-        return False
+        return None
     activation = program.loads[0].value_id
     sources = [
         dependency
@@ -458,24 +489,70 @@ def _counted_gemm_consumer(phase: ScheduledPhase, dependencies, selected_by_regi
         if dependency.consumer_region_id == phase.region_id and dependency.value_id == activation
     ]
     if len(sources) != 1:
-        return False
+        return None
     producer = selected_by_region.get(sources[0].producer_region_id)
-    if producer is None or producer.body.provider != "g0_range":
-        return False
+    if producer is None:
+        return None
     reduction = next(
         domain.size for domain in program.iteration_domains if domain.axis in program.reduction_axes
     )
-    return tuple(producer.program.store.shape) == (1, reduction)
+    if producer.body.provider == "g0_range":
+        if not _counted_producer_body(producer.body):
+            return None
+        if tuple(producer.program.store.shape) != (1, reduction):
+            return None
+    elif phase.body.provider == "gemv" and counted_attention_producer(producer):
+        if _numel(producer.program.store.shape) != reduction:
+            return None
+    else:
+        return None
+    return sources[0].producer_region_id
+
+
+def counter_block(producer) -> int:
+    """Consumer K elements one producer counter covers: a GEMM output tile
+    (64 columns) or one attention head (head_dim)."""
+    if producer.body.provider == "g0_range":
+        return 64
+    return producer.program.store.shape[-1]
+
+
+def counted_attention_producer(producer) -> bool:
+    """Split-context decode attention with a contiguous row-major output,
+    which publishes a counter per query head once its row is final."""
+    from .bodies.cuda.sm90.attention import split_decode_head_dim
+
+    store = producer.program.store
+    shape = tuple(store.shape)
+    return (
+        producer.body.provider == "attention"
+        and producer.body.name == "attention_stateful_decode_rows"
+        and bool(producer.program.state_accesses)
+        and len(shape) == 3
+        and split_decode_head_dim(shape[-1])
+        and tuple(store.strides) == (shape[1] * shape[2], shape[2], 1)
+    )
+
+
+def _numel(shape) -> int:
+    count = 1
+    for size in shape:
+        count *= size
+    return count
 
 
 def _counted_producer(phase: ScheduledPhase) -> bool:
+    return _counted_producer_body(phase.body) and not phase.recompute
+
+
+def _counted_producer_body(body: BodyConfig) -> bool:
+    """An unsplit swapAB GEMM, which publishes a counter per output tile."""
     import re
 
     return (
-        phase.body.provider == "g0_range"
-        and phase.body.name.startswith("g0_range_swapab_")
-        and re.search(r"_k\d+(?=_|$)", phase.body.name) is None
-        and not phase.recompute
+        body.provider == "g0_range"
+        and body.name.startswith("g0_range_swapab_")
+        and re.search(r"_k\d+(?=_|$)", body.name) is None
     )
 
 

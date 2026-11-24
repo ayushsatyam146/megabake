@@ -246,3 +246,22 @@ def test_task31_down_projection_counts_on_its_gate_up(monkeypatch):
     assert not any(phase.counted for phase in baseline.phases)
     barriers = lambda p: sum(phase.barrier is not None for phase in p.phases)  # noqa: E731
     assert barriers(baseline) == barriers(plan) + 2
+
+
+def test_task31_gemv_projections_count_on_attention_and_gate_up(monkeypatch):
+    # With GEMV bodies, each layer's o projection waits on its attention's
+    # head counters and its down projection on its gate.up tile counters.
+    monkeypatch.delenv("MEGABAKE_GEMV", raising=False)
+    monkeypatch.setenv("MEGABAKE_COUNTED_GEMV", "1")
+    plan = _table_decode_plan(monkeypatch, "1")
+    by_region = {phase.region_id: phase for phase in plan.phases}
+    counted = [phase for phase in plan.phases if phase.counted and phase.body.provider == "gemv"]
+    producers = sorted(by_region[phase.counted[0]].body.provider for phase in counted)
+    assert producers == ["attention", "attention", "g0_range", "g0_range"]
+    for phase in counted:
+        assert plan.phases[phase.index - 1].barrier is None
+    monkeypatch.setenv("MEGABAKE_COUNTED_GEMV", "0")
+    baseline = _table_decode_plan(monkeypatch, "1")
+    assert not any(phase.counted and phase.body.provider == "gemv" for phase in baseline.phases)
+    barriers = lambda p: sum(phase.barrier is not None for phase in p.phases)  # noqa: E731
+    assert barriers(baseline) == barriers(plan) + 4
