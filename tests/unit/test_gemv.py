@@ -98,3 +98,20 @@ def test_counted_gemv_loads_weights_before_waiting_on_its_blocks(k):
     assert "wait_base + c_0 * 8 // 64" in source
     # Without a wait block the body is the plain GEMV.
     assert "wait_mode" not in emit_gemv_body(program, gemv_config(_region(program), program, 132)).source
+
+
+def test_interval_rows_give_each_cta_one_gemv():
+    from megabake.bodies.cuda.sm90.gemv import gemv_with_rows, interval_gemv_rows
+
+    # Llama-3.2-1B's q, k and v on 132 SMs: 24 rows makes 86 + 22 + 22 tiles.
+    assert interval_gemv_rows([2048, 512, 512], 132) == 24
+    assert sum(-(-columns // 24) for columns in (2048, 512, 512)) <= 132
+    # o_proj on the 100 CTAs that short-context attention leaves free.
+    assert interval_gemv_rows([2048], 100) == 24
+    # No row count within bounds fits: the per-phase rows stay.
+    assert interval_gemv_rows([2048, 2048], 132) is None
+    program = _program(1, 512, 2048)
+    config = gemv_with_rows(gemv_config(_region(program), program, 132), 24)
+    assert config.name == "gemv_r24" and config.tiles.cta_shape == (1, 24)
+    assert config.scratch.size_bytes == (256 // 32) * 24 * 4
+    assert emit_gemv_body(program, config).tile_count == 22

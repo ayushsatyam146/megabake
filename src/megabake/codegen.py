@@ -5,6 +5,7 @@ import hashlib
 import inspect
 import itertools
 import json
+import math
 import textwrap
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -28,6 +29,7 @@ from .bodies.cuda.sm90.gemm import (
     table_gemm_shared_bytes,
 )
 from .bodies.cuda.sm90.cutlass_gemm import gemm_stamp_address
+from .bodies.cuda.sm90.gemv import gemv_interval_rows_enabled, gemv_with_rows, interval_gemv_rows
 from .bodies.interface import (
     BodyConfig,
     LayoutContract,
@@ -62,7 +64,7 @@ from .runtime import (
     stall_inject_phase,
     stall_timeout_ns,
 )
-from .schedule import EventSchedule
+from .schedule import EventSchedule, counted_attention_producer, counter_block
 
 
 class UnsupportedCodegen(ValueError):
@@ -764,6 +766,30 @@ def _emit_table_module(
         )
         for selection in plan.selection.selections
     }
+    # Independent GEMVs sharing a barrier interval (q, k and v) get one row
+    # count sized for the whole interval, so each CTA runs one of them.
+    if gemv_interval_rows_enabled():
+        start = 0
+        for index, phase in enumerate(plan.phases):
+            if phase.barrier is None and index + 1 < len(plan.phases):
+                continue
+            members = [
+                item for item in plan.phases[start : index + 1]
+                if item.body.provider == "gemv" and not item.recompute and not item.counted
+            ]
+            start = index + 1
+            if len(members) < 2:
+                continue
+            rows = interval_gemv_rows(
+                [selected[item.region_id].program.store.shape[1] for item in members],
+                plan.launch.grid_size,
+            )
+            if rows is None:
+                continue
+            for item in members:
+                current = selected[item.region_id]
+                if rows > current.body.tiles.cta_shape[1]:
+                    selected[item.region_id] = replace(current, body=gemv_with_rows(current.body, rows))
     tensor_arguments = tuple(
         TensorArgument(
             f"tensor_{index}",
@@ -877,20 +903,41 @@ def _emit_table_module(
     # the kernel prologue zeroes every call. Producer phase -> the base it
     # publishes to; consumer phase -> the base its B loader waits on (its K
     # tile k is the producer's output tile k).
+    # Counted GEMVs wait the same way in their own K loop, a counter covering
+    # wait_blocks[phase] of their K elements. A GEMM producer publishes per
+    # output tile (publish_bases, phase table columns 4 and 5); a decode
+    # attention producer per query head (head_publish_bases, the phase table's
+    # last column, since its columns 4 and 5 locate its phase scratch).
     publish_bases: dict[int, int] = {}
+    head_publish_bases: dict[int, int] = {}
     gemm_wait_bases: dict[int, int] = {}
+    gemv_wait_bases: dict[int, int] = {}
+    wait_blocks: dict[int, int] = {}
     wait_counters = 0
     phase_of_region = {phase.region_id: phase for phase in plan.phases}
     for phase in plan.phases:
         if not phase.counted:
             continue
-        if phase.body.provider != "g0_range" or len(phase.counted) != 1:
+        if phase.body.provider not in {"g0_range", "gemv"} or len(phase.counted) != 1:
             raise UnsupportedCodegen(f"phase {phase.index} cannot count on its producers")
-        produced = selected[phase.counted[0]].program
+        producer = selected[phase.counted[0]]
+        producer_index = phase_of_region[phase.counted[0]].index
         offset = STALL_COUNTER_SLOTS + wait_counters
-        publish_bases[phase_of_region[phase.counted[0]].index] = offset
-        gemm_wait_bases[phase.index] = offset
-        wait_counters += -(-produced.store.shape[1] // 64)
+        block = counter_block(producer)
+        if producer.body.provider == "g0_range":
+            publish_bases[producer_index] = offset
+        elif counted_attention_producer(producer):
+            head_publish_bases[producer_index] = offset
+        else:
+            raise UnsupportedCodegen(f"phase {phase.index} counts on an unsupported producer")
+        if phase.body.provider == "g0_range":
+            if block != 64:
+                raise UnsupportedCodegen(f"GEMM phase {phase.index} waits on 64-column tiles only")
+            gemm_wait_bases[phase.index] = offset
+        else:
+            gemv_wait_bases[phase.index] = offset
+            wait_blocks[phase.index] = block
+        wait_counters += -(-math.prod(producer.program.store.shape) // block)
 
     for phase in plan.phases:
         selection = selected[phase.region_id]
@@ -1071,13 +1118,35 @@ def _emit_table_module(
                 )
             )
             continue
+        # A GEMV counting on decode attention in its interval: size its tiles
+        # to fit on the CTAs the attention leaves free, so no CTA runs both
+        # and its weight loads overlap the attention.
+        if (
+            phase.body.provider == "gemv"
+            and phase.counted
+            and gemv_interval_rows_enabled()
+            and selected[phase.counted[0]].body.provider == "attention"
+        ):
+            producer_tiles = phase_tiles[phase_of_region[phase.counted[0]].index]
+            free = plan.launch.grid_size - producer_tiles
+            if free * 2 >= plan.launch.grid_size:
+                rows = interval_gemv_rows([selection.program.store.shape[1]], free)
+                if rows is not None and rows > selection.body.tiles.cta_shape[1]:
+                    selection = replace(selection, body=gemv_with_rows(selection.body, rows))
+                    selected[phase.region_id] = selection
         # The table kernel publishes KV valid lengths after the barrier that
         # ends the attention's interval (see the phase loop below); without
         # such a barrier the body publishes from a single CTA itself.
+        counting: dict[str, Any] = {}
+        if phase.index in wait_blocks:
+            counting["wait_block"] = wait_blocks[phase.index]
+        if phase.index in head_publish_bases:
+            counting["publish_heads"] = True
         generated = _generate_device_body(
             selection,
             defer_length_publish=phase.index in deferred_publishes,
             workers=plan.launch.grid_size,
+            **counting,
         )
         scratch_floats = getattr(generated, "phase_floats", 0)
         scratch_counters = getattr(generated, "phase_counters", 0)
@@ -1210,8 +1279,16 @@ def _emit_table_module(
                         f"                ({tensors},),",
                         f"                {scratch_name if call_index == 0 else 'None'},",
                         (
-                            "                (phase_floats, phase_counters, "
-                            "phase_table[phase, 4], phase_table[phase, 5]),"
+                            "                (phase_counters, phase_table[phase, 4], phase_table[phase, 5]),"
+                            if call_index == 0 and phase.index in wait_blocks
+                            else "                (phase_floats, phase_counters, "
+                            "phase_table[phase, 4], phase_table[phase, 5]"
+                            + (
+                                ", phase_table[phase, " + _HEAD_PUBLISH_COLUMN + "]"
+                                if call_index == 0 and phase.index in head_publish_bases
+                                else ""
+                            )
+                            + "),"
                             if getattr(call_generated, "phase_floats", 0)
                             or getattr(call_generated, "phase_counters", 0)
                             else "                None,"
@@ -1279,6 +1356,12 @@ def _emit_table_module(
         if phase.index in gemm_wait_bases:
             row = phase_rows[index]
             phase_rows[index] = (*row[:4], 2, gemm_wait_bases[phase.index], *row[6:])
+        if phase.index in gemv_wait_bases:
+            # A GEMV has no phase scratch, so its columns 4 and 5 are free.
+            row = phase_rows[index]
+            if row[4] or row[5]:
+                raise UnsupportedCodegen(f"counted GEMV phase {phase.index} has phase scratch")
+            phase_rows[index] = (*row[:4], 2, gemv_wait_bases[phase.index], *row[6:])
 
     # Phases in one barrier interval run concurrently, so each starts where the
     # previous phase's tiles ended. Recompute phases run every tile on every
@@ -1512,11 +1595,14 @@ def _emit_table_module(
     barrier_epochs = ordinal
     # Trailing columns: the phase's work units, then, with weight streaming,
     # the stream-table row its closing barrier streams weights from (0: none).
+    # The last column: an attention phase's head counter base (0: none).
+    head_publish_column = width + 1 + (1 if streaming else 0)
     phase_table = tuple(
         row
         + (0,) * (width - len(row))
         + (phase_units[plan.phases[index].index],)
         + ((stream_issues.get(index, 0),) if streaming else ())
+        + (head_publish_bases.get(plan.phases[index].index, 0),)
         for index, row in enumerate(phase_rows)
     )
     # Resolved slot addresses: the slot behind each phase's tensor column
@@ -1596,7 +1682,7 @@ def _emit_table_module(
     dispatch = "\n".join(
         f"            if variant == {runner_id}:\n" + "\n".join("    " + line for line in lines)
         for runner_id, _, lines in runner_variants.values()
-    )
+    ).replace(_HEAD_PUBLISH_COLUMN, str(head_publish_column))
     # Per-call boundary addresses arrive through a host-mapped ring of
     # buffers whose base never changes; the call counter selects this call's
     # entry, whose first word repeats the counter. The first CTA checks it and
@@ -1998,6 +2084,10 @@ def launch(
     )
     return source, launch_metadata, _source_map(source, plan, phase_records)
 
+
+# Placeholder in runner lines for the phase table's head-publish column,
+# whose index is known only once every row is.
+_HEAD_PUBLISH_COLUMN = "__HEAD_PUBLISH_COLUMN__"
 
 # Table GEMM rows: variant, A, B, C, bias + 1, the second A slot + 1, the
 # fused epilogue kind (0: plain), then the slots of that epilogue's tensors.
@@ -2490,14 +2580,17 @@ def _generate_device_body(
     *,
     defer_length_publish: bool = False,
     workers: int | None = None,
+    **counting: Any,
 ):
     """``workers`` is given for table launches, whose bodies may split work
-    across CTAs through phase scratch."""
+    across CTAs through phase scratch. ``counting`` holds a counted phase's
+    options (``wait_block`` for GEMVs, ``publish_heads`` for attention)."""
     return provider(selection.body.provider).emit(
         selection.program,
         selection.body,
         defer_length_publish=defer_length_publish,
         workers=workers,
+        **counting,
     )
 
 

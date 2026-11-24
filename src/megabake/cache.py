@@ -92,6 +92,10 @@ def make_plan_key(
         "stall_inject_ring": os.environ.get("MEGABAKE_STALL_INJECT_RING"),
         # Counted GEMMs change the schedule's barriers.
         "counted_gemm": os.environ.get("MEGABAKE_COUNTED_GEMM", "1"),
+        # Counted GEMVs drop the barriers before o and down projections.
+        "counted_gemv": os.environ.get("MEGABAKE_COUNTED_GEMV", "1"),
+        # Interval-wide GEMV rows change the q, k and v bodies.
+        "gemv_interval_rows": os.environ.get("MEGABAKE_GEMV_INTERVAL_ROWS", "1"),
         # Forced split-K changes the selected GEMM bodies.
         "split_k_force": os.environ.get("MEGABAKE_SPLIT_K_FORCE"),
         # CTA balancing changes every phase's rotation.

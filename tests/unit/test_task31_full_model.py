@@ -265,3 +265,15 @@ def test_task31_gemv_projections_count_on_attention_and_gate_up(monkeypatch):
     assert not any(phase.counted and phase.body.provider == "gemv" for phase in baseline.phases)
     barriers = lambda p: sum(phase.barrier is not None for phase in p.phases)  # noqa: E731
     assert barriers(baseline) == barriers(plan) + 4
+
+
+def test_task31_norm_loads_its_weight_before_the_reduction(monkeypatch, tmp_path):
+    # The RMS norm's output loop reads x and the norm weight, which the
+    # reduction does not feed: they are issued before it, one memory round.
+    from megabake.codegen import emit_cute
+
+    plan = _table_decode_plan(monkeypatch, "1")
+    source = emit_cute(plan, tmp_path, table=True).source
+    body = source[source.index("One CTA tile per reduced row"):]
+    body = body[: body.index("cute.arch.sync_threads()", body.index("warp_partial"))]
+    assert body.index("post_load_1_0 =") < body.index("for reduction_index in")

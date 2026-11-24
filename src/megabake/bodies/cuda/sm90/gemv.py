@@ -90,6 +90,42 @@ def gemv_rows(columns: int, workers: int) -> int:
     return max(low, min(high, rows))
 
 
+def gemv_interval_rows_enabled() -> bool:
+    return os.environ.get("MEGABAKE_GEMV_INTERVAL_ROWS", "1") == "1"
+
+
+def interval_gemv_rows(columns: list[int], workers: int) -> int | None:
+    """Rows per tile for independent GEMVs sharing one barrier interval, so
+    their tiles together fit one round over the CTAs: each CTA then runs one
+    GEMV instead of two in a row (Llama-3.2-1B's q, k and v: 128 + 64 + 64
+    tiles became 86 + 22 + 22 on 132 SMs). None when no row count in bounds
+    fits."""
+    low = int(os.environ.get("MEGABAKE_GEMV_MIN_ROWS", GEMV_MIN_ROWS))
+    high = int(os.environ.get("MEGABAKE_GEMV_MAX_ROWS", GEMV_MAX_ROWS))
+    rows = max(low, -(-(-(-sum(columns) // workers)) // 4) * 4)
+    while rows <= high:
+        if sum(-(-count // rows) for count in columns) <= workers:
+            return rows
+        rows += 4
+    return None
+
+
+def gemv_with_rows(config: BodyConfig, rows: int) -> BodyConfig:
+    """``config`` with ``rows`` output columns per tile."""
+    warps = config.participants.participating_threads // 32
+    epilogue = config.name.endswith("_epilogue")
+    return replace(
+        config,
+        name=f"gemv_r{rows}" + ("_epilogue" if epilogue else ""),
+        tiles=replace(
+            config.tiles,
+            cta_shape=(1, rows),
+            work_partition=f"{rows} output columns per CTA, K split over its threads",
+        ),
+        scratch=replace(config.scratch, size_bytes=warps * rows * 4),
+    )
+
+
 def gemv_rejection(program: TensorProgram, target: TargetFacts, policy: SelectionPolicy) -> str | None:
     """Why the GEMV body does not take ``program``, or None."""
     from .gemm import _epilogue_rejection, paired_contraction

@@ -527,11 +527,15 @@ def _emit_row_reduction_body(
         if domain.axis not in program.reduction_axes
     )
     post_steps = -(-post_count // threads)
+    # Loads of the output loop that the reduction does not feed: issued before
+    # the reduction, so a row costs one round of memory latency, not two (the
+    # norm weight of an RMS norm is otherwise first read after the reduction).
+    early_loads = ""
     if post_steps <= _UNROLL_ITERATIONS:
         # Straight-line output loop: every step's loads first, then every
         # step's stores, so the loads are in flight together; a store before
         # a later load would serialize them (the pointers may alias).
-        post_loop = _staged_post_lines(
+        early_loads, post_loop = _staged_post_lines(
             program,
             threads,
             post_steps,
@@ -583,7 +587,7 @@ def run(
     for tile in cutlass.range(block, cute.size(work_iterator), workers):
         row_index = work_iterator[tile]
         if row_index < {row_count}:
-{_row_major_lines(row_domains, axis_coordinates, "row_index", "            ")}            accumulator = {accumulator_type}({accumulator.code})
+{_row_major_lines(row_domains, axis_coordinates, "row_index", "            ")}{early_loads}            accumulator = {accumulator_type}({accumulator.code})
             for reduction_index in {_strided_range("thread", reduction_domain.size, threads)}:
                 {reduction_coordinate} = reduction_index
                 accumulator = {combine.code}
@@ -614,8 +618,9 @@ def _staged_post_lines(
     axis_coordinates: Mapping[str, str],
     hoisted_names: Mapping[str, str],
     load_indices: Mapping[str, int],
-) -> str:
-    """The row reduction's output loop, unrolled at generation time.
+) -> tuple[str, str]:
+    """The row reduction's output loop, unrolled at generation time: its
+    loads, which do not depend on the reduction, and its stores.
 
     Step ``s`` covers ``thread + s * threads``. Coordinates wrap modulo each
     axis, so the loads of a step past the end stay in bounds; only its store
@@ -656,7 +661,7 @@ def _staged_post_lines(
             store_lines.append(f"                output[{coordinates}] = {value.code}\n")
         else:
             store_lines.append(f"            output[{coordinates}] = {value.code}\n")
-    return "".join(load_lines) + "".join(store_lines)
+    return "".join(load_lines), "".join(store_lines)
 
 
 def emit_contraction_body(program: TensorProgram, config: BodyConfig) -> GeneratedContractionBody:
