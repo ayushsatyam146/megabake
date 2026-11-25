@@ -327,14 +327,29 @@ def _attention_config(
     if split:
         # The split-context decode body's statistics, query rows and a
         # chunk's scores when ``workers`` CTAs run it (see _DecodeScratch).
+        # Sized for the widest CTA the body may be widened to: widening adds
+        # a statistic and a head-dim row per warp (``widen``), and a wider
+        # CTA may split into item units with their own scratch
+        # (decode_item_units).
+        visible = min(kv_capacity, decode_window(attention) or kv_capacity)
+        per_warp = (1 + attention.grouping.head_dim) * 4
         scratch_bytes = max(
             scratch_bytes,
-            decode_scratch_bytes(
-                attention.grouping,
-                min(kv_capacity, decode_window(attention) or kv_capacity),
-                threads,
-                workers,
-                rates,
+            *(
+                decode_scratch_bytes(attention.grouping, visible, cta_threads, workers, rates)
+                # One item per CTA: widening adds the extra warps' rows. With
+                # item units the whole size is reserved here, since the units'
+                # slices must hold their scores whatever widening adds.
+                - (
+                    0
+                    if decode_item_units(
+                        attention.grouping.batch, attention.grouping.kv_heads,
+                        attention.grouping.group_size, attention.grouping.head_dim,
+                        cta_threads, workers, visible, rates,
+                    ) > 1
+                    else (cta_threads - threads) // 32 * per_warp
+                )
+                for cta_threads in range(threads, DECODE_WIDEST_CTA + 1, 128)
             ),
         )
     elif stateful:
@@ -460,7 +475,6 @@ DECODE_MAX_CHUNKS = 16
 # shortcut: fitted on SmolLM-135M, Qwen2-0.5B, gemma-2b and Qwen3.5-0.8B
 # decode, 60-SM H200 slice (2026-10-27); replace with step 11's cost model.
 DECODE_PACKED_FLOATS = 512
-DECODE_PACKED_KEYS_PER_HEAD = 128
 DECODE_PACKED_HEAD_DIM = 128
 
 # Keys each lane of the coalesced score loop has in flight.
@@ -1138,32 +1152,92 @@ def decode_split_steps(
     empty last chunk would take the new key a second time (X2a: Gemma-3 at
     143 keys in 14 chunks); recomputing the chunk count on the device instead
     cost ~0.8 µs per layer."""
+    return _decode_split_steps(rows, workers, heads, head_dim, kv_length, rates or default_decode_rates())
+
+
+def _split_seconds(
+    rows: int, workers: int, heads: int, head_dim: int, keys: int, chunks: int, rates: DecodeRates
+) -> float:
+    """Modeled interval time of ``rows`` items of ``heads`` query heads each,
+    with ``keys`` visible keys split into ``chunks``."""
+    passes = -(-rows * chunks // workers)
+    work = max(rates.item_min_work_s, rates.key_seconds(heads, head_dim) * -(-keys // chunks))
+    exchange = (
+        rates.exchange_s + chunks * (rates.merge_head_s * heads + rates.merge_dim_s * head_dim)
+        if chunks > 1
+        else 0.0
+    )
+    return passes * (rates.item_fixed_s + work + exchange) + (passes - 1) * rates.pass_s
+
+
+@cache
+def _decode_split_steps(
+    rows: int, workers: int, heads: int, head_dim: int, kv_length: int, rates: DecodeRates
+) -> tuple[tuple[int, int], ...]:
     limit = min(DECODE_MAX_CHUNKS, workers)
     if _FORCE_CHUNKS:
         forced = min(_FORCE_CHUNKS, limit)
         return tuple(((count - 1) ** 2 + 1, count) for count in range(2, forced + 1))
-    rates = rates or default_decode_rates()
-    per_key = rates.key_seconds(heads, head_dim)
-
-    def cost(keys: int, chunks: int) -> float:
-        passes = -(-rows * chunks // workers)
-        work = max(rates.item_min_work_s, per_key * -(-keys // chunks))
-        exchange = (
-            rates.exchange_s + chunks * (rates.merge_head_s * heads + rates.merge_dim_s * head_dim)
-            if chunks > 1
-            else 0.0
-        )
-        return passes * (rates.item_fixed_s + work + exchange) + (passes - 1) * rates.pass_s
-
     steps: list[tuple[int, int]] = []
     current = 1
     for keys in range(1, kv_length + 1):
         allowed = [chunks for chunks in range(1, limit + 1) if chunks == 1 or (chunks - 1) ** 2 < keys]
-        best = min(allowed, key=lambda chunks: (cost(keys, chunks), chunks))
+        best = min(
+            allowed,
+            key=lambda chunks: (_split_seconds(rows, workers, heads, head_dim, keys, chunks, rates), chunks),
+        )
         if best > current:
             steps.append((keys, best))
             current = best
     return tuple(steps)
+
+
+def _chunks_at(steps: tuple[tuple[int, int], ...], keys: int) -> int:
+    return max((count for first, count in steps if keys >= first), default=1)
+
+
+@cache
+def decode_packed_from(
+    batch: int,
+    kv_heads: int,
+    group_size: int,
+    head_dim: int,
+    workers: int,
+    kv_length: int,
+    rates: DecodeRates | None = None,
+) -> int:
+    """The visible key count from which a row packs the query heads of its KV
+    group (``decode_packed_heads``) instead of taking one head.
+
+    Packing reads each key and value once for the group but leaves a quarter
+    of the items (for a group of four), so it pays once the unpacked items
+    take more passes over the CTAs than the packed ones, or once the keys
+    dominate the item cost. Both variants are modeled with their own split
+    steps, and the packed one is taken from the smallest key count above
+    which it is modeled faster at every count up to ``kv_length``; ties keep
+    one head per row. kv_length + 1 means never.
+
+    Measured on Llama-3.2-1B, 132-SM H200 (Nsight, 2026-11-25): at batch 64
+    and 16 keys packing took the kernel 2,736 -> 2,338 us, and at batch 1 and
+    512 keys one head per row took it 1,121 -> 1,072 us; the fixed threshold
+    this replaces (128 keys per packed head) was wrong both ways."""
+    packed = decode_packed_heads(group_size, head_dim)
+    if packed == 1:
+        return kv_length + 1
+    rates = rates or default_decode_rates()
+    rows = batch * kv_heads * group_size
+    one_steps = _decode_split_steps(rows, workers, 1, head_dim, kv_length, rates)
+    packed_steps = _decode_split_steps(rows // packed, workers, packed, head_dim, kv_length, rates)
+    first = kv_length + 1
+    for keys in range(kv_length, 0, -1):
+        one = _split_seconds(rows, workers, 1, head_dim, keys, _chunks_at(one_steps, keys), rates)
+        grouped = _split_seconds(
+            rows // packed, workers, packed, head_dim, keys, _chunks_at(packed_steps, keys), rates
+        )
+        if grouped >= one:
+            break
+        first = keys
+    return first
 
 
 @dataclass(frozen=True)
@@ -1182,15 +1256,16 @@ def decode_row_split(config: BodyConfig, workers: int, keys: int) -> RowSplit:
     rows = grouping.batch * grouping.query_heads
     if config.name != "attention_stateful_decode_rows" or not split_decode_head_dim(grouping.head_dim):
         return RowSplit(rows, 1, 1, grouping.head_dim)
-    visible = min(keys, decode_window(attention) or keys)
+    visible = max(1, min(keys, decode_window(attention) or keys))
     packed = decode_packed_heads(grouping.group_size, grouping.head_dim)
-    heads = packed if visible >= DECODE_PACKED_KEYS_PER_HEAD * packed else 1
-    rows //= heads
-    steps = decode_split_steps(
-        rows, workers, heads, grouping.head_dim, max(1, visible), decode_rates_of(config)
+    rates = decode_rates_of(config)
+    packs = visible >= decode_packed_from(
+        grouping.batch, grouping.kv_heads, grouping.group_size, grouping.head_dim, workers, visible, rates
     )
-    chunks = max((count for first, count in steps if visible >= first), default=1)
-    return RowSplit(rows, chunks, heads, grouping.head_dim)
+    heads = packed if packs else 1
+    rows //= heads
+    steps = decode_split_steps(rows, workers, heads, grouping.head_dim, visible, rates)
+    return RowSplit(rows, _chunks_at(steps, visible), heads, grouping.head_dim)
 
 
 @cache
@@ -1268,14 +1343,104 @@ def decode_scratch_bytes(
 ) -> int:
     """Shared scratch the split-context decode body needs to keep a chunk's
     scores in shared memory when ``workers`` CTAs run it."""
+    full = _decode_unit_scratch_bytes(head_grouping, kv_length, threads, workers, rates, scores=True)
+    units = decode_item_units(
+        head_grouping.batch, head_grouping.kv_heads, head_grouping.group_size,
+        head_grouping.head_dim, threads, workers, kv_length, rates,
+    )
+    if units == 1:
+        return full
+    # decode_item_units only splits a CTA when every unit's chunk scores fit;
+    # each unit's slice is rounded up to the 16 bytes the body aligns it to.
+    return max(full, units * _unit_slice_bytes(head_grouping, kv_length, threads // units, workers * units, rates))
+
+
+def _unit_slice_bytes(
+    head_grouping: HeadGrouping, kv_length: int, threads: int, workers: int, rates: DecodeRates | None
+) -> int:
+    return -(-_decode_unit_scratch_bytes(head_grouping, kv_length, threads, workers, rates, scores=True) // 16) * 16
+
+
+def _decode_unit_scratch_bytes(
+    head_grouping: HeadGrouping,
+    kv_length: int,
+    threads: int,
+    workers: int,
+    rates: DecodeRates | None,
+    *,
+    scores: bool,
+) -> int:
     packed = decode_packed_heads(head_grouping.group_size, head_grouping.head_dim)
     sizes = []
     for heads in dict.fromkeys((1, packed)):
         rows = head_grouping.batch * head_grouping.query_heads // heads
         layout = _DecodeScratch(threads // 32, heads, head_grouping.head_dim)
         steps = decode_split_steps(rows, workers, heads, head_grouping.head_dim, kv_length, rates)
-        sizes.append(layout.bytes(_modeled_capacity(steps, kv_length)))
+        sizes.append(layout.bytes(_modeled_capacity(steps, kv_length) if scores else 0))
     return max(sizes)
+
+
+# Items one CTA runs at a time in the split-context decode body. A CTA-wide
+# item spends most of a short-context round on latency (staging, statistics
+# and value syncs: ~3.3-4.2 us per round on Llama-3.2-1B, 2026-11-25), so
+# with enough items the CTA splits into units of DECODE_UNIT_MIN_THREADS or
+# more threads that each run their own item, synchronized by named barriers
+# (ids DECODE_UNIT_BARRIER and up; the GEMM uses 1-2, the producer 7).
+DECODE_MAX_UNITS = 4
+DECODE_UNIT_MIN_THREADS = 64
+# The widest CTA a decode attention config is sized for (codegen widens a
+# body to the launch's CTA: 256 or 384 threads today).
+DECODE_WIDEST_CTA = 512
+DECODE_UNIT_BARRIER = 8
+# All units' scratch must stay within this to keep chunk scores in shared memory.
+DECODE_UNIT_SCRATCH_BYTES = 24 * 1024
+
+
+@cache
+def decode_item_units(
+    batch: int,
+    kv_heads: int,
+    group_size: int,
+    head_dim: int,
+    threads: int,
+    workers: int,
+    kv_length: int,
+    rates: DecodeRates | None = None,
+) -> int:
+    """How many independent items a CTA runs at once: the most units (a
+    power of two up to DECODE_MAX_UNITS, each of at least
+    DECODE_UNIT_MIN_THREADS threads and whole key-lane groups) such that the
+    items of the shortest-context variant still fill three quarters of the
+    units of every CTA. Units only pay when there are more items than CTAs;
+    with fewer, units would put several items on one SM while others idle."""
+    if DECODE_STAMPS:
+        return 1
+    packed = decode_packed_heads(group_size, head_dim)
+    first = decode_packed_from(batch, kv_heads, group_size, head_dim, workers, kv_length, rates)
+    rows = batch * kv_heads * group_size // (packed if first <= 1 else 1)
+    key_lanes = 1 << max(0, (head_dim // 8 - 1).bit_length())
+    units = 1
+    candidate = 2
+    while candidate <= DECODE_MAX_UNITS:
+        unit_threads = threads // candidate
+        if (
+            threads % candidate
+            or unit_threads < DECODE_UNIT_MIN_THREADS
+            or unit_threads % 32
+            or unit_threads % key_lanes
+            or 4 * rows < 3 * candidate * workers
+            # Every unit keeps its chunk scores in shared memory: with scores
+            # in phase scratch (L2) instead, 4 units at 2,048 keys ran Llama-1B
+            # batch-64 decode 4,638 -> 4,763 us (Nsight, 2026-11-25).
+            or candidate * _unit_slice_bytes(
+                HeadGrouping(batch, kv_heads * group_size, kv_heads, head_dim),
+                kv_length, unit_threads, workers * candidate, rates,
+            ) > DECODE_UNIT_SCRATCH_BYTES
+        ):
+            break
+        units = candidate
+        candidate *= 2
+    return units
 
 
 @dataclass(frozen=True)
@@ -1309,9 +1474,9 @@ def _split_decode_attention_body(
     points: BF16 scores, FP32 softmax statistics, BF16 normalized
     probabilities, and an FP32 value sum.
 
-    A row is one query head at short contexts, where spreading heads over
-    CTAs pays more than sharing their key and value reads. From
-    DECODE_PACKED_KEYS_PER_HEAD visible keys per packed head, a row is the
+    A row is one query head where spreading heads over CTAs pays more than
+    sharing their key and value reads; from ``decode_packed_from`` visible
+    keys (a cost-model choice per batch, shape and SM count) a row is the
     query heads of a KV group that ``decode_packed_heads`` packs together, so
     each cached key and value is read once for all of them (see
     _decode_variant). Every CTA reads the same valid length, so all take the
@@ -1324,17 +1489,39 @@ def _split_decode_attention_body(
     length_index = loads["attention:valid_length"]
     binding_type = ", ".join("cute.Tensor" for _ in range(len(program.loads) + 1))
     packed = decode_packed_heads(group_size, head_dim)
+    visible_limit = min(kv_length, window) if window else kv_length
+    packed_from = decode_packed_from(batch, kv_heads, group_size, head_dim, workers, visible_limit, rates)
+    # Only the variants some visible key count reaches are compiled: each one
+    # adds to the whole kernel's register allocation.
+    reached = tuple(
+        heads
+        for heads, used in ((1, packed_from > 1), (packed, packed_from <= visible_limit))
+        if used
+    )
+    # Independent items per CTA (decode_item_units), fewer if the scratch the
+    # config was given cannot hold every unit's statistics and query rows.
+    units = decode_item_units(batch, kv_heads, group_size, head_dim, threads, workers, visible_limit, rates)
+    while units > 1 and any(
+        _DecodeScratch(threads // units // 32, heads, head_dim).bytes() > scratch_bytes // units // 16 * 16
+        for heads in reached
+    ):
+        units //= 2
+    unit_threads, unit_workers = threads // units, workers * units
+    unit_scratch = scratch_bytes // units // 16 * 16
+
     def make_variants(stamp_base: int | None) -> list[_DecodeVariant]:
         return [
             _decode_variant(
                 program, loads, batch, kv_heads, group_size, head_dim, kv_length, scale,
-                threads, workers, scratch_bytes, prologues or {}, heads, stamp_base,
+                unit_threads, unit_workers, unit_scratch, prologues or {}, heads, stamp_base,
                 window, softcap, rates, publish_heads,
             )
-            for heads in dict.fromkeys((1, packed))
+            for heads in dict.fromkeys(reached)
         ]
 
     variants = make_variants(None)
+    if units > 1:
+        variants = [replace(variant, block=_unit_block(variant.block, unit_threads)) for variant in variants]
     stamp_floats = 0
     if DECODE_STAMPS:
         global _LAST_STAMP_BASE
@@ -1350,7 +1537,7 @@ def _split_decode_attention_body(
     blocks = variants[0].block
     if len(variants) == 2:
         blocks = (
-            f"    if visible < cutlass.Int32({DECODE_PACKED_KEYS_PER_HEAD * packed}):\n"
+            f"    if visible < cutlass.Int32({packed_from}):\n"
             + textwrap.indent(variants[0].block, "    ")
             + "    else:\n"
             + textwrap.indent(variants[1].block, "    ")
@@ -1376,7 +1563,7 @@ def run(
     keys = current_length + cutlass.Int32(1)
     first = cutlass.Int32(0)
 {window_lines}    visible = keys - first
-    warp = thread // 32
+{_unit_preamble(units, unit_threads, unit_scratch) if units > 1 else ""}    warp = thread // 32
     lane = thread % 32
 {blocks}"""
     return GeneratedAttentionBody(
@@ -1387,6 +1574,34 @@ def run(
         phase_floats=max(variant.phase_floats for variant in variants) + stamp_floats,
         phase_counters=max(variant.phase_counters for variant in variants),
     )
+
+
+def _unit_preamble(units: int, unit_threads: int, unit_scratch_bytes: int) -> str:
+    """Renumber a CTA as ``units`` item units (decode_item_units): each unit is
+    a worker of its own, with its own threads, shared scratch slice and named
+    barrier, so the item loop, scratch offsets and syncs below are per unit."""
+    return (
+        f"    unit = thread // {unit_threads}\n"
+        f"    thread = thread % {unit_threads}\n"
+        f"    block = block * {units} + unit\n"
+        f"    workers = workers * {units}\n"
+        f"    unit_scratch_base = unit * {unit_scratch_bytes // 4}\n"
+        f"    unit_barrier = unit + {DECODE_UNIT_BARRIER}\n"
+    )
+
+
+def _unit_block(block: str, unit_threads: int) -> str:
+    """A variant's item loop run by one item unit: CTA barriers become the
+    unit's named barrier and shared scratch is the unit's slice."""
+    replacements = (
+        ("cute.arch.sync_threads()", f"cute.arch.barrier(barrier_id=unit_barrier, number_of_threads={unit_threads})"),
+        ("scratch.iterator + ", "scratch.iterator + unit_scratch_base + "),
+        ("scratch[", "scratch[unit_scratch_base + "),
+        ("cute.arch.make_warp_uniform(cute.arch.warp_idx()) == 0", "warp == 0"),
+    )
+    for old, new in replacements:
+        block = block.replace(old, new)
+    return block
 
 
 def _decode_variant(
@@ -1610,10 +1825,16 @@ def _decode_variant(
         while offset:
             shuffles.append(offset)
             offset //= 2
+        # The key vectors stay BF16 until their first use, so every key's load
+        # is issued before any conversion waits on one. Converting at the load
+        # let ptxas wait on each load in turn: Llama-3.2-1B batch-64 decode at
+        # 2,048 keys ran 5,470 -> 4,569 us with the conversion at use, batch 8
+        # 1,462 -> 1,443 us (Nsight, 2026-11-25).
         head_lines = "".join(
-            f"{indent}    score_key = score_key_{u}\n"
+            (f"{indent}    key_value_{u} = key_part_{u}.to(cutlass.Float32)\n" if g == 0 else "")
+            + f"{indent}    score_key = score_key_{u}\n"
             f"{indent}    score_valid = score_key < cached_stop and score_lane == 0\n"
-            f"{indent}    partial = cutlass.Float32((query_part_{g} * key_part_{u}).reduce(cute.ReductionOp.ADD, cutlass.Float32(0.0), 0)){weight}\n"
+            f"{indent}    partial = cutlass.Float32((query_part_{g} * key_value_{u}).reduce(cute.ReductionOp.ADD, cutlass.Float32(0.0), 0)){weight}\n"
             + "".join(
                 f"{indent}    partial = partial + cute.arch.shuffle_sync_bfly(partial, offset={o})\n" for o in shuffles
             )
@@ -1641,7 +1862,7 @@ def _decode_variant(
                 f"{indent}    if score_row >= cached_stop:\n"
                 f"{indent}        score_row = cached_stop - cutlass.Int32(1)\n"
                 f"{indent}    key_view = tensor_bindings[{k_index}][(b, score_row, kv_head, None)]\n"
-                f"{indent}    key_part_{u} = cute.make_tensor(cute.make_ptr(cutlass.BFloat16, (key_view.iterator + score_vector * 8).toint(), cute.AddressSpace.gmem, assumed_align=16), cute.make_layout(8)).load().to(cutlass.Float32)\n"
+                f"{indent}    key_part_{u} = cute.make_tensor(cute.make_ptr(cutlass.BFloat16, (key_view.iterator + score_vector * 8).toint(), cute.AddressSpace.gmem, assumed_align=16), cute.make_layout(8)).load()\n"
                 for u in range(score_unroll)
             )
             + head_lines

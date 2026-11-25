@@ -137,7 +137,7 @@ def test_table_launch_runs_tuned_gemms_in_stateful_decode(tmp_path, table_launch
     )
 
 
-def test_split_context_decode_matches_eager_at_long_contexts(tmp_path, table_launch):
+def test_split_context_decode_matches_eager_at_long_contexts(tmp_path, table_launch, monkeypatch):
     """Decode at contexts that use one, several and a full wave of key chunks
     per row, with one query head per row and, at the longest context, the
     whole KV group per row: logits and the appended entries are as close to
@@ -146,11 +146,13 @@ def test_split_context_decode_matches_eager_at_long_contexts(tmp_path, table_lau
     import copy
 
     from megabake import make_backend
-    from megabake.bodies.cuda.sm90.attention import (
-        DECODE_PACKED_KEYS_PER_HEAD,
-        decode_packed_heads,
-        decode_split_steps,
-    )
+    from megabake.bodies.cuda.sm90 import attention as decode_attention
+    from megabake.bodies.cuda.sm90.attention import decode_packed_heads, decode_split_steps
+
+    # The cost model picks the packing threshold per shape and GPU (one head
+    # per row throughout for this shape at batch 1 on 132 SMs); pin it so
+    # these contexts run both variants: one head below 513 keys, packed above.
+    monkeypatch.setattr(decode_attention, "decode_packed_from", lambda *args, **kwargs: 513)
 
     torch.manual_seed(11)
     model = StatefulSmolLMArchitecture(layers=LAYERS, device="cuda", dtype=torch.bfloat16)
@@ -202,8 +204,7 @@ def test_split_context_decode_matches_eager_at_long_contexts(tmp_path, table_lau
     workers = backend.megabake_last_compiled.plan.launch.grid_size
     steps = decode_split_steps(3, workers, 3, 64, capacity)
     assert any(first <= 1001 and count > 1 for first, count in steps)
-    packed = decode_packed_heads(3, 64)
-    assert packed == 3 and 200 < DECODE_PACKED_KEYS_PER_HEAD * packed <= 1000
+    assert decode_packed_heads(3, 64) == 3
 
 
 def test_forced_split_k_decode_matches_fp32_like_eager(tmp_path, table_launch, monkeypatch):

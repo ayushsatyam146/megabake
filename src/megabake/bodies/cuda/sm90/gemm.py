@@ -361,7 +361,12 @@ class G0RangeBodyProvider:
                     if options.split_k and not fused
                     else 1
                 )
-                if options.splits and not fused:
+                if options.splits:
+                    # The planner's split applies to fused-epilogue GEMMs too
+                    # (the fixed-owner split-K sums partials before the
+                    # epilogue): Llama-3.2-1B's o_proj and down (32 tiles on
+                    # 132 SMs) split 4 ways ran 2,080 -> 1,881 us at batch 32
+                    # and 2,736 -> 2,588 us at batch 64 (Nsight, 2026-11).
                     splits = dict(options.splits).get((tiles, reduction_size // 64), 1)
                 forced = _forced_splits(tiles, reduction_size // 64)
                 if forced is not None:

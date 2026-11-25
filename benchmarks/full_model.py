@@ -230,7 +230,7 @@ def bench_prefill(name: str, revision: str | None, args) -> dict:
     return {"prompt_tokens": len(prompt), **results}
 
 
-def _inductor_decode(name: str, revision: str | None, capacity: int, args):
+def _inductor_decode(name: str, revision: str | None, capacity: int, context: int, args):
     """The model with its own attention and a ``StaticCache``, compiled whole."""
     from transformers import AutoConfig, StaticCache
 
@@ -266,6 +266,11 @@ def _inductor_decode(name: str, revision: str | None, capacity: int, args):
     # StaticCache allocates its tensors on first use; one eager call does that
     # outside the CUDA graphs, so they stay the graphs' static inputs.
     step(model, torch.full((args.batch, 1), 504, device="cuda"), torch.zeros((1, 1), dtype=torch.long, device="cuda"))
+    # StaticCache writes at, and masks up to, its own per-layer token counter
+    # and ignores ``cache_position``; start that counter at the context so the
+    # calls attend over ``context`` cached tokens like MegaBake's.
+    for layer in cache.layers:
+        layer.cumulative_length.fill_(context)
     compiled = _compile(model, "inductor", args)
     return lambda token, position: step(compiled, token, position)
 
@@ -290,7 +295,7 @@ def bench_decode(name: str, revision: str | None, context: int, args) -> dict:
     # Made on the device ahead of time: a host copy would synchronize every call.
     positions = [torch.tensor([[context + i]], device="cuda") for i in range(_calls_needed(args))]
     builds = {
-        "inductor": lambda: _inductor_decode(name, revision, capacity, args),
+        "inductor": lambda: _inductor_decode(name, revision, capacity, context, args),
         "megabake": lambda: _megabake_decode(name, revision, capacity, context, token, args),
     }
     with torch.no_grad():
