@@ -101,6 +101,10 @@ class ScheduledPhase:
     # producers fold into the interval of their consumers this way instead
     # of costing a barrier interval of their own (see _fold_small_intervals).
     recompute: bool = False
+    # An RMSNorm whose work the producer GEMM's epilogue and its consumer
+    # GEMMs' epilogues do instead (_fold_norms): the producer region. The
+    # phase runs no tiles and sits in the producer's barrier interval.
+    folded: str | None = None
 
 
 @dataclass(frozen=True)
@@ -374,6 +378,13 @@ def make_phase_schedule(
             )
         )
 
+    phases = _fold_norms(
+        phases,
+        dependencies,
+        selected_by_region,
+        ring=_ring_possible(phases),
+        norms=norm_semantics(selection.graph),
+    )
     if counted_gemm_enabled() or counted_gemv_enabled():
         phases = _count_gemm_inputs(
             phases, dependencies, selected_by_region, ring=_ring_possible(phases)
@@ -404,6 +415,177 @@ def counted_gemv_enabled() -> bool:
     import os
 
     return os.environ.get("MEGABAKE_COUNTED_GEMV", "1") == "1"
+
+
+def counted_batch_enabled() -> bool:
+    """Counted GEMM -> GEMM edges at more than one token row, into split-K
+    consumers too (MEGABAKE_COUNTED_BATCH=0: one token row, unsplit
+    consumers only). The producer's token tile must hold every row, so one
+    counter per 64 output columns still means the whole column block."""
+    import os
+
+    return os.environ.get("MEGABAKE_COUNTED_BATCH", "1") == "1"
+
+
+def norm_fold_enabled() -> bool:
+    """Fold RMSNorms between GEMMs into the GEMMs' epilogues (_fold_norms),
+    opt-in with MEGABAKE_NORM_FOLD=1. Off, a norm phase sits between two
+    grid barriers.
+
+    Off by default because it measured slower (Llama-3.2-1B batch-64 decode
+    at 16 keys, docs/decode-dataflow-plan.md §8.9): 1,541 -> 1,975-2,028 us.
+    The fold code alone (every GEMM variant compiled with it, nothing
+    folded) took 1,621 us: the kernel grew from 23,449 to 39,225 SASS lines.
+    The norm intervals it removes cost 98 us."""
+    import os
+
+    return os.environ.get("MEGABAKE_NORM_FOLD", "0") == "1"
+
+
+def fold_consumers(phases, folded_region: str) -> tuple[ScheduledPhase, ...]:
+    """The GEMM phases that read a folded norm's output."""
+    return tuple(phase for phase in phases if folded_region in phase.dependencies)
+
+
+def norm_semantics(graph) -> dict:
+    """RMSNorm descriptors of the graph's regions, by region id."""
+    from .ops.norm import RMSNorm
+
+    norms = {}
+    for region in getattr(graph, "regions", ()) or ():
+        for candidate in (region, *region.fusion_candidates):
+            if isinstance(candidate.semantics, RMSNorm):
+                norms[candidate.id] = candidate.semantics
+    return norms
+
+
+def _fold_norms(
+    phases: list[ScheduledPhase],
+    dependencies: DependencyPlan,
+    selected_by_region,
+    *,
+    ring: bool,
+    norms,
+) -> list[ScheduledPhase]:
+    """RMSNorm(h) * w between a producer GEMM P (which writes h) and
+    consumer GEMMs C, alone in its barrier interval, folds into P and C
+    (docs/decode-dataflow-plan.md, step 3, Fact 2):
+
+        rms_norm(h) * w @ W = rsqrt(mean(h ** 2) + eps) * ((h * w) @ W)
+
+    - P's epilogue also stores BF16(h * w) where the norm's output was, and
+      for each token its sum of h ** 2 over the tile's 64 features, in
+      feature order, into one FP32 slot per (token, tile) (a spread split
+      takes whole tokens of the tile, cutlass_gemm._spread_tokens);
+    - each C sums a token's slots in tile order (so reruns are bit-exact),
+      and scales its accumulator rows by rsqrt(sum / width + eps) before its
+      epilogue rounds;
+    - the norm phase moves into P's interval and runs no tiles, so the
+      barrier between P and the norm goes away and the norm's work with it.
+
+    The consumers read BF16(h * w) where PyTorch reads BF16(w *
+    BF16(h * r)): one rounding of each B element differs, so results are
+    no longer bit-exact with eager (they stay within the teacher-forced
+    check's tolerance). Only decode steps (a stateful attention) fold;
+    prefill keeps eager's rounding. Only swapAB GEMMs on the producer ring
+    take part, and every token row in one token tile."""
+    from .ops.norm import RMSNorm
+
+    if not (norm_fold_enabled() and ring and selected_by_region):
+        return phases
+    if not any(
+        selected.program.family == "attention" and selected.program.state_accesses
+        for selected in selected_by_region.values()
+    ):
+        return phases
+    phases = list(phases)
+    by_region = {phase.region_id: position for position, phase in enumerate(phases)}
+
+    def gemm(phase: ScheduledPhase, rows: int) -> bool:
+        return (
+            phase.body.provider == "g0_range"
+            and phase.body.name.startswith("g0_range_swapab_")
+            and not phase.recompute
+            and not phase.folded
+            and rows <= phase.body.tiles.cta_shape[0]
+        )
+
+    for position, phase in enumerate(phases):
+        semantics = norms.get(phase.region_id)
+        if (
+            position == 0
+            or not isinstance(semantics, RMSNorm)
+            or selected_by_region[phase.region_id].program.source_target != "rms_norm"
+            or semantics.weight is None
+            or semantics.residual is not None
+            or phase.recompute
+            or phases[position - 1].barrier is None
+            or phase.barrier is None
+        ):
+            continue
+        norm = selected_by_region[phase.region_id]
+        start = max(
+            (index + 1 for index in range(position - 1) if phases[index].barrier is not None),
+            default=0,
+        )
+        interval = {item.region_id for item in phases[start:position]}
+        sources = [
+            dependency
+            for dependency in dependencies.dependencies
+            if dependency.consumer_region_id == phase.region_id
+        ]
+        producers = {dependency.producer_region_id for dependency in sources} & interval
+        if len(producers) != 1:
+            continue
+        (producer_region,) = producers
+        producer = phases[by_region[producer_region]]
+        program = selected_by_region[producer_region].program
+        if len(program.store.shape) != 2 or "_paired" in producer.body.name:
+            continue
+        rows, width = program.store.shape
+        if width != semantics.width or not gemm(producer, rows):
+            continue
+        # The norm reads only h (the producer's output) and its weight.
+        h_values = {
+            dependency.value_id
+            for dependency in sources
+            if dependency.producer_region_id == producer_region
+        }
+        if {load.value_id for load in norm.program.loads} - h_values - {semantics.weight}:
+            continue
+        # Every reader of the norm's output is a swapAB GEMM of the next
+        # interval that reads it as its activation (B), and only there.
+        end = next(
+            (index for index in range(position + 1, len(phases)) if phases[index].barrier is not None),
+            len(phases) - 1,
+        )
+        readers = [
+            dependency
+            for dependency in dependencies.dependencies
+            if dependency.producer_region_id == phase.region_id
+        ]
+        consumers = {dependency.consumer_region_id for dependency in readers}
+        if not consumers or any(
+            not position < by_region[region] <= end for region in consumers
+        ):
+            continue
+        valid = True
+        for region in consumers:
+            consumer = phases[by_region[region]]
+            consumer_program = selected_by_region[region].program
+            read = {d.value_id for d in readers if d.consumer_region_id == region}
+            if not (
+                gemm(consumer, rows)
+                and consumer_program.store.shape[0] == rows
+                and read == {consumer_program.loads[0].value_id}
+                and all(load.value_id not in read for load in consumer_program.loads[1:])
+            ):
+                valid = False
+        if not valid:
+            continue
+        phases[position - 1] = replace(phases[position - 1], barrier=None)
+        phases[position] = replace(phase, folded=producer_region)
+    return phases
 
 
 def _ring_possible(phases: list[ScheduledPhase]) -> bool:
@@ -477,13 +659,14 @@ def _counted_source(
     output is exactly the K extent the consumer reduces over."""
     if selected_by_region is None or phase.recompute:
         return None
+    program = selected_by_region[phase.region_id].program
+    rows = program.store.shape[0]
     if phase.body.provider == "g0_range":
-        if not (counted_gemm_enabled() and ring and _counted_producer(phase)):
+        if not (counted_gemm_enabled() and ring and _counted_consumer_body(phase.body, rows)):
             return None
     elif phase.body.provider != "gemv" or not counted_gemv_enabled():
         return None
-    program = selected_by_region[phase.region_id].program
-    if program.store.shape[0] != 1:
+    if rows != 1 and (phase.body.provider != "g0_range" or not counted_batch_enabled()):
         return None
     activation = program.loads[0].value_id
     sources = [
@@ -502,7 +685,9 @@ def _counted_source(
     if producer.body.provider == "g0_range":
         if not _counted_producer_body(producer.body):
             return None
-        if tuple(producer.program.store.shape) != (1, reduction):
+        if tuple(producer.program.store.shape) != (rows, reduction):
+            return None
+        if rows > producer.body.tiles.cta_shape[0]:
             return None
     elif phase.body.provider == "gemv" and counted_attention_producer(producer):
         if _numel(producer.program.store.shape) != reduction:
@@ -548,6 +733,15 @@ def _counted_producer(phase: ScheduledPhase) -> bool:
     return _counted_producer_body(phase.body) and not phase.recompute
 
 
+def _counted_consumer_body(body: BodyConfig, rows: int) -> bool:
+    """A swapAB GEMM whose B loader can wait on counters: unsplit, or (at
+    MEGABAKE_COUNTED_BATCH=1) split-K, which waits per K tile of its range.
+    Its token tile must hold every row."""
+    if not body.name.startswith("g0_range_swapab_") or rows > body.tiles.cta_shape[0]:
+        return False
+    return _counted_producer_body(body) or counted_batch_enabled()
+
+
 def _counted_producer_body(body: BodyConfig) -> bool:
     """An unsplit swapAB GEMM, which publishes a counter per output tile."""
     import re
@@ -576,7 +770,7 @@ def simulate_phase_schedule(schedule: PhaseSchedule) -> ScheduleSimulation:
             raise InvalidSchedule(
                 f"recompute phase {phase.index} follows a distributed phase of its interval"
             )
-        counted = set(phase.counted)
+        counted = set(phase.counted) | ({phase.folded} if phase.folded else set())
         if counted - interval:
             raise InvalidSchedule(
                 f"phase {phase.index} counts on {sorted(counted - interval)} outside its interval"
@@ -1513,6 +1707,8 @@ def _fold_small_intervals(
         for region_id in (conversion.source_region_id, conversion.target_region_id)
     }
 
+    foldable = _norms_between_gemms(selection, selected_by_region)
+
     def rounds(region_id: str) -> int | None:
         selected = selected_by_region[region_id]
         program = selected.program
@@ -1521,6 +1717,9 @@ def _fold_small_intervals(
             or program.family not in _FOLD_FAMILIES
             or program.state_accesses
             or region_id in converted
+            # Folded into its GEMMs instead (_fold_norms), which drops the
+            # norm's work too.
+            or region_id in foldable
         ):
             return None
         count = single_cta_rounds(program, threads)
@@ -1606,6 +1805,42 @@ def _fold_small_intervals(
         for position in range(len(interval))
     )
     return new_order, new_barriers, frozenset(folded)
+
+
+def _norms_between_gemms(selection: BodySelectionPlan, selected_by_region) -> frozenset[str]:
+    """Decode RMSNorms whose producers and readers are all swapAB GEMMs (the
+    candidates of _fold_norms, which checks the rest on the schedule)."""
+    norms = norm_semantics(selection.graph)
+    if not norm_fold_enabled() or not norms or not any(
+        selected.program.family == "attention" and selected.program.state_accesses
+        for selected in selected_by_region.values()
+    ):
+        return frozenset()
+
+    def gemm(region_id: str) -> bool:
+        body = selected_by_region[region_id].body
+        return body.provider == "g0_range" and body.name.startswith("g0_range_swapab_")
+
+    readers: dict[str, list[str]] = {}
+    for selected in selection.selections:
+        for producer in selected.dependencies:
+            readers.setdefault(producer, []).append(selected.region_id)
+    found = set()
+    for region_id, semantics in norms.items():
+        selected = selected_by_region.get(region_id)
+        if selected is None or semantics.weight is None or semantics.residual is not None:
+            continue
+        producers = [r for r in selected.dependencies if r in selected_by_region]
+        consumers = readers.get(region_id, [])
+        if (
+            len(producers) == 1
+            and gemm(producers[0])
+            and "_paired" not in selected_by_region[producers[0]].body.name
+            and consumers
+            and all(gemm(consumer) for consumer in consumers)
+        ):
+            found.add(region_id)
+    return frozenset(found)
 
 
 def _recompute_assignments(

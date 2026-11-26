@@ -273,11 +273,14 @@ def test_forced_split_k_decode_matches_fp32_like_eager(tmp_path, table_launch, m
 def test_spread_split_k_matches_fixed_owner(tmp_path, table_launch, monkeypatch):
     """The spread fixup (every split sums a slice of its tile) adds each
     element's partials in the fixed owner's split order, so four decode
-    calls' logits and KV entries match the fixed owner's bit for bit."""
+    calls' logits and KV entries match the fixed owner's bit for bit. With
+    folded norms (on here) both sum each token's squares over a tile in
+    feature order too."""
     from megabake import make_backend
 
     monkeypatch.setenv("MEGABAKE_SPLIT_K_FORCE", "9,9:3;3,9:3;24,9:3;9,24:4;768,9:3")
     monkeypatch.setenv("MEGABAKE_GEMV", "0")
+    monkeypatch.setenv("MEGABAKE_NORM_FOLD", "1")
     torch.manual_seed(7)
     model = StatefulSmolLMArchitecture(layers=LAYERS, device="cuda", dtype=torch.bfloat16)
     results = {}
@@ -310,6 +313,61 @@ def test_spread_split_k_matches_fixed_owner(tmp_path, table_launch, monkeypatch)
         assert torch.equal(first, second)
     for first, second in zip(results["0"][1], results["1"][1], strict=True):
         assert torch.equal(first, second)
+
+
+def test_folded_norms_decode_as_close_to_fp32_as_eager(tmp_path, table_launch, monkeypatch):
+    """RMSNorms folded into the GEMMs around them (schedule._fold_norms):
+    decode logits and KV entries over four calls stay as close to fp32 as
+    eager bf16 is, and repeat bit for bit (fixed-order sums of squares).
+    Every projection is a split GEMM, so each layer's two norms and the
+    final one fold."""
+    import copy
+
+    from megabake import make_backend
+
+    monkeypatch.setenv("MEGABAKE_SPLIT_K_FORCE", "9,9:3;3,9:3;9,24:4;768,9:3")
+    monkeypatch.setenv("MEGABAKE_GEMV", "0")
+    monkeypatch.setenv("MEGABAKE_NORM_FOLD", "1")
+    torch.manual_seed(7)
+    model = StatefulSmolLMArchitecture(layers=LAYERS, device="cuda", dtype=torch.bfloat16)
+    exact_model = copy.deepcopy(model).float()
+
+    def state(dtype):
+        return [
+            *(torch.zeros(1, 6, 3, 64, device="cuda", dtype=dtype) for _ in range(2 * LAYERS)),
+            *(torch.zeros(1, device="cuda", dtype=torch.int32) for _ in range(LAYERS)),
+        ]
+
+    def relative(actual, expected):
+        return (actual.float() - expected.float()).norm().item() / expected.float().norm().item()
+
+    backend = make_backend(
+        mode="decode", compile_kernel=True, cache=False, dump_dir=tmp_path, scheduler="phase"
+    )
+    optimized = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
+    runs = []
+    with torch.no_grad():
+        for _ in range(2):
+            actual_state, reference_state = state(torch.bfloat16), state(torch.bfloat16)
+            exact_state = state(torch.float32)
+            outputs = []
+            for position, token in enumerate((5, 6, 7, 8)):
+                token_ids = torch.tensor([[token]], device="cuda")
+                position_ids = torch.tensor([[position]], device="cuda")
+                actual = optimized(token_ids, position_ids, *actual_state)
+                expected = model(token_ids, position_ids, *reference_state)
+                exact = exact_model(token_ids, position_ids, *exact_state)
+                assert relative(actual, exact) <= 1.25 * relative(expected, exact) + 1e-3
+                outputs.append(actual.clone())
+            for actual_cache, exact_cache in zip(actual_state, exact_state, strict=True):
+                if actual_cache.dtype != torch.int32:
+                    assert relative(actual_cache[:, :4], exact_cache[:, :4]) <= 2e-2
+            runs.append(outputs)
+    for first, second in zip(*runs, strict=True):
+        assert torch.equal(first, second)
+    compiled = backend.megabake_last_compiled
+    assert sum(bool(phase.folded) for phase in compiled.plan.phases) == 2 * LAYERS
+    assert "fold=True" in compiled.generated.source
 
 
 @pytest.mark.parametrize("tokens", [32, 40])

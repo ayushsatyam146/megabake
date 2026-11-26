@@ -91,7 +91,7 @@ def make_plan_key(
         # The spread split-K fixup changes every split GEMM's kernel.
         "split_spread": os.environ.get("MEGABAKE_SPLIT_SPREAD", "1"),
         # Sibling GEMMs (q, k, v) split jointly to share one wave.
-        "sibling_splits": os.environ.get("MEGABAKE_SIBLING_SPLITS", "0"),
+        "sibling_splits": os.environ.get("MEGABAKE_SIBLING_SPLITS", "auto"),
         # Decode attention's load parallelism knobs change its body.
         "attention_loads": (
             os.environ.get("MEGABAKE_ATTENTION_SCORE_UNROLL"),
@@ -99,11 +99,16 @@ def make_plan_key(
             os.environ.get("MEGABAKE_ATTENTION_VALUE_UNROLL"),
             os.environ.get("MEGABAKE_ATTENTION_STAGED"),
             os.environ.get("MEGABAKE_ATTENTION_STAGES"),
+            os.environ.get("MEGABAKE_ATTENTION_MAX_CHUNKS"),
+            os.environ.get("MEGABAKE_ATTENTION_FORCE_CHUNKS"),
         ),
         "ring_pages": producer_ring_pages(),
         # The device tree's digest: the planner's choices follow its numbers.
         "device": device,
         "stall_inject_ring": os.environ.get("MEGABAKE_STALL_INJECT_RING"),
+        # Folded norms and counted edges at batch > 1 change the schedule.
+        "norm_fold": os.environ.get("MEGABAKE_NORM_FOLD", "0"),
+        "counted_batch": os.environ.get("MEGABAKE_COUNTED_BATCH", "1"),
         # Counted GEMMs change the schedule's barriers.
         "counted_gemm": os.environ.get("MEGABAKE_COUNTED_GEMM", "1"),
         # Counted GEMVs drop the barriers before o and down projections.

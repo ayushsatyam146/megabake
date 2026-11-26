@@ -271,6 +271,10 @@ class HopperWgmmaGemmPersistentKernel:
         stamp_tag: int = 0,
         ring_pages: int = 0,
         split_spread: bool = False,
+        fold: bool = False,
+        fold_width: int = 0,
+        fold_eps: float = 0.0,
+        fold_slots: int = 0,
     ):
         """
         Initializes the configuration for a Hopper dense GEMM kernel.
@@ -398,6 +402,21 @@ class HopperWgmmaGemmPersistentKernel:
         if split_spread and (splits < 2 or paired or not direct_store):
             raise ValueError("the spread fixup needs an unpaired direct-store split GEMM")
         self.split_spread = split_spread
+        # MegaBake: folded RMSNorm (schedule._fold_norms; per phase, fold mode
+        # 1 or 2 at run time). A producer (mode 1) also stores BF16(h * w),
+        # h its stored output and w the norm weight, where the norm's output
+        # lives, and per token the sum of h ** 2 over the elements it stored
+        # into one FP32 slot per (tile, split). A consumer (mode 2) scales its
+        # accumulators by rsqrt(sum of the token's slots / fold_width +
+        # fold_eps) before its epilogue. Both stage through the epilogue
+        # stages (sC), which direct-store GEMMs leave unused.
+        if fold and (not direct_store or not ring_pages):
+            raise ValueError("a folded norm needs a direct-store ring GEMM")
+        self.fold = fold
+        self.fold_width = fold_width
+        self.fold_eps = fold_eps
+        # The most slots per token of any folded norm of the launch.
+        self.fold_slots = fold_slots
 
         self.ab_stage = None
         self.epi_stage = None
@@ -423,6 +442,12 @@ class HopperWgmmaGemmPersistentKernel:
         self.split_ready_barrier = pipeline.NamedBarrier(
             barrier_id=2, num_threads=self.num_mma_threads + 32
         )
+        # Folded norm consumers: the MMA threads that sum one token's slots,
+        # and the butterfly levels that combine them.
+        self.fold_lanes = max(1, self.num_mma_threads // tile_shape_mn[1])
+        # A spread producer's tokens per split.
+        self.fold_spread_tokens = -(-tile_shape_mn[1] // max(1, splits))
+        self.fold_levels = self.fold_lanes.bit_length() - 1
 
     def _setup_attributes(self):
         """Set up configurations that are dependent on GEMM inputs
@@ -750,6 +775,7 @@ class HopperWgmmaGemmPersistentKernel:
         epilogue_state=None,
         stream_tag=None,
         publish=None,
+        fold_state=None,
     ):
         """Run one table-launched phase whose TMA descriptors live in global
         memory. ``prepared`` is this variant's ``prepare`` result; the kernel
@@ -796,6 +822,7 @@ class HopperWgmmaGemmPersistentKernel:
             epilogue_state,
             stream_tag,
             publish,
+            fold_state,
         )
 
     @cute.jit
@@ -1174,6 +1201,7 @@ class HopperWgmmaGemmPersistentKernel:
         epilogue_state=None,
         stream_tag=None,
         publish=None,
+        fold_state=None,
     ):
         """
         GPU device kernel performing the batched GEMM computation.
@@ -1420,16 +1448,21 @@ class HopperWgmmaGemmPersistentKernel:
                                 if k_tile % 32 == 0:
                                     lane = cute.arch.lane_idx()
                                     wait_tile = k_tile + lane
+                                    wait_index = wait_base + wait_tile
+                                    if cutlass.const_expr(self.splits > 1):
+                                        # A split's K tiles start at its range
+                                        # (schedule.counted_batch_enabled).
+                                        wait_index = wait_index + tile_coord_mnl[2] * k_tile_cnt
                                     wait_seen = cutlass.Int32(1)
                                     if wait_tile < k_tile_cnt:
                                         wait_seen = cute.arch.load(
-                                            wait_counters.iterator + wait_base + wait_tile,
+                                            wait_counters.iterator + wait_index,
                                             cutlass.Int32, sem="acquire", scope="gpu",
                                         )
                                     while cute.arch.vote_any_sync(wait_seen < cutlass.Int32(1)):
                                         if wait_tile < k_tile_cnt:
                                             wait_seen = cute.arch.load(
-                                                wait_counters.iterator + wait_base + wait_tile,
+                                                wait_counters.iterator + wait_index,
                                                 cutlass.Int32, sem="acquire", scope="gpu",
                                             )
                                     cute.arch.fence_proxy("async.global")
@@ -1725,6 +1758,17 @@ class HopperWgmmaGemmPersistentKernel:
                         with cute.arch.elect_one():
                             cute.arch.mbarrier_arrive(ring_empty + page)
                         page, lap = self._ring_advance(page, lap, 1)
+            fold_words = None
+            if cutlass.const_expr(self.fold):
+                # Folded norm consumer: the tokens' scales, while the first
+                # page's B loads.
+                fold_words = self._fold_words(storage)
+                if work_tile.is_valid_tile:
+                    self._fold_scales(
+                        fold_words,
+                        fold_state,
+                        tidx - self.num_dma_warp_groups * self.num_threads_per_warp_group,
+                    )
             while work_tile.is_valid_tile:
                 tile_coord_mnl = work_tile.tile_idx
                 if cutlass.const_expr(self.stamp_address != 0):
@@ -1854,6 +1898,8 @@ class HopperWgmmaGemmPersistentKernel:
                         c_extent,
                         epilogue_state,
                         c_address,
+                        fold_words,
+                        fold_state,
                     )
                     run_epilogue = False
                 elif cutlass.const_expr(self.splits > 1):
@@ -1885,6 +1931,8 @@ class HopperWgmmaGemmPersistentKernel:
                             c_address,
                             c_extent,
                             epilogue_state,
+                            fold_words,
+                            fold_state,
                         )
                 else:
                     if run_epilogue:
@@ -1909,6 +1957,9 @@ class HopperWgmmaGemmPersistentKernel:
                             c_extent,
                             epilogue_state,
                             c_address,
+                            fold_words,
+                            fold_state,
+                            tidx - self.num_dma_warp_groups * self.num_threads_per_warp_group,
                         )
 
                 if cutlass.const_expr(publish is not None and self.direct_store):
@@ -2083,6 +2134,8 @@ class HopperWgmmaGemmPersistentKernel:
         c_extent,
         epilogue_state,
         c_address,
+        fold_words=None,
+        fold_state=None,
     ):
         """Spread split-K fixup (see ``split_spread``). Partials are
         element-major in the epilogue's register order (``tRS_rAcc``), so a
@@ -2123,6 +2176,58 @@ class HopperWgmmaGemmPersistentKernel:
             epilogue_state = epilogue_state()
         epi_coordinates = thr_copy_r2s.partition_S(cute.make_identity_tensor(self.epi_tile))
         epi_columns = self.tile_shape_mnk[1] // self.epi_tile[1]
+        fold_mode = cutlass.Int32(0)
+        fold = None
+        if cutlass.const_expr(self.fold):
+            fold = fold_state()
+            fold_mode = fold[0]
+            self._fold_clear(fold_words, fold_mode, mma_thread)
+        if cutlass.const_expr(self.fold):
+            if fold_mode == 1:
+                # A folded norm's producer: split s takes the tile's tokens
+                # [s * T, (s + 1) * T) for every feature instead, so each
+                # token's sum of squares over the tile is one split's.
+                self._spread_tokens(
+                    tRS_rAcc, partials, first, tile_elements, split, epi_coordinates,
+                    epi_columns, size_tRS_rD, tile_coord_mnl, bias_address, c_extent,
+                    epilogue_state, c_address, gC_mnl_slice, fold_words, fold,
+                )
+                self._fold_sums(
+                    fold_words, fold, mma_thread, tile_coord_mnl, c_extent,
+                    mma_thread // self.fold_spread_tokens == split,
+                )
+            else:
+                self._spread_slices(
+                    tRS_rAcc, partials, first, tile_elements, split, per, epi_coordinates,
+                    epi_columns, size_tRS_rD, tile_coord_mnl, bias_address, c_extent,
+                    epilogue_state, c_address, gC_mnl_slice, fold_words, fold, fold_mode,
+                )
+        else:
+            self._spread_slices(
+                tRS_rAcc, partials, first, tile_elements, split, per, epi_coordinates,
+                epi_columns, size_tRS_rD, tile_coord_mnl, bias_address, c_extent,
+                epilogue_state, c_address, gC_mnl_slice, fold_words, fold, fold_mode,
+            )
+        # Reconverge before the next tile's wgmma (see _store_tile).
+        self.epilog_sync_barrier.arrive_and_wait()
+
+    @cute.jit
+    def _spread_element(
+        self, value, index, epi_coordinates, epi_columns, size_tRS_rD, tile_coord_mnl,
+        bias_address, c_extent, epilogue_state, c_address, gC_mnl_slice, fold_words, fold,
+        fold_mode,
+    ):
+        """Store slot ``index`` of this thread's tile (its summed ``value``)
+        through the epilogue (bias, fused kinds, bounds)."""
+        epi_idx = index // size_tRS_rD
+        coordinate = epi_coordinates[index % size_tRS_rD]
+        row = epi_idx // epi_columns * self.epi_tile[0] + coordinate[0]
+        column = epi_idx % epi_columns * self.epi_tile[1] + coordinate[1]
+        feature = tile_coord_mnl[0] * self.tile_shape_mnk[0] + row
+        token = tile_coord_mnl[1] * self.tile_shape_mnk[1] + column
+        if cutlass.const_expr(self.fold):
+            if fold_mode == 2:
+                value = value * fold_words[column]
         if cutlass.const_expr(self.bias_features > 0):
             bias = cute.make_tensor(
                 cute.make_ptr(
@@ -2130,6 +2235,36 @@ class HopperWgmmaGemmPersistentKernel:
                 ),
                 cute.make_layout(self.bias_features),
             )
+            if cutlass.const_expr(self.bias_along_m):
+                value = value + bias[feature].to(cutlass.Float32)
+            else:
+                value = value + bias[token].to(cutlass.Float32)
+        if cutlass.const_expr(len(self.epilogues) == 0):
+            out = value.to(self.c_dtype)
+            store_bf16_if(
+                c_address + (cutlass.Int64(feature) + cutlass.Int64(token) * c_extent[0]) * 2,
+                out,
+                cutlass.Int32(feature < c_extent[0] and token < c_extent[1]),
+            )
+            if cutlass.const_expr(self.fold):
+                self._fold_store(fold_words, fold, out, row, column, feature, token, c_extent)
+        elif feature < c_extent[0] and token < c_extent[1]:
+            out = self._apply_epilogue(
+                value.to(self.c_dtype), value, value, token, feature, epilogue_state
+            )
+            gC_mnl_slice[row, column] = out
+            if cutlass.const_expr(self.fold):
+                self._fold_store(fold_words, fold, out, row, column, feature, token, c_extent)
+
+    @cute.jit
+    def _spread_slices(
+        self, tRS_rAcc, partials, first, tile_elements, split, per: cutlass.Constexpr,
+        epi_coordinates, epi_columns, size_tRS_rD, tile_coord_mnl, bias_address, c_extent,
+        epilogue_state, c_address, gC_mnl_slice, fold_words, fold, fold_mode,
+    ):
+        """Split s sums and stores slots [s * per, (s + 1) * per) of every
+        thread (see _reduce_spread)."""
+        count = cute.size(tRS_rAcc)
         # A split count that does not divide the elements leaves the last
         # split a partial slice: its indices past the end repeat the last
         # element, which it then stores again with the same value (no branch).
@@ -2151,31 +2286,51 @@ class HopperWgmmaGemmPersistentKernel:
             index = split * per + j
             if cutlass.const_expr(count % self.splits != 0):
                 index = cutlass.min(index, cutlass.Int32(count - 1))
+            self._spread_element(
+                totals[j], index, epi_coordinates, epi_columns, size_tRS_rD, tile_coord_mnl,
+                bias_address, c_extent, epilogue_state, c_address, gC_mnl_slice, fold_words,
+                fold, fold_mode,
+            )
+
+    @cute.jit
+    def _spread_tokens(
+        self, tRS_rAcc, partials, first, tile_elements, split, epi_coordinates, epi_columns,
+        size_tRS_rD, tile_coord_mnl, bias_address, c_extent, epilogue_state, c_address,
+        gC_mnl_slice, fold_words, fold,
+    ):
+        """Split s sums and stores the slots of every thread whose token is
+        one of the tile's [s * T, (s + 1) * T), T = fold_spread_tokens. Each
+        element still sums every split's partial in split order."""
+        count = cute.size(tRS_rAcc)
+        totals = cute.make_rmem_tensor(cute.make_layout(count), self.acc_dtype)
+        for index in cutlass.range_constexpr(count):
             epi_idx = index // size_tRS_rD
-            coordinate = epi_coordinates[index % size_tRS_rD]
-            row = epi_idx // epi_columns * self.epi_tile[0] + coordinate[0]
-            column = epi_idx % epi_columns * self.epi_tile[1] + coordinate[1]
-            feature = tile_coord_mnl[0] * self.tile_shape_mnk[0] + row
-            token = tile_coord_mnl[1] * self.tile_shape_mnk[1] + column
-            value = totals[j]
-            if cutlass.const_expr(self.bias_features > 0):
-                if cutlass.const_expr(self.bias_along_m):
-                    value = value + bias[feature].to(cutlass.Float32)
-                else:
-                    value = value + bias[token].to(cutlass.Float32)
-            if cutlass.const_expr(len(self.epilogues) == 0):
-                store_bf16_if(
-                    c_address
-                    + (cutlass.Int64(feature) + cutlass.Int64(token) * c_extent[0]) * 2,
-                    value.to(self.c_dtype),
-                    cutlass.Int32(feature < c_extent[0] and token < c_extent[1]),
+            column = (
+                epi_idx % epi_columns * self.epi_tile[1]
+                + epi_coordinates[index % size_tRS_rD][1]
+            )
+            total = cutlass.Float32(0.0)
+            if column // self.fold_spread_tokens == split:
+                for other in cutlass.range_constexpr(self.splits):
+                    total = total + cute.arch.load(
+                        partials.iterator + first + other * tile_elements
+                        + index * self.num_mma_threads,
+                        cutlass.Float32,
+                        cop="cg",
+                    )
+            totals[index] = total
+        for index in cutlass.range_constexpr(count):
+            epi_idx = index // size_tRS_rD
+            column = (
+                epi_idx % epi_columns * self.epi_tile[1]
+                + epi_coordinates[index % size_tRS_rD][1]
+            )
+            if column // self.fold_spread_tokens == split:
+                self._spread_element(
+                    totals[index], index, epi_coordinates, epi_columns, size_tRS_rD,
+                    tile_coord_mnl, bias_address, c_extent, epilogue_state, c_address,
+                    gC_mnl_slice, fold_words, fold, cutlass.Int32(1),
                 )
-            elif feature < c_extent[0] and token < c_extent[1]:
-                gC_mnl_slice[row, column] = self._apply_epilogue(
-                    value.to(self.c_dtype), value, value, token, feature, epilogue_state
-                )
-        # Reconverge before the next tile's wgmma (see _store_tile).
-        self.epilog_sync_barrier.arrive_and_wait()
 
     @cute.jit
     def _store_tile(
@@ -2200,10 +2355,19 @@ class HopperWgmmaGemmPersistentKernel:
         c_extent=None,
         epilogue_state=None,
         c_address=None,
+        fold_words=None,
+        fold_state=None,
+        mma_thread=None,
     ):
         # Epilogue
         if cutlass.const_expr(len(self.epilogues) > 0):
             epilogue_state = epilogue_state()
+        fold_mode = cutlass.Int32(0)
+        fold = None
+        if cutlass.const_expr(self.fold):
+            fold = fold_state()
+            fold_mode = fold[0]
+            self._fold_clear(fold_words, fold_mode, mma_thread)
         tCgC_for_tma_partition = cute.zipped_divide(gC_mnl_slice, self.epi_tile)
 
         # thread(b)lock-partition for (s)mem to (g)mem copy (bSG_)
@@ -2238,6 +2402,15 @@ class HopperWgmmaGemmPersistentKernel:
             # Copy from accumulators to D registers
             for epi_v in cutlass.range_constexpr(size_tRS_rD):
                 tRS_rD[epi_v] = tRS_rAcc[epi_idx * size_tRS_rD + epi_v]
+            if cutlass.const_expr(self.fold):
+                # A folded norm's consumer scales each token's accumulators.
+                if fold_mode == 2:
+                    fold_m, fold_n = epi_tile_layout.get_hier_coord(epi_idx)
+                    for epi_v in cutlass.range_constexpr(size_tRS_rD):
+                        coordinate = epi_coordinates[epi_v]
+                        tRS_rD[epi_v] = tRS_rD[epi_v] * fold_words[
+                            fold_n * self.epi_tile[1] + coordinate[1]
+                        ]
             if cutlass.const_expr(self.bias_features > 0):
                 # addmm: add the output feature's bias in FP32, then round once.
                 epi_m, epi_n = epi_tile_layout.get_hier_coord(epi_idx)
@@ -2280,9 +2453,14 @@ class HopperWgmmaGemmPersistentKernel:
                             tRS_rD_out[epi_v],
                             cutlass.Int32(feature < c_extent[0] and token < c_extent[1]),
                         )
+                        if cutlass.const_expr(self.fold):
+                            self._fold_store(
+                                fold_words, fold, tRS_rD_out[epi_v],
+                                row, column, feature, token, c_extent,
+                            )
                     elif feature < c_extent[0] and token < c_extent[1]:
                         # swapAB: CUTLASS rows are the source GEMM's columns.
-                        gC_mnl_slice[row, column] = self._apply_epilogue(
+                        out = self._apply_epilogue(
                             tRS_rD_out[epi_v],
                             tRS_rD[epi_v],
                             tRS_rD[epi_v],
@@ -2290,6 +2468,12 @@ class HopperWgmmaGemmPersistentKernel:
                             feature,
                             epilogue_state,
                         )
+                        gC_mnl_slice[row, column] = out
+                        if cutlass.const_expr(self.fold):
+                            self._fold_store(
+                                fold_words, fold, out,
+                                row, column, feature, token, c_extent,
+                            )
                 continue
 
             # Copy from D registers to shared memory
@@ -2320,6 +2504,8 @@ class HopperWgmmaGemmPersistentKernel:
 
             self.epilog_sync_barrier.arrive_and_wait()
 
+        if cutlass.const_expr(self.fold):
+            self._fold_sums(fold_words, fold, mma_thread, tile_coord_mnl, c_extent)
         if cutlass.const_expr(self.direct_store):
             # MegaBake: reconverge the MMA warpgroup after its per-element
             # stores before the next tile's wgmma.
@@ -2335,11 +2521,16 @@ class HopperWgmmaGemmPersistentKernel:
         c_address,
         c_extent,
         epilogue_state,
+        fold_words=None,
+        fold_state=None,
     ):
         """Store one paired tile from registers: output feature f of the tile
         combines row f of the first product (accumulator rows 0-63) with row
         f of the second (rows 64-127) through the fused epilogue."""
         epilogue_state = epilogue_state()
+        fold_mode = cutlass.Int32(0)
+        if cutlass.const_expr(self.fold):
+            fold_mode = fold_state()[0]
         # swapAB writes C^T, so C is M-major: features are contiguous.
         out = cute.make_tensor(
             cute.make_ptr(self.c_dtype, c_address, cute.AddressSpace.gmem, assumed_align=16),
@@ -2363,16 +2554,125 @@ class HopperWgmmaGemmPersistentKernel:
                 )
                 if feature < c_extent[0] and token < c_extent[1]:
                     first = tRS_rAcc[epi_n * size_tRS_rD + epi_v]
+                    second = tRS_rAcc[(epi_columns + epi_n) * size_tRS_rD + epi_v]
+                    if cutlass.const_expr(self.fold):
+                        # A folded norm's consumer scales both products.
+                        if fold_mode == 2:
+                            scale = fold_words[epi_n * self.epi_tile[1] + coordinate[1]]
+                            first = first * scale
+                            second = second * scale
                     out[feature, token] = self._apply_epilogue(
                         first.to(self.c_dtype),
                         first,
-                        tRS_rAcc[(epi_columns + epi_n) * size_tRS_rD + epi_v],
+                        second,
                         token,
                         feature,
                         epilogue_state,
                     )
         # Reconverge before the next tile's wgmma (see _store_tile).
         self.epilog_sync_barrier.arrive_and_wait()
+
+    def _fold_words(self, storage):
+        """The epilogue stages as FP32 words: a folded norm consumer's token
+        scales, or its producer's tile of squares (feature-major)."""
+        # codegen checks that the stages hold a tile of FP32 squares.
+        words = self.tile_shape_mnk[0] * self.tile_shape_mnk[1]
+        return cute.make_tensor(
+            cute.make_ptr(
+                cutlass.Float32,
+                storage.sC.data_ptr().toint(),
+                cute.AddressSpace.smem,
+                assumed_align=16,
+            ),
+            cute.make_layout(words),
+        )
+
+    @cute.jit
+    def _fold_scales(self, fold_words, fold_state, mma_thread):
+        """Consumer (mode 2): rsqrt(mean of h ** 2 + eps) of every token of
+        the tile into fold_words, from the producer's slots in their fixed
+        order (the token's lanes sum consecutive runs, then pairwise)."""
+        mode, partials, base, count, _, _ = fold_state()
+        lanes = self.fold_lanes
+        per = -(-self.fold_slots // lanes)
+        if mode == 2:
+            token = mma_thread // lanes
+            part = mma_thread % lanes
+            # Every slot's load is issued before the first add (one L2
+            # round trip; a loop waited once per few slots: +40 us per
+            # interval at batch 64), then the sums run in slot order.
+            first = base + token * count + part * per
+            last = base + token * count + count - 1
+            values = cute.make_rmem_tensor(cute.make_layout(per), cutlass.Float32)
+            for j in cutlass.range_constexpr(per):
+                values[j] = cute.arch.load(
+                    partials.iterator + cutlass.min(first + j, last), cutlass.Float32, cop="cg"
+                )
+            total = cutlass.Float32(0.0)
+            for j in cutlass.range_constexpr(per):
+                if part * per + j < count:
+                    total = total + values[j]
+            for level in cutlass.range_constexpr(self.fold_levels):
+                total = total + cute.arch.shuffle_sync_bfly(total, offset=1 << level)
+            if part == 0:
+                fold_words[token] = cute.rsqrt(
+                    total / cutlass.Float32(self.fold_width) + cutlass.Float32(self.fold_eps)
+                )
+            self.epilog_sync_barrier.arrive_and_wait()
+
+    @cute.jit
+    def _fold_clear(self, fold_words, fold_mode, mma_thread):
+        """Producer (mode 1): zero the tile of squares before the stores."""
+        if fold_mode == 1:
+            words = self.tile_shape_mnk[0] * self.tile_shape_mnk[1]
+            for i in cutlass.range_constexpr(words // self.num_mma_threads):
+                fold_words[mma_thread + i * self.num_mma_threads] = cutlass.Float32(0.0)
+            self.epilog_sync_barrier.arrive_and_wait()
+
+    @cute.jit
+    def _fold_store(self, fold_words, fold, out, row, column, feature, token, c_extent):
+        """Producer (mode 1): BF16(h * w) where the norm's output lives, and
+        h ** 2 into the tile of squares, for one stored element h. ``fold``
+        is the phase's fold_state()."""
+        fold_mode, _, _, _, weight_address, folded_address = fold
+        if fold_mode == 1:
+            h = out.to(cutlass.Float32)
+            weight = cute.make_tensor(
+                cute.make_ptr(cutlass.BFloat16, weight_address, cute.AddressSpace.gmem, assumed_align=2),
+                cute.make_layout(c_extent[0]),
+            )
+            inside = feature < c_extent[0] and token < c_extent[1]
+            store_bf16_if(
+                folded_address
+                + (cutlass.Int64(feature) + cutlass.Int64(token) * c_extent[0]) * 2,
+                (h * weight[cutlass.min(feature, c_extent[0] - 1)].to(cutlass.Float32)).to(
+                    cutlass.BFloat16
+                ),
+                cutlass.Int32(inside),
+            )
+            if inside:
+                fold_words[row * self.tile_shape_mnk[1] + column] = h * h
+
+    @cute.jit
+    def _fold_sums(self, fold_words, fold, mma_thread, tile_coord_mnl, c_extent, owned=True):
+        """Producer (mode 1): each token's sum of squares over the tile's
+        features, in feature order, into the token's slot of this tile
+        (``owned``: this CTA stored the token's elements)."""
+        fold_mode, partials, base, count, _, _ = fold
+        if fold_mode == 1:
+            self.epilog_sync_barrier.arrive_and_wait()
+            tokens = self.tile_shape_mnk[1]
+            if mma_thread < tokens:
+                total = cutlass.Float32(0.0)
+                for feature in cutlass.range_constexpr(self.tile_shape_mnk[0]):
+                    total = total + fold_words[feature * tokens + mma_thread]
+                token = tile_coord_mnl[1] * tokens + mma_thread
+                if token < c_extent[1] and owned:
+                    cute.arch.store(
+                        partials.iterator + base + token * count + tile_coord_mnl[0],
+                        total,
+                        cop="cg",
+                    )
 
     @cute.jit
     def _apply_epilogue(self, plain, accumulator, accumulator_1, token, feature, epilogue_state):

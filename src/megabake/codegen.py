@@ -68,7 +68,13 @@ from .runtime import (
     stall_inject_phase,
     stall_timeout_ns,
 )
-from .schedule import EventSchedule, counted_attention_producer, counter_block
+from .schedule import (
+    EventSchedule,
+    counted_attention_producer,
+    counter_block,
+    fold_consumers,
+    norm_semantics,
+)
 
 
 class UnsupportedCodegen(ValueError):
@@ -947,7 +953,13 @@ def _emit_table_module(
         else:
             gemv_wait_bases[phase.index] = offset
             wait_blocks[phase.index] = block
-        wait_counters += -(-math.prod(producer.program.store.shape) // block)
+        # A GEMM producer counts per output column tile (its token tile holds
+        # every row, schedule._counted_source); attention per row and head.
+        wait_counters += (
+            -(-producer.program.store.shape[-1] // block)
+            if producer.body.provider == "g0_range"
+            else -(-math.prod(producer.program.store.shape) // block)
+        )
 
     for phase in plan.phases:
         selection = selected[phase.region_id]
@@ -1366,16 +1378,84 @@ def _emit_table_module(
             counter_count = max(counter_count, counter_offset)
         if phase.barrier is not None:
             float_offset, counter_offset = 0, STALL_COUNTER_SLOTS + wait_counters
+    def _spread_split(spec, gemm_variant) -> bool:
+        """Whether the variant takes the spread split-K fixup."""
+        return bool(
+            split_spread_enabled()
+            and spec["splits"] > 1
+            and spec["swap_ab"]
+            and not spec["paired"]
+            # Every split waits on its tile's others: one wave of items.
+            and gemm_variant_units.get(gemm_variant, 0) <= plan.launch.grid_size
+        )
+
+    # Folded norms (schedule._fold_norms): the norm phase runs no tiles; its
+    # producer GEMM's epilogue (mode 1) writes BF16(h * w) where the norm's
+    # output lives and per-token sums of squares into FP32 slots of its own,
+    # past every interval's phase scratch; its consumers (mode 2) read them.
+    fold_rows: dict[int, tuple[int, int, int]] = {}
+    fold_slots: dict[int, tuple[int, int]] = {}
+    fold_shapes: set[tuple[int, float]] = set()
+    norms = norm_semantics(plan.selection.graph if plan.selection is not None else None)
+    for index, phase in enumerate(plan.phases):
+        if not phase.folded:
+            continue
+        phase_units[phase.index] = 0
+        phase_tiles[index] = 0
+        producer = phase_of_region[phase.folded]
+        consumers = fold_consumers(plan.phases, phase.region_id)
+        if producer.index in fold_rows or any(c.index in fold_rows for c in consumers):
+            raise UnsupportedCodegen(f"phase {producer.index} folds more than one norm")
+        semantics = norms[phase.region_id]
+        fold_shapes.add((semantics.width, semantics.epsilon))
+        # One slot per token for each 64-feature output tile: a spread
+        # producer's splits take whole tokens (_spread_tokens).
+        count = -(-semantics.width // 64)
+        rows = producer.body.tiles.cta_shape[0]
+        fold_rows[producer.index] = (1, float_elements, count)
+        for consumer in consumers:
+            fold_rows[consumer.index] = (2, float_elements, count)
+        float_elements += rows * count
+        fold_slots[producer.index] = (
+            _tensor_argument_index(
+                tensor_arguments,
+                _tensor_name(tensor_arguments, semantics.weight, phase.region_id, "input"),
+            ),
+            _tensor_argument_index(
+                tensor_arguments,
+                _tensor_name(tensor_arguments, selected[phase.region_id].outputs[0], phase.region_id, "output"),
+            ),
+        )
+    if len(fold_shapes) > 1:
+        raise UnsupportedCodegen(f"folded norms of several widths or epsilons: {sorted(fold_shapes)}")
+    fold_variants = {gemm_rows[gemm_of_phase[index]][0] for index in fold_rows}
+    # The producer's slots sit after every GEMM row's own resolved slots.
+    fold_slot_column = GEMM_PHASE_SLOT_COLUMN + max(gemm_resolved_columns.values(), default=0)
+    for index, (weight_slot, folded_slot) in fold_slots.items():
+        row = phase_rows[index]
+        row = row + (0,) * (6 + fold_slot_column - len(row))
+        phase_rows[index] = (*row[: 6 + fold_slot_column], weight_slot, folded_slot, *row[6 + fold_slot_column :])
+        gemm_resolved_columns[index] = fold_slot_column - GEMM_PHASE_SLOT_COLUMN + 2
     # Counted GEMM rows: column 4 is the mode (1 publishes per output tile,
     # 2 waits per K tile), column 5 the counter base. Unsplit GEMM rows use
-    # neither column otherwise.
+    # neither column otherwise. A split-K consumer's columns 4 and 5 locate
+    # its partials, so its mode and base go in two trailing columns
+    # (_SPLIT_WAIT_COLUMN).
+    split_waits = {
+        phase.index: gemm_wait_bases[phase.index]
+        for phase in plan.phases
+        if phase.index in gemm_wait_bases and split_k(phase.body) > 1
+    }
+    split_wait_variants = {
+        gemm_rows[gemm_of_phase[index]][0] for index in split_waits
+    }
     for index, phase in enumerate(plan.phases):
         if phase.index in publish_bases and phase.index in gemm_wait_bases:
             raise UnsupportedCodegen(f"phase {phase.index} would both publish and wait")
         if phase.index in publish_bases:
             row = phase_rows[index]
             phase_rows[index] = (*row[:4], 1, publish_bases[phase.index], *row[6:])
-        if phase.index in gemm_wait_bases:
+        if phase.index in gemm_wait_bases and phase.index not in split_waits:
             row = phase_rows[index]
             phase_rows[index] = (*row[:4], 2, gemm_wait_bases[phase.index], *row[6:])
         if phase.index in gemv_wait_bases:
@@ -1446,6 +1526,9 @@ def _emit_table_module(
     # four 64 x min(32, rows) BF16 stages (_sm90_compute_tile_shape_or_override).
     ring_page_bytes = (64 * 64 + ring_rows * 64) * 2
     ring_epilogue_bytes = 4 * 64 * min(32, ring_rows) * 2
+    # A folded norm's producer stages a 64-feature tile of FP32 squares there.
+    if fold_variants and ring_epilogue_bytes < 64 * ring_rows * 4:
+        raise UnsupportedCodegen("the epilogue stages cannot hold a folded norm's squares")
     ring_pages = 0
     if producer:
         # The ring keeps GEMM state in shared memory across phases, so every
@@ -1510,14 +1593,12 @@ def _emit_table_module(
             + (f"    epilogues=({epilogues}),\n" if kinds else "")
             + ("    paired=True,\n" if spec["paired"] else "")
             + (f"    ring_pages={ring_pages},\n" if ring_pages else "")
+            + ("    split_spread=True,\n" if _spread_split(spec, gemm_variant) else "")
             + (
-                "    split_spread=True,\n"
-                if split_spread_enabled()
-                and spec["splits"] > 1
-                and spec["swap_ab"]
-                and not spec["paired"]
-                # Every split waits on its tile's others: one wave of items.
-                and gemm_variant_units.get(gemm_variant, 0) <= plan.launch.grid_size
+                f"    fold=True,\n    fold_width={next(iter(fold_shapes))[0]},\n"
+                f"    fold_eps={next(iter(fold_shapes))[1]!r},\n"
+                f"    fold_slots={max(count for _, _, count in fold_rows.values())},\n"
+                if gemm_variant in fold_variants
                 else ""
             )
             + (
@@ -1612,6 +1693,28 @@ def _emit_table_module(
                 *(
                     ["                publish=(phase_counters, phase_table[phase, 4], phase_table[phase, 5]),"]
                     if publish_bases and spec["splits"] == 1
+                    else [
+                        "                publish=(phase_counters, phase_table[phase, "
+                        + _SPLIT_WAIT_COLUMN
+                        + "], phase_table[phase, "
+                        + _SPLIT_WAIT_COLUMN
+                        + " + 1]),"
+                    ]
+                    if gemm_variant in split_wait_variants
+                    else []
+                ),
+                *(
+                    [
+                        "                fold_state=lambda: (",
+                        f"                    phase_table[phase, {_FOLD_COLUMN}],",
+                        "                    phase_floats,",
+                        f"                    phase_table[phase, {_FOLD_COLUMN} + 1],",
+                        f"                    phase_table[phase, {_FOLD_COLUMN} + 2],",
+                        f"                    _slot_address(addresses, phase, {fold_slot_column}),",
+                        f"                    _slot_address(addresses, phase, {fold_slot_column + 1}),",
+                        "                ),",
+                    ]
+                    if gemm_variant in fold_variants
                     else []
                 ),
                 "            )",
@@ -1649,12 +1752,26 @@ def _emit_table_module(
     # the stream-table row its closing barrier streams weights from (0: none).
     # The last column: an attention phase's head counter base (0: none).
     head_publish_column = width + 1 + (1 if streaming else 0)
+    # With split-K consumers that count: their wait mode (2) and base.
+    split_wait_column = head_publish_column + 1
+    # With folded norms: the fold mode, slot base and slots per token.
+    fold_column = split_wait_column + (2 if split_waits else 0)
     phase_table = tuple(
         row
         + (0,) * (width - len(row))
         + (phase_units[plan.phases[index].index],)
         + ((stream_issues.get(index, 0),) if streaming else ())
         + (head_publish_bases.get(plan.phases[index].index, 0),)
+        + (
+            (
+                (2, split_waits[plan.phases[index].index])
+                if plan.phases[index].index in split_waits
+                else (0, 0)
+            )
+            if split_waits
+            else ()
+        )
+        + (fold_rows.get(plan.phases[index].index, (0, 0, 0)) if fold_rows else ())
         for index, row in enumerate(phase_rows)
     )
     # Resolved slot addresses: the slot behind each phase's tensor column
@@ -1734,7 +1851,9 @@ def _emit_table_module(
     dispatch = "\n".join(
         f"            if variant == {runner_id}:\n" + "\n".join("    " + line for line in lines)
         for runner_id, _, lines in runner_variants.values()
-    ).replace(_HEAD_PUBLISH_COLUMN, str(head_publish_column))
+    ).replace(_HEAD_PUBLISH_COLUMN, str(head_publish_column)).replace(
+        _SPLIT_WAIT_COLUMN, str(split_wait_column)
+    ).replace(_FOLD_COLUMN, str(fold_column))
     # Per-call boundary addresses arrive through a host-mapped ring of
     # buffers whose base never changes; the call counter selects this call's
     # entry, whose first word repeats the counter. The first CTA checks it and
@@ -2167,6 +2286,8 @@ def launch(
 # Placeholder in runner lines for the phase table's head-publish column,
 # whose index is known only once every row is.
 _HEAD_PUBLISH_COLUMN = "__HEAD_PUBLISH_COLUMN__"
+_SPLIT_WAIT_COLUMN = "__SPLIT_WAIT_COLUMN__"
+_FOLD_COLUMN = "__FOLD_COLUMN__"
 
 # Table GEMM rows: variant, A, B, C, bias + 1, the second A slot + 1, the
 # fused epilogue kind (0: plain), then the slots of that epilogue's tensors.

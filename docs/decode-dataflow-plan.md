@@ -6,7 +6,12 @@ Status: proposal, 2026-11-25; updated 2026-11-26.
 - Step 2 was built, measured and reverted (§8.6). With barriers and about one item per CTA per phase, claiming cannot rebalance, and the claim path cost 47-134 µs at b32/b64. No step 2 code is in the tree.
 - The owner tail is fixed (§8.7, branch `dataflow-e2e`): a spread split-K fixup, plus a register-lean decode value sum. b64 2,027/4,564 → 1,555/4,117 µs, b32 1,468/2,740 → 1,362/2,644 µs (ctx16/ctx2048); b1 unchanged.
 - Step 6's attention body is built (§8.8, same branch), in a different form from §5: K/V rows staged with `cp.async` into the ring's idle B slots, scores and value sums on `mma.sync` tensor cores. ctx2048: b64 4,112 → 2,878 µs (−30%), b32 2,583 → 1,982 µs (−23%), b1 1,155 → 1,118 µs; ctx16 unchanged. Marginal KV bandwidth 1.7 → 3.2-3.4 TB/s at b32/b64 (gate: 4).
-- Steps 3 and 4 are not implemented. Step 5 was probed only (§8.8): fewer ring pages at b64 cost ~1%.
+- The rest of the plan was built or probed (§8.9, same branch). b32 1,357/1,975 → 1,257/1,888 µs, b64 1,556/2,880 → 1,545/2,835 µs, b1 unchanged.
+  - The b32 gain comes from sibling splits, now chosen by token tile (on at ≤ 32 rows).
+  - Step 4: counted GEMM → GEMM edges at b>1, into split-K consumers (gate/up → down-proj). b64 −11/−45 µs; b32 within noise.
+  - Step 3, the norm fold, is built and verified but slower: b64 ctx16 1,541 → 1,975-2,028 µs. It stays opt-in (`MEGABAKE_NORM_FOLD=1`). The fold code alone, compiled in but unused, costs +80 µs: a new coupling through code size (§7).
+  - Step 5 probe: 8 ring pages, +20 µs. Step 6 item 3: the model keeps 16 chunks; forcing 32 measured +257 µs at b1 ctx2048.
+  - Not built: zero barriers with a global ticket (rest of step 4), attention → O-proj counting, step 6 item 2.
 
 Source data: `artifacts/llama1b_decode_sweep/` (Nsight Systems, Nsight Compute,
 and the per-CTA timer build on an H200 with 132 SMs; Llama-3.2-1B decode,
@@ -173,12 +178,12 @@ The top stall is barriers at b64 (9.0 cycles per issued instruction). At b1 it i
 |---|---|---|
 | The producer warp exists only if *every* GEMM is unsplit swapAB with 16-row token tiles (`planner.producer_possible`) | No producer once any GEMM splits or batch exceeds 16 | **Resolved.** [`planner.ring_token_tile`](../src/megabake/planner.py#L776) accepts split bodies and one token tile of 16, 32 or 64 rows per launch |
 | The weight ring refuses split-K (`cutlass_gemm.py:377`) | Split and ring are exclusive | **Resolved.** The guard is lifted ([cutlass_gemm.py:382](../src/megabake/bodies/cuda/sm90/cutlass_gemm.py#L382)); split-K's published count moved from slot 1, which held the ring's stall base, to slot 4 |
-| Counted (barrier-free) GEMMs need the ring (`schedule._ring_possible`, `_counted_producer_body`) | No counters without the ring | **Partly.** [`_ring_possible`](../src/megabake/schedule.py#L409) holds with splits. Split GEMMs still neither publish nor wait on counters ([`_counted_producer_body`](../src/megabake/schedule.py#L551), [codegen.py:1590](../src/megabake/codegen.py#L1590)), so an edge out of a split GEMM keeps its barrier. Counted edges exist only at one token row ([schedule.py:486](../src/megabake/schedule.py#L486)). A split *consumer* cannot simply count either: phase-table columns 4-5 hold its split-K state, and a counted GEMM's mode and counter base would go in the same columns ([codegen.py:1369](../src/megabake/codegen.py#L1369)). Its B-loader wait also indexes counters by the split's local K tile ([cutlass_gemm.py:1422](../src/megabake/bodies/cuda/sm90/cutlass_gemm.py#L1422)) |
+| Counted (barrier-free) GEMMs need the ring (`schedule._ring_possible`, `_counted_producer_body`) | No counters without the ring | **Resolved for GEMM → GEMM edges (§8.9).** Unsplit producers now count at any token row their tile holds, into split-K consumers too: a split's wait mode and base sit in two trailing phase-table columns, and its B loader offsets the counter index by its K range (`MEGABAKE_COUNTED_BATCH=0` restores the old rule). Split *producers* still publish nothing, and attention → GEMM edges still keep their barrier. The text below is the earlier status. **Partly.** [`_ring_possible`](../src/megabake/schedule.py#L409) holds with splits. Split GEMMs still neither publish nor wait on counters ([`_counted_producer_body`](../src/megabake/schedule.py#L551), [codegen.py:1590](../src/megabake/codegen.py#L1590)), so an edge out of a split GEMM keeps its barrier. Counted edges exist only at one token row ([schedule.py:486](../src/megabake/schedule.py#L486)). A split *consumer* cannot simply count either: phase-table columns 4-5 hold its split-K state, and a counted GEMM's mode and counter base would go in the same columns ([codegen.py:1369](../src/megabake/codegen.py#L1369)). Its B-loader wait also indexes counters by the split's local K tile ([cutlass_gemm.py:1422](../src/megabake/bodies/cuda/sm90/cutlass_gemm.py#L1422)) |
 | `plan_splits` returns no splits when the producer is on (`bodies/cuda/sm90/gemm.py:617`) | O-proj and down-proj split only without the producer | **Resolved.** No early return; both kernels are modelled with the producer ([gemm.py:661](../src/megabake/bodies/cuda/sm90/gemm.py#L661)). It picks the same splits as `main` at b32/b64 |
 | `search_plans` varies body choice and worker count, never splits (`plan.py:440`) | The timed search can't find the split | **Resolved for timed searches.** [`_split_selections`](../src/megabake/plan.py#L699) adds one class at another split of 1, 2, 4, 8 or 16, but only when the budget times more than one plan. A full-model compile times one plan, so the default path doesn't use it |
 | Phases walk tiles with a fixed stride (`_affine_work_iterator`); the ring uses `StaticPersistentTileScheduler` | No load balancing | Unchanged (step 2) |
 | Split-K uses a fixed owner (`_reduce_splits`): the last split waits, sums every other partial and stores the tile | Owner CTAs take 2.1-2.5× the others' work (P1) | **Resolved (§8.7).** `_reduce_spread`: every split sums and stores 1/splits of its tile, bit-identical to the owner; `MEGABAKE_SPLIT_SPREAD=0` restores the owner |
-| Splits are chosen per shape class (`plan_splits`), so q (same class as O-proj), k and v each fill the CTAs in turn | The q/k/v interval runs three latency-bound phases one after another | **Opt-in (§8.7).** `sibling_splits` gives GEMMs that read one activation one joint split within one wave (`MEGABAKE_SIBLING_SPLITS=1`). After §8.8 it gains at b32 at both contexts and costs ~30 µs at b64 ctx16 |
+| Splits are chosen per shape class (`plan_splits`), so q (same class as O-proj), k and v each fill the CTAs in turn | The q/k/v interval runs three latency-bound phases one after another | **On at ≤ 32 token rows (§8.9)**, `MEGABAKE_SIBLING_SPLITS=auto`; `1`/`0` force it. Earlier: **Opt-in (§8.7).** `sibling_splits` gives GEMMs that read one activation one joint split within one wave (`MEGABAKE_SIBLING_SPLITS=1`). After §8.8 it gains at b32 at both contexts and costs ~30 µs at b64 ctx16 |
 | Decode attention loads K/V into registers and does its math on CUDA cores | Loads in flight follow the kernel-wide register count (correction 4); the loops are instruction-bound besides (correction 5) | **Resolved at long contexts (§8.8).** `cp.async` into the ring's idle B slots and `mma.sync` ([attention.py:1926](../src/megabake/bodies/cuda/sm90/attention.py#L1926)); kernels whose rows stay under 256 keys keep the register body |
 
 Before step 1, the fix for P1 (split-K) and the fix for P3 (counters) were mutually exclusive by construction, and both stopped at 16 token rows. Now split-K and the ring coexist at 16, 32 and 64 rows, and the fixed-owner tail is gone. Long-context attention no longer competes for registers. Split GEMMs still stay outside counting.
@@ -371,7 +376,11 @@ Part of this shipped in e50ace3, which splits O-proj and down-proj 4 ways at b�
 - **Σx².** With the spread fixup, a split stores 1/splits of its tile's elements in WGMMA accumulator order. A per-token partial sum over its slice therefore needs a reduction across threads before it can be published.
 - **Expected gain.** At b64, the norm path after §8.7 is 2 × 2.1 µs per layer plus 32 barriers: about 100 µs [math]. At b1 the norms have no barrier (P3), so the gain there is at most their 68 µs of work.
 
-**Scoping, 2026-11-26 (§8.8; still not built).**
+**Result, 2026-11-26 (§8.9): built, verified, slower; opt-in (`MEGABAKE_NORM_FOLD=1`).** It uses the third option for γ below, decode only. b64 ctx16 measured 1,541 → 1,975-2,028 µs.
+- The fold code alone, in every GEMM variant but folding nothing, measured 1,621 µs. The kernel grew from 23,449 to 39,225 SASS lines.
+- Not bit-exact with eager, so prefill never folds.
+
+**Scoping, 2026-11-26 (§8.8; before it was built).**
 - **Measured ceiling** [ours, light timer]: the 32 norm intervals take 98 µs at b64 ctx16, 99 µs at b64 ctx2048 and 102 µs at b32 ctx2048. The fold also adds epilogue work, so expect less.
 - **A third option for γ** [spec]. The producer epilogue (O-proj and down-proj, which already add the residual) also stores BF16(h·γ) next to h. The consumer GEMM reads that as B and scales its accumulator rows by r = rsqrt(Σh²/H + ε) before rounding. No ring stage and no weight copies. It rounds h·γ where the reference rounds (h·r)·γ: about one BF16 rounding of difference per element of B [math].
 - **Σx² must combine deterministically.** Atomic adds across tiles or splits make r differ from run to run. The teacher-forced check reruns the kernel and requires identical outputs (`_outputs_identical` in `compiler.py`), so it rejects such a candidate whenever it runs. Per-tile partial slots, summed in a fixed order by the consumer, avoid that: 32 tiles of 64 columns per token on Llama-1B.
@@ -397,7 +406,11 @@ Part of this shipped in e50ace3, which splits O-proj and down-proj 4 ways at b�
 
 **Status (2026-11-26): not built.** After the spread fixup, average CTA wait at b64 ctx16 is already 13% of the span, below this gate's 15%. The barriers themselves cost about 112 µs per step at b64 [ours, step 0]. What remains for this step is overlap across op boundaries, against the largest change in the plan: memory planner, ticket ordering, hang test. It also carries correction 4's risk: new code in every body moves the kernel's register count.
 
-**Scoping, 2026-11-26 (§8.8; still not built).** At b>1 no edge is counted yet (§2.1). The two candidates, and what each needs:
+**Result, 2026-11-26 (§8.9): gate/up → down-proj counts at b>1.** b64 −11/−45 µs (ctx16/ctx2048); b32 within noise (1,264 → 1,277 µs at ctx16, one build each). Not built:
+- attention → O-proj: at b64 every head finishes only in attention's last wave, so ~1 µs per layer at most;
+- zero barriers and the global ticket: barriers cost ~1 µs each, wait share is 13%, and §8.6's claim path cost more than that.
+
+**Scoping, 2026-11-26 (§8.8).** At b>1 no edge was counted yet (§2.1). The two candidates, and what each needs:
 - **gate/up → down-proj** is the only GEMM → GEMM edge with an unsplit producer (paired gate/up publishes per 64-column tile). It needs three changes:
   - lift `_counted_source`'s one-token-row condition;
   - room in the phase table for a split consumer's counted mode and base, since columns 4-5 hold its split-K state;
@@ -415,6 +428,7 @@ Part of this shipped in e50ace3, which splits O-proj and down-proj 4 ways at b�
 - the global-load stall drops toward 3.3 per issued instruction (ncu).
 
 **Status (2026-11-26): not built**; it follows step 4. At b64 only 10 ring pages fit, because each page carries an 8 KB activation slot as large as its weight block (§8.5, finding 3).
+- **Probe again after §8.9:** 8 pages 1,565 against 10 pages 1,545 µs (b64 ctx16). Same answer.
 - **Probe (§8.8):** with 8 instead of 10 ring pages, b64 ctx16 measured 1,574 against 1,555 µs, within build noise. Run-ahead depth is not what limits b64 today; the latency-bound small phases (q/k/v, O-proj) and their barriers are. The B slots are also the attention's staging memory now (§8.8), so a ring with fewer B slots would cost attention stages.
 
 ### Step 6: attention as swapAB items
@@ -434,6 +448,8 @@ Part of this shipped in e50ace3, which splits O-proj and down-proj 4 ways at b�
 - b1 long context improves from 0.38 TB/s marginal, though only 8 KV heads limit it; Inductor reaches only 1.21 TB/s there.
 
 The approach is proven [ext: FlexDecoding, FlashInfer]. Reaching lm_head's 4.1-4.7 TB/s is [spec].
+
+**Item 3 (§8.9): no change.** `MEGABAKE_ATTENTION_MAX_CHUNKS=0` lifts the 16 cap to the worker count. On Llama-3.2-1B at 132 SMs the split model still picks 16 chunks at b1: 8 rows × 16 = 128 items in one pass. Forcing 32 measured 1,118 → 1,375 µs at b1 ctx2048. Item 2 is not built.
 
 **Status (2026-11-26, later): item 1 is built in another form (§8.8).** Rows are staged by every body thread with `cp.async` into the ring's B slots, which are idle outside GEMM phases, instead of going through the ring's TMA pages. The math is warp-level `mma.sync`, not WGMMA. Marginal KV bandwidth is 3.42 TB/s at b32 and 3.22 at b64, so the gate (4 TB/s) is not met. Attention at b64 ctx16 is 158 µs (light timer, 15 + 1 intervals), just above the 150 µs half of the gate. ctx16 kernels do not use the new path (rows of under 256 keys), so this is the old body's number. Items 2 and 3 are not built. The two paragraphs below are the earlier status, kept for the measurements.
 
@@ -492,6 +508,11 @@ The "today" column above is the old Nsight sweep. After §8.8, the largest lever
   - To check a build, keep the cubin (`CUTE_DSL_KEEP=cubin`, `CUTE_DSL_DUMP_DIR`), read `REG` with `cuobjdump -res-usage`, and count loads before first use in `cuobjdump -sass` (`artifacts/dataflow-e2e/sass_loops.py`). `CUTE_DSL_KEEP=sass` needs nvdisasm 13.4 or later; this machine has 12.8.
   - A durable fix means fewer values held live across phases kernel-wide, or giving hot loops their own register budget [spec].
   - **Attention is out of it after §8.8.** Its long-context loops keep loads in flight with `cp.async` (no registers) and do the math on tensor cores, and REG fell from 159 to 126 at b32 ctx2048. Sibling splits, which cost +600 µs at b32 ctx2048 through this coupling, now gain there (§8.8). Register-load loops remain in the short-context attention body and the b1 GEMVs.
+- **Code-size coupling (found 2026-11-26, §8.9).** Code that is compiled in but never executed slows the whole megakernel.
+  - The norm fold's paths in every GEMM variant, none of them run, took b64 ctx16 from 1,541 to 1,621 µs, at REG 167 against 162.
+  - The SASS went from 23,449 to 39,225 lines.
+  - Attention, whose source did not change, slowed with the rest (149 → 191-204 µs, light timer).
+  - Compile each feature only into the variants and roles that use it, and compare SASS line counts (`cuobjdump -sass`) before and after.
 - **Shared-memory scratch overrun (found in step 1).** Codegen generates each body widened to the launch's CTA but sized its shared scratch from the plan's unwidened body. Decode attention at b32/b64 ctx2048 wrote 660 B past its scratch.
   - Ring kernels now allocate the widened size ([codegen.py:1446](../src/megabake/codegen.py#L1446)).
   - Kernels without the ring still overrun, into GEMM storage that is reset every phase, so it is harmless there (`shortcut:` comment).
@@ -529,10 +550,18 @@ Hand agents **one step at a time**. Each brief below is self-contained: give the
 | 1, ring + split-K | §8.3 (skipped), result in §8.5 | Done; gate partly met |
 | Owner tail at b64 | none, result in §8.7 | Done (spread fixup); also sibling splits (opt-in) and a value-sum fix |
 | 2, claimed items | none (done from §5), result in §8.6 | Tried and reverted; gate not met, slower |
-| 3-5 | §8.4 template | No; not built (step 5 probed, §8.8). Status and findings under each step in §5 |
-| 6, attention | none, result in §8.8 | Item 1 done in another form (staged rows, `mma.sync`); items 2-3 not built |
+| 3, norm fold | none, result in §8.9 | Built and verified, slower; opt-in |
+| 4, counters | none, result in §8.9 | gate/up → down at b>1 done; the rest not built (reasons in §5) |
+| 5, run-ahead | probes in §8.8 and §8.9 | Not the limit at b64 |
+| 6, attention | none, results in §8.8 and §8.9 | Item 1 done in another form (staged rows, `mma.sync`); item 3 measured, no gain; item 2 not built |
 
-**Recommended next** (2026-11-26, from §8.8):
+**Recommended next** (2026-11-26, from §8.9):
+1. **Long-context attention, the rest of the way to 4 TB/s.** It is now the largest lever: ~600 µs at b64 ctx2048 (105 µs per layer at 2.55 TB/s). Profile the staged loop first. `tools/attention_stages.py` reads zeros at batch > 1 (§8.7), so fix that.
+2. **A code-size budget for the megakernel** (§7). Unexecuted fold code cost +80 µs. Compile any further epilogue feature only into the variants and roles that use it.
+3. **The norm fold, only with that budget.** Ceiling ~98 µs at b64. Its measured costs (§8.9) are the consumers' slot loads before the mainloop, the producers' extra epilogue work, and the code size.
+4. **Re-measure Inductor** with `pipelined_call_us`, before deciding the interim routing.
+
+The list from §8.8, kept for its numbers (items 1 and 3 done in §8.9):
 1. **Small phases at b32/b64 ctx16** (now the larger share of the step). At b64 ctx16 the light timer gives q/k/v 242 µs, O-proj and down-proj 395, gate/up 388 and the 32 norm intervals 98, against 158 for attention. q/k/v and O-proj move 12 and 8 MB per layer at 0.7-1.0 TB/s: latency, not bandwidth. That is steps 3 and 4's territory. Step 4 at b>1 first needs phase-table columns for split consumers: columns 4-5 hold both the split-K state and the counted mode and base.
 2. **Long-context attention, the rest of the way to 4 TB/s** (105 µs per layer at b64 ctx2048, 2.55 TB/s): step 6 item 3 (chunks without the 16 cap, for b1), and more stages from BF16 scores (exact when the scale is a power of two, as with head_dim 64).
 3. **Sibling splits by batch:** they gain at b32 (−82/−64 µs) and cost +28-33 µs at b64 ctx16 (§8.8). A per-plan choice, not the global flag.
@@ -1090,3 +1119,92 @@ Generic phases inside a barrier interval could also claim (thread 0 claims and b
 - Every full-model compile's numeric check passed (relative L2, then teacher-forced).
 
 **Artifacts** (`artifacts/attn-ring/`): `baseline/`, `final/` (sweeps); `sweep_mma/`, `prefetch1/`, `sibling/`, `b64check/` (experiments); `intervals/` (light timer); `ptxas_staged/` (cubin REG and SASS of the CUDA-core staging build); `numerics_*.json`, `regions_*.json` and the scripts that wrote them (`ab_numerics.py`, `region_errors.py`); `start.patch` (the tree this step started from); `queue.sh`.
+
+### 8.9 The rest of the plan: steps 3-5 and step 6 item 3 (2026-11-26, branch `dataflow-e2e`)
+
+**Answer.** Two changes gain and are on by default: sibling splits chosen by token tile, and counted gate/up → down-proj at b>1.
+- b32: −100/−87 µs (ctx16/ctx2048).
+- b64: −11/−45 µs.
+- b1: unchanged.
+
+The norm fold (step 3) is built, passes every check, and is slower. It is opt-in. Step 5 and step 6 item 3 were measured and gain nothing. Zero barriers with a global ticket, attention → O-proj counting, and step 6 item 2 were not built (reasons below).
+
+**Step time** (`pipelined_call_us`, `benchmarks/full_model.py`, Llama-3.2-1B decode, H200). The baseline is HEAD f0eba18 (§8.8's tree), measured again the same day:
+
+| config | baseline | final | change |
+|---|---|---|---|
+| b1 ctx16 | 985 µs | 983 µs | 0 |
+| b1 ctx2048 | 1,118 µs | 1,118 µs | 0 |
+| b32 ctx16 | 1,357 µs | 1,257 µs | −100 µs (−7%) |
+| b32 ctx2048 | 1,975 µs | 1,888 µs | −87 µs (−4%) |
+| b64 ctx16 | 1,556 µs | 1,545 µs | −11 µs (noise) |
+| b64 ctx2048 | 2,880 µs | 2,835 µs | −45 µs (−2%) |
+
+- Build-to-build spread is about ±20-40 µs. The step 4 tree alone measured b32 1,277/1,868 µs and b64 1,546/2,828 µs (`artifacts/plan-rest/s4/`).
+- Defaults: sibling splits `auto`, `MEGABAKE_COUNTED_BATCH=1`, `MEGABAKE_NORM_FOLD=0`, `MEGABAKE_ATTENTION_MAX_CHUNKS=16`.
+
+**Experiments** (same tree):
+
+| experiment | config | default | with it |
+|---|---|---|---|
+| counted edge off (`MEGABAKE_COUNTED_BATCH=0`) | b32 ctx16 | 1,277 µs | 1,264 µs |
+| 8 ring pages (step 5) | b64 ctx16 | 1,545 µs | 1,565 µs |
+| 32 chunks, cap lifted (step 6 item 3) | b1 ctx2048 | 1,118 µs | 1,375 µs |
+| norm fold, first build | b64 ctx16 | 1,556 µs | 2,241 µs |
+| norm fold, one slot per (token, tile) | b64 ctx16 | 1,541-1,545 µs | 1,975-2,028 µs (final tree: 1,977) |
+| same | b64 ctx2048 | 2,835 µs | 3,367 µs |
+| fold code compiled in, nothing folded | b64 ctx16 | 1,541 µs | 1,621 µs |
+
+**What was built**
+1. **Sibling splits by token tile** (`gemm.py`, `sibling_splits`). `MEGABAKE_SIBLING_SPLITS=auto`, the default, turns them on for launches with token tiles of at most 32 rows; `1` and `0` force them.
+2. **Counted GEMM → GEMM edges at b>1** (`schedule.py`, `codegen.py`, `cutlass_gemm.py`; `MEGABAKE_COUNTED_BATCH=0` restores the old rule).
+   - The producer's token tile must hold every row, so one counter per 64 output columns is still the whole column block.
+   - A split-K consumer keeps its partials' offsets in phase-table columns 4-5. Its wait mode and base go in two new trailing columns (`_SPLIT_WAIT_COLUMN`), and its B loader indexes counters at its split's K range.
+   - On Llama-1B at b32/b64 this counts gate/up (paired, unsplit) → down-proj (4-way spread).
+   - Deadlock: down-proj's 128 items still fit one wave, and gate/up items wait on nothing.
+3. **Norm fold** (opt-in, `MEGABAKE_NORM_FOLD=1`): `schedule._fold_norms`, `codegen`, `cutlass_gemm` (`_fold_*`, `_spread_tokens`), and the teacher-forced check in `compiler.py`.
+   - **Which norms fold.** A decode RMSNorm with a weight and no residual, alone in its interval, whose only producer is an unpaired swapAB GEMM and whose readers are all swapAB GEMMs of the next interval. It moves into the producer's interval and runs no tiles, so one barrier and the norm's work go away.
+   - **Producer** (O-proj, down-proj). Its epilogue also stores BF16(h·w) where the norm's output lives. It stages h² of the tile in the epilogue stages (`sC`) and writes each token's sum over the tile's 64 features, in feature order, into one FP32 slot per (token, tile).
+     - Its spread splits then take whole tokens of the tile (`_spread_tokens`). Each element still sums every split's partial in split order, so results match the fixed owner bit for bit.
+   - **Consumer** (q, k, v, gate/up, lm_head). At phase start it sums each token's slots in tile order into `sC`, while the first B tile loads. It scales its accumulators by rsqrt(sum / width + eps) before its epilogue.
+   - **Checks.** The teacher-forced check skips the folded norm. It hides the norm's output and its views, so each consumer is compared with PyTorch's norm recomputed from h.
+   - **Prefill never folds.** The fold rounds BF16(h·w) where eager rounds BF16(w·BF16(h·r)). `test_table_launch_runs_tuned_gemms_in_prefill` requires logits bit-identical to eager, and failed with the fold (73% of logits differ).
+   - **b1.** A norm between GEMMs folds instead of becoming a recompute phase (`_norms_between_gemms`). That matters only with GEMM producers at b1 (`MEGABAKE_GEMV=0`); the default b1 producers are GEMVs.
+4. **Decode chunk cap knob** (`attention.py`, `MEGABAKE_ATTENTION_MAX_CHUNKS`; 0 = the worker count). The default stays 16.
+
+**Findings**
+1. **The norm fold costs more than it saves** [ours, b64 ctx16]. Light timer (`artifacts/plan-rest/intervals/`), µs per step:
+
+   | interval kind | no fold | fold, 128 slots per token | fold, 32 slots per token |
+   |---|---|---|---|
+   | gate/up + down-proj (one counted interval) | 629 | 906 | 839 |
+   | q, k, v | 242 | 813 | 422 |
+   | O-proj (+ the folded norm) | 141 + 99 norm | 167 | 238 |
+   | attention | 149 | 191 | 204 |
+   | total | 1,306 | 2,128 | 1,755 |
+
+   - The consumers' per-token sums dominate. With one slot per (tile, split), 128 per token at b64, each lane loaded 64 slots before its first wgmma. A dynamic loop issued 4 at a time and measured 2,241 µs; unrolling the loads did not help (2,367 µs).
+   - Slots per (token, tile), 32 per token, cut that by half, not to the ~1 µs one L2 round trip would take. Why the loads still take several µs per item was not measured: the GEMM stamp script (`artifacts/plan-rest/gemm_item_stages.py`) recorded no items at b64.
+   - Producers added ~6 µs per layer: the token-aligned fixup, the weight loads and BF16(h·w) stores, and the sums of squares.
+   - With the fold code compiled in and nothing folded, the step measured 1,621 µs. That is +80 µs, close to the 98 µs ceiling. Attention got slower although its source did not change: the code-size coupling in §7.
+   - No C7519 (wgmma not serialized). REG 167 with fold against 162 without, STACK 32 in both (`artifacts/plan-rest/ptxas_fold2/`, `ptxas_nofold2/`).
+2. **Counting gate/up → down-proj is worth about one barrier per layer.** After the spread fixup both phases are balanced (max/mean ≈ 1.0), so overlap across the edge is small. That fits the 16-50 µs §5 expected at b64.
+3. **Step 4's other edges and the global ticket were not built.**
+   - **Attention → O-proj.** At b64 attention's 512 items run in 4 waves in row-major order, so every head completes only in the last wave: at most ~1 µs per layer. Reordering items head-major would let O-proj's first splits start after one wave. But each CTA runs its own ~4 attention items before its O-proj item, so the overlap stays small.
+   - **Zero barriers and a global ticket.** They need the memory-planner and ticket changes of §5. They would remove ~112 µs of barriers at b64 at most, against a 13% wait share and §8.6's measured claim cost (47-134 µs).
+4. **Step 6 item 3 does not apply at 132 SMs.** At b1 the split model picks 16 chunks with or without the cap: 8 rows × 16 = 128 items fill one pass, and 17 or more need two (8.0 against 17.3 µs modeled). Forcing 32 chunks measured 1,118 → 1,375 µs.
+5. **Step 6 item 2 was not built.** RoPE pairs dimension d with d + 32, which lie in different warps of the q/k GEMM's accumulator, so the epilogue needs an exchange through shared memory. The attention body would also need a variant without its prologue and KV append. Attention at ctx16 is 149 µs per step in total, and finding 1 shows that epilogue code has a cost of its own.
+
+**Checks**
+- Unit tests: 328 pass. New: `tests/unit/test_dataflow_schedule.py` (norm fold on decode and off for prefill and by default; counted edges at 32 and 40 rows into split consumers).
+- GPU: `test_phase_runtime.py`, `test_table_gemm.py`, `test_codegen_gpu.py`: 14 pass, plus the 3 known failures (one KV element, 1.2e-4 at (0, 3, 2, 41)). `test_stall_diagnostics.py`: 4 pass.
+- New GPU test: `test_folded_norms_decode_as_close_to_fp32_as_eager`, four calls within the fp32 tolerance, bit-exact reruns, 4 norms folded.
+- `test_spread_split_k_matches_fixed_owner` now runs with the fold on and stays bit-exact.
+- Every full-model compile's numeric checks passed, the fold's included (it compiled and ran at b64).
+- Not run: `tests/gpu/test_task31_full_model.py`; b8; numerics of the fold at b32/b64 beyond the compile-time checks.
+
+**Artifacts** (`artifacts/plan-rest/`):
+- `baseline/` and `final/` (sweeps, with the probes in `final/`), `s4/` (the step 4 tree), and `s3`, `s3b`, `s3c`, `s3d` (fold builds);
+- `intervals/` (light timer), `ptxas_fold2/` and `ptxas_nofold2/` (cubin REG and SASS);
+- `gemm_item_stages.py` (recorded nothing at b64; not fixed);
+- `snap_*` (source trees each run used).

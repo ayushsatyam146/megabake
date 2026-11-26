@@ -247,6 +247,31 @@ class _TeacherForcedCheck:
         if not _outputs_identical(actual, rerun):
             return "outputs change when workspace is not reused"
         values = bound.megabake_runtime_state.values
+        # A folded norm (schedule._fold_norms) writes nothing of its own: its
+        # output's storage holds BF16(h * w), which its consumer GEMMs scale.
+        # Those consumers are checked against PyTorch's norm recomputed from
+        # the materialized h.
+        folded = {phase.region_id for phase in plan.phases if phase.folded}
+        hidden = {
+            value_id
+            for selected in plan.selection.selections
+            if selected.region_id in folded
+            for value_id in selected.outputs
+        }
+        graph_values = plan.graph.values if plan.graph is not None else {}
+
+        def storage_of(value_id: str) -> str | None:
+            value = graph_values.get(value_id)
+            relation = getattr(value, "storage_relation", None)
+            return getattr(relation, "storage_id", None) or value_id
+
+        # Views of the folded output (a consumer's reshaped activation) too.
+        hidden_storage = {storage_of(value_id) for value_id in hidden}
+        values = {
+            key: value
+            for key, value in values.items()
+            if key not in hidden and storage_of(key) not in hidden_storage
+        }
         originals = {id(private): original for private, original in self.snapshot.pairs}
         nodes = list(self.prepared.graph.graph.nodes)
         placeholders = [node.name for node in nodes if node.op == "placeholder"]
@@ -260,6 +285,8 @@ class _TeacherForcedCheck:
         by_name = {node.name: node for node in nodes}
         order = {node.name: index for index, node in enumerate(nodes)}
         for selected in plan.selection.selections:
+            if selected.region_id in folded:
+                continue
             reason = _region_failure(
                 selected, values, inputs, state, by_name, order, self.prepared.graph
             )

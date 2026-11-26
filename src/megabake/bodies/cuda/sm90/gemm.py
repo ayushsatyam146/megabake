@@ -583,12 +583,12 @@ def launch_options(
         swap_ab_rows=rows,
         split_k=swap_ab and forced,
         splits=splits,
-        program_splits=sibling_splits(programs, device.workers) if splits else (),
+        program_splits=sibling_splits(programs, device.workers, rows) if splits else (),
     )
 
 
 def sibling_splits(
-    programs: Sequence[TensorProgram], workers: int
+    programs: Sequence[TensorProgram], workers: int, token_rows: int = 16
 ) -> tuple[tuple[str, int], ...]:
     """One K split for every plain GEMM of a group that reads the same
     activation (Llama's q, k and v): the largest whose items, summed over
@@ -604,12 +604,18 @@ def sibling_splits(
     without concatenating weights. Groups whose tiles alone exceed the CTAs
     keep the per-shape splits.
 
-    Opt-in (MEGABAKE_SIBLING_SPLITS=1): batch-32 decode at 16 keys ran
-    1,362 -> 1,264 us, but at 2,048 keys 2,644 -> 3,247 us, because the
-    kernel's register count fell (159 -> 141) and ptxas then issued one of
-    the attention score loop's four key loads before their first use instead
-    of all four; batch 64 moved within run-to-run spread (2026-11-26)."""
-    if os.environ.get("MEGABAKE_SIBLING_SPLITS", "0") != "1":
+    By token tile (MEGABAKE_SIBLING_SPLITS=auto, the default): on for
+    launches whose token tile has at most 32 rows. After the tensor-core
+    decode attention (docs/decode-dataflow-plan.md §8.8) batch 32 ran
+    1,356 -> 1,274 us at 16 keys and 1,979 -> 1,915 us at 2,048 keys, while
+    batch 64 (64-row tiles) ran 1,555 -> 1,583-1,588 us at 16 keys: there a
+    2-way split q streams 16 K tiles of 8 KB weights plus 8 KB activations
+    per CTA. ``1`` and ``0`` force it on or off. Before §8.8 the joint
+    split slowed batch 32 at 2,048 keys (2,644 -> 3,247 us) through the
+    kernel's register count (159 -> 141), which the staged attention no
+    longer depends on."""
+    mode = os.environ.get("MEGABAKE_SIBLING_SPLITS", "auto")
+    if mode == "0" or mode != "1" and token_rows > 32:
         return ()
     groups: dict[tuple[str, int], list[tuple[str, int]]] = {}
     for program in programs:

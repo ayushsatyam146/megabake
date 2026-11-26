@@ -473,7 +473,11 @@ def _attention_config(
 
 # Split-context decode: a query row's visible keys split into up to this many
 # chunks, each one CTA work item; ``decode_split_steps`` picks how many.
-DECODE_MAX_CHUNKS = 16
+# MEGABAKE_ATTENTION_MAX_CHUNKS=0 caps them only by the worker count
+# (docs/decode-dataflow-plan.md, step 6 item 3). On Llama-3.2-1B batch-1
+# decode on 132 SMs the split model picks 16 either way: 8 rows of 16 chunks
+# fill one pass, and 17 or more need two.
+DECODE_MAX_CHUNKS = int(os.environ.get("MEGABAKE_ATTENTION_MAX_CHUNKS", "16"))
 # Packed rows: the query heads of an item stay within this many FP32 query
 # elements, and an item packs its heads from this many visible keys per head.
 # shortcut: fitted on SmolLM-135M, Qwen2-0.5B, gemma-2b and Qwen3.5-0.8B
@@ -1214,7 +1218,7 @@ def _split_seconds(
 def _decode_split_steps(
     rows: int, workers: int, heads: int, head_dim: int, kv_length: int, rates: DecodeRates
 ) -> tuple[tuple[int, int], ...]:
-    limit = min(DECODE_MAX_CHUNKS, workers)
+    limit = min(DECODE_MAX_CHUNKS, workers) if DECODE_MAX_CHUNKS else workers
     if _FORCE_CHUNKS:
         forced = min(_FORCE_CHUNKS, limit)
         return tuple(((count - 1) ** 2 + 1, count) for count in range(2, forced + 1))
