@@ -270,6 +270,48 @@ def test_forced_split_k_decode_matches_fp32_like_eager(tmp_path, table_launch, m
     assert ".produce_table(" in backend.megabake_last_compiled.generated.source
 
 
+def test_spread_split_k_matches_fixed_owner(tmp_path, table_launch, monkeypatch):
+    """The spread fixup (every split sums a slice of its tile) adds each
+    element's partials in the fixed owner's split order, so four decode
+    calls' logits and KV entries match the fixed owner's bit for bit."""
+    from megabake import make_backend
+
+    monkeypatch.setenv("MEGABAKE_SPLIT_K_FORCE", "9,9:3;3,9:3;24,9:3;9,24:4;768,9:3")
+    monkeypatch.setenv("MEGABAKE_GEMV", "0")
+    torch.manual_seed(7)
+    model = StatefulSmolLMArchitecture(layers=LAYERS, device="cuda", dtype=torch.bfloat16)
+    results = {}
+    for spread in ("0", "1"):
+        monkeypatch.setenv("MEGABAKE_SPLIT_SPREAD", spread)
+        torch._dynamo.reset()
+        backend = make_backend(
+            mode="decode", compile_kernel=True, cache=False, dump_dir=tmp_path / spread,
+            scheduler="phase",
+        )
+        optimized = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
+        state = [
+            *(torch.zeros(1, 6, 3, 64, device="cuda", dtype=torch.bfloat16) for _ in range(2 * LAYERS)),
+            *(torch.zeros(1, device="cuda", dtype=torch.int32) for _ in range(LAYERS)),
+        ]
+        outputs = []
+        with torch.no_grad():
+            for position, token in enumerate((5, 6, 7, 8)):
+                outputs.append(
+                    optimized(
+                        torch.tensor([[token]], device="cuda"),
+                        torch.tensor([[position]], device="cuda"),
+                        *state,
+                    ).clone()
+                )
+        source = backend.megabake_last_compiled.generated.source
+        assert ("split_spread=True" in source) == (spread == "1")
+        results[spread] = (outputs, [tensor.clone() for tensor in state])
+    for first, second in zip(results["0"][0], results["1"][0], strict=True):
+        assert torch.equal(first, second)
+    for first, second in zip(results["0"][1], results["1"][1], strict=True):
+        assert torch.equal(first, second)
+
+
 @pytest.mark.parametrize("tokens", [32, 40])
 def test_forced_split_k_ring_takes_wide_token_tiles(tmp_path, table_launch, monkeypatch, tokens):
     """Split GEMMs with 32- and 64-row token tiles (40 rows: a partial

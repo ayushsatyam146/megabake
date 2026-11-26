@@ -368,6 +368,7 @@ class G0RangeBodyProvider:
                     # 132 SMs) split 4 ways ran 2,080 -> 1,881 us at batch 32
                     # and 2,736 -> 2,588 us at batch 64 (Nsight, 2026-11).
                     splits = dict(options.splits).get((tiles, reduction_size // 64), 1)
+                    splits = dict(options.program_splits).get(program.store.value_id, splits)
                 forced = _forced_splits(tiles, reduction_size // 64)
                 if forced is not None:
                     splits = forced
@@ -554,6 +555,9 @@ class HopperLaunchOptions:
     # The planner's choice with a device tree (``plan_splits``): K splits of
     # the GEMMs with (output tiles, K tiles), 1 for shapes not listed.
     splits: tuple[tuple[tuple[int, int], int], ...] = ()
+    # Per-GEMM overrides of ``splits``, keyed by the GEMM's output value:
+    # sibling GEMMs of one activation (``sibling_splits``).
+    program_splits: tuple[tuple[str, int], ...] = ()
 
 
 def launch_options(
@@ -568,15 +572,75 @@ def launch_options(
     swap_ab = table_launch and wants_swap_ab(shapes)
     rows = swap_ab_rows(shapes) if swap_ab else 16
     forced = os.environ.get("MEGABAKE_SPLIT_K") == "1"
+    # Only on a calibrated tree: a spec tree's rates are assumptions.
+    splits = (
+        plan_splits(programs, rows, device)
+        if swap_ab and device is not None and device.measured and not forced
+        else ()
+    )
     return HopperLaunchOptions(
         swap_ab=swap_ab,
         swap_ab_rows=rows,
         split_k=swap_ab and forced,
-        # Only on a calibrated tree: a spec tree's rates are assumptions.
-        splits=plan_splits(programs, rows, device)
-        if swap_ab and device is not None and device.measured and not forced
-        else (),
+        splits=splits,
+        program_splits=sibling_splits(programs, device.workers) if splits else (),
     )
+
+
+def sibling_splits(
+    programs: Sequence[TensorProgram], workers: int
+) -> tuple[tuple[str, int], ...]:
+    """One K split for every plain GEMM of a group that reads the same
+    activation (Llama's q, k and v): the largest whose items, summed over
+    the group, fit on the CTAs at once, keyed by each GEMM's output value.
+
+    Siblings share a barrier interval, and the interval places each phase's
+    items after the previous phase's, so with one wave in total they run
+    side by side on disjoint CTAs instead of one after another. Per-shape
+    splits fill the CTAs with each sibling in turn: on Llama-3.2-1B batch-64
+    decode, q (4 ways), k and v (16 ways each) took 7.2 + 5.1 + 5.0 us per
+    layer, k and v mostly fixup latency (2 K tiles per split). The merged
+    Q/K/V GEMM of docs/decode-dataflow-plan.md (rule 2) has the same effect
+    without concatenating weights. Groups whose tiles alone exceed the CTAs
+    keep the per-shape splits.
+
+    Opt-in (MEGABAKE_SIBLING_SPLITS=1): batch-32 decode at 16 keys ran
+    1,362 -> 1,264 us, but at 2,048 keys 2,644 -> 3,247 us, because the
+    kernel's register count fell (159 -> 141) and ptxas then issued one of
+    the attention score loop's four key loads before their first use instead
+    of all four; batch 64 moved within run-to-run spread (2026-11-26)."""
+    if os.environ.get("MEGABAKE_SIBLING_SPLITS", "0") != "1":
+        return ()
+    groups: dict[tuple[str, int], list[tuple[str, int]]] = {}
+    for program in programs:
+        if not plain_contraction(program):
+            continue
+        columns = program.store.shape[1]
+        reduction = next(
+            domain.size
+            for domain in program.iteration_domains
+            if domain.axis in program.reduction_axes
+        )
+        if columns % 64 or reduction % 64:
+            continue
+        groups.setdefault((program.loads[0].value_id, reduction // 64), []).append(
+            (program.store.value_id, columns // 64)
+        )
+    chosen: list[tuple[str, int]] = []
+    for (_, k_tiles), members in groups.items():
+        total = sum(tiles for _, tiles in members)
+        if len(members) < 2 or total > workers:
+            continue
+        splits = max(
+            count
+            for count in range(1, SPLIT_K_MAX + 1)
+            if count == 1
+            or k_tiles % count == 0
+            and k_tiles // count >= SPLIT_K_MIN_K_TILES
+            and total * count <= workers
+        )
+        chosen.extend((value_id, splits) for value_id, _ in members)
+    return tuple(sorted(chosen))
 
 
 def _contractions(graph: ComputeGraph) -> tuple[TensorProgram, ...]:

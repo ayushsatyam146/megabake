@@ -136,7 +136,7 @@ SPLIT_ARRIVAL_SLOTS = 8
 # buffer; the last phase to run each slot leaves its stamps there.
 GEMM_STAMP_CTAS = 160
 GEMM_STAMP_ITEMS = 24
-GEMM_STAMP_FIELDS = 12
+GEMM_STAMP_FIELDS = 16
 GEMM_STAMP_VARIANTS = 12
 _STAMP_BUFFER = None
 
@@ -164,7 +164,9 @@ def gemm_stamps():
     start, 1 producer last issue, 2 consumer item start, 3 first stage ready,
     4 mainloop done, 5 reduction done, 6 store done, 7 variant tag, 8 body
     entry (item 0), 9 after the pipeline-init CTA sync (item 0), 10 producer
-    issued the item's first TMA load, 11 consumer leaves the body (item 0)."""
+    issued the item's first TMA load, 11 consumer leaves the body (item 0),
+    12 the consumer item's tile coordinate (m | n << 10 | split << 20), 13 a
+    split owner's MMA threads saw every other split arrive."""
     return _STAMP_BUFFER.view(
         GEMM_STAMP_VARIANTS, GEMM_STAMP_CTAS, GEMM_STAMP_ITEMS, GEMM_STAMP_FIELDS
     )
@@ -268,6 +270,7 @@ class HopperWgmmaGemmPersistentKernel:
         stamp_address: int = 0,
         stamp_tag: int = 0,
         ring_pages: int = 0,
+        split_spread: bool = False,
     ):
         """
         Initializes the configuration for a Hopper dense GEMM kernel.
@@ -382,6 +385,19 @@ class HopperWgmmaGemmPersistentKernel:
         if ring_pages and (ring_pages % 2 or stream_stages):
             raise ValueError("ring pages must be even, without streaming")
         self.ring_pages = ring_pages
+        # MegaBake: spread split-K fixup (MEGABAKE_SPLIT_SPREAD). Every split
+        # stores its partial and waits until all of its tile's splits have;
+        # then each split sums 1/splits of the tile's elements, in split
+        # order (the fixed owner's order, so results match it bit for bit),
+        # and stores that slice. The fixed owner instead waits, sums every
+        # other partial and stores the whole tile alone: on Llama-3.2-1B
+        # batch-64 decode its CTAs took 2.1-2.5x the others' time (P1 in
+        # docs/decode-dataflow-plan.md). Every split waits on its tile's
+        # other splits, which is deadlock-free only when a phase's items fit
+        # in one wave of CTAs; plan_splits keeps tiles * splits <= workers.
+        if split_spread and (splits < 2 or paired or not direct_store):
+            raise ValueError("the spread fixup needs an unpaired direct-store split GEMM")
+        self.split_spread = split_spread
 
         self.ab_stage = None
         self.epi_stage = None
@@ -1544,7 +1560,40 @@ class HopperWgmmaGemmPersistentKernel:
                     counter = (
                         counters.iterator + counter_base + coordinate[0] * n_tiles + coordinate[1]
                     )
-                    if coordinate[2] != self.splits - 1:
+                    if cutlass.const_expr(self.split_spread):
+                        # Release this split's partial (as below), wait for
+                        # every split of the tile, then leave: the last to
+                        # leave (the 2 * splits-th add) resets the counter
+                        # for the next phase that uses it (after a grid
+                        # barrier). No split polls once any has left.
+                        released = released + 1
+                        seen = cute.arch.load(published, cutlass.Int32, sem="acquire", scope="cta")
+                        while cute.arch.vote_any_sync(seen < released):
+                            seen = cute.arch.load(
+                                published, cutlass.Int32, sem="acquire", scope="cta"
+                            )
+                        with cute.arch.elect_one():
+                            cute.arch.red(
+                                counter,
+                                cutlass.Int32(1),
+                                op="add",
+                                dtype="s32",
+                                sem="release",
+                                scope="gpu",
+                            )
+                        seen = cute.arch.load(counter, cutlass.Int32, sem="acquire", scope="gpu")
+                        while cute.arch.vote_any_sync(seen < self.splits):
+                            seen = cute.arch.load(
+                                counter, cutlass.Int32, sem="acquire", scope="gpu"
+                            )
+                        self.split_ready_barrier.arrive_and_wait()
+                        with cute.arch.elect_one():
+                            left = cute.arch.atomic_add(
+                                counter, cutlass.Int32(1), sem="relaxed", scope="gpu"
+                            )
+                            if left == cutlass.Int32(2 * self.splits - 1):
+                                cute.arch.store(counter, cutlass.Int32(0))
+                    elif coordinate[2] != self.splits - 1:
                         # Acquire the MMA threads' partial stores (CTA scope),
                         # then release them at GPU scope.
                         released = released + 1
@@ -1677,10 +1726,15 @@ class HopperWgmmaGemmPersistentKernel:
                             cute.arch.mbarrier_arrive(ring_empty + page)
                         page, lap = self._ring_advance(page, lap, 1)
             while work_tile.is_valid_tile:
+                tile_coord_mnl = work_tile.tile_idx
                 if cutlass.const_expr(self.stamp_address != 0):
                     if tidx == self.num_dma_warp_groups * self.num_threads_per_warp_group:
                         self._stamp(stamp_item, 2)
-                tile_coord_mnl = work_tile.tile_idx
+                        self._stamp_value(
+                            stamp_item,
+                            12,
+                            tile_coord_mnl[0] + tile_coord_mnl[1] * 1024 + tile_coord_mnl[2] * 1048576,
+                        )
                 if cutlass.const_expr(self.direct_store and self.splits > 1):
                     # The split index is not a C coordinate; set after the reduction.
                     gC_mnl_slice = gC_direct[
@@ -1784,7 +1838,25 @@ class HopperWgmmaGemmPersistentKernel:
                     if tidx == self.num_dma_warp_groups * self.num_threads_per_warp_group:
                         self._stamp(stamp_item, 4)
                 run_epilogue = True
-                if cutlass.const_expr(self.splits > 1):
+                if cutlass.const_expr(self.split_spread):
+                    self._reduce_spread(
+                        tRS_rAcc,
+                        tile_coord_mnl,
+                        cute.size(gC_mnl, mode=[3]),
+                        tidx - self.num_dma_warp_groups * self.num_threads_per_warp_group,
+                        storage.split_arrival.data_ptr(),
+                        split_state,
+                        stamp_item,
+                        gC_mnl_slice,
+                        thr_copy_r2s,
+                        size_tRS_rD,
+                        bias_address,
+                        c_extent,
+                        epilogue_state,
+                        c_address,
+                    )
+                    run_epilogue = False
+                elif cutlass.const_expr(self.splits > 1):
                     run_epilogue = self._reduce_splits(
                         accumulators,
                         tile_coord_mnl,
@@ -1792,6 +1864,7 @@ class HopperWgmmaGemmPersistentKernel:
                         tidx - self.num_dma_warp_groups * self.num_threads_per_warp_group,
                         storage.split_arrival.data_ptr(),
                         split_state,
+                        stamp_item,
                     )
                     # Every split's result lands in C's single L slice.
                     if cutlass.const_expr(not self.direct_store):
@@ -1905,6 +1978,28 @@ class HopperWgmmaGemmPersistentKernel:
                 stamps[slot + 7] = cutlass.Int32(self.stamp_tag)
 
     @cute.jit
+    def _stamp_value(self, item, field, value):
+        """Write one diagnostic value for this CTA's work item (one thread)."""
+        if cutlass.const_expr(self.stamp_address != 0):
+            slot = (
+                (self.stamp_tag % GEMM_STAMP_VARIANTS * GEMM_STAMP_CTAS + cute.arch.block_idx()[2])
+                * GEMM_STAMP_ITEMS
+                + cutlass.min(item, cutlass.Int32(GEMM_STAMP_ITEMS - 1))
+            ) * GEMM_STAMP_FIELDS
+            stamps = cute.make_tensor(
+                cute.make_ptr(
+                    cutlass.Int32,
+                    cutlass.Int64(self.stamp_address),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                cute.make_layout(
+                    GEMM_STAMP_VARIANTS * GEMM_STAMP_CTAS * GEMM_STAMP_ITEMS * GEMM_STAMP_FIELDS
+                ),
+            )
+            stamps[slot + field] = cutlass.Int32(value)
+
+    @cute.jit
     def _reduce_splits(
         self,
         accumulators,
@@ -1913,6 +2008,7 @@ class HopperWgmmaGemmPersistentKernel:
         mma_thread,
         arrival_flag,
         split_state,
+        stamp_item,
     ):
         """Fixed-owner split-K. The tile's last split (the latest work item in
         every CTA's static order: L is the scheduler's slowest mode) owns it.
@@ -1933,6 +2029,9 @@ class HopperWgmmaGemmPersistentKernel:
         owner = split == self.splits - 1
         if owner:
             self.split_ready_barrier.arrive_and_wait()
+            if cutlass.const_expr(self.stamp_address != 0):
+                if mma_thread == 0:
+                    self._stamp(stamp_item, 13)
             first = partial_base + tile * self.splits * tile_elements + mma_thread
             for index in cutlass.range_constexpr(count):
                 total = cutlass.Float32(0.0)
@@ -1966,6 +2065,117 @@ class HopperWgmmaGemmPersistentKernel:
                         scope="cta",
                     )
         return owner
+
+    @cute.jit
+    def _reduce_spread(
+        self,
+        tRS_rAcc,
+        tile_coord_mnl,
+        n_tiles,
+        mma_thread,
+        arrival_flag,
+        split_state,
+        stamp_item,
+        gC_mnl_slice,
+        thr_copy_r2s,
+        size_tRS_rD: cutlass.Constexpr,
+        bias_address,
+        c_extent,
+        epilogue_state,
+        c_address,
+    ):
+        """Spread split-K fixup (see ``split_spread``). Partials are
+        element-major in the epilogue's register order (``tRS_rAcc``), so a
+        warp's lanes write consecutive words. After every split has
+        published, split s sums elements [s * per, (s + 1) * per) of every
+        thread slot, its own partial included (read back from memory, so no
+        register is indexed at run time), and stores them."""
+        partials, counters, partial_base, counter_base = split_state
+        count = cute.size(tRS_rAcc)
+        per = -(-count // self.splits)
+        tile = tile_coord_mnl[0] * n_tiles + tile_coord_mnl[1]
+        tile_elements = count * self.num_mma_threads
+        split = tile_coord_mnl[2]
+        first = partial_base + tile * self.splits * tile_elements + mma_thread
+        own = first + split * tile_elements
+        for index in cutlass.range_constexpr(count):
+            cute.arch.store(
+                partials.iterator + own + index * self.num_mma_threads,
+                tRS_rAcc[index],
+                cop="cg",
+            )
+        # Every MMA thread's stores precede one CTA-scope release; the release
+        # warp acquires it, releases at GPU scope and waits for the tile.
+        self.epilog_sync_barrier.arrive_and_wait()
+        if mma_thread // 32 == 0:
+            with cute.arch.elect_one():
+                cute.arch.atomic_add(
+                    arrival_flag + SPLIT_PUBLISHED_SLOT,
+                    cutlass.Int32(1),
+                    sem="release",
+                    scope="cta",
+                )
+        self.split_ready_barrier.arrive_and_wait()
+        if cutlass.const_expr(self.stamp_address != 0):
+            if mma_thread == 0:
+                self._stamp(stamp_item, 13)
+        if cutlass.const_expr(len(self.epilogues) > 0):
+            epilogue_state = epilogue_state()
+        epi_coordinates = thr_copy_r2s.partition_S(cute.make_identity_tensor(self.epi_tile))
+        epi_columns = self.tile_shape_mnk[1] // self.epi_tile[1]
+        if cutlass.const_expr(self.bias_features > 0):
+            bias = cute.make_tensor(
+                cute.make_ptr(
+                    cutlass.BFloat16, bias_address, cute.AddressSpace.gmem, assumed_align=2
+                ),
+                cute.make_layout(self.bias_features),
+            )
+        # A split count that does not divide the elements leaves the last
+        # split a partial slice: its indices past the end repeat the last
+        # element, which it then stores again with the same value (no branch).
+        totals = cute.make_rmem_tensor(cute.make_layout(per), self.acc_dtype)
+        for j in cutlass.range_constexpr(per):
+            index = split * per + j
+            if cutlass.const_expr(count % self.splits != 0):
+                index = cutlass.min(index, cutlass.Int32(count - 1))
+            total = cutlass.Float32(0.0)
+            for other in cutlass.range_constexpr(self.splits):
+                total = total + cute.arch.load(
+                    partials.iterator + first + other * tile_elements
+                    + index * self.num_mma_threads,
+                    cutlass.Float32,
+                    cop="cg",
+                )
+            totals[j] = total
+        for j in cutlass.range_constexpr(per):
+            index = split * per + j
+            if cutlass.const_expr(count % self.splits != 0):
+                index = cutlass.min(index, cutlass.Int32(count - 1))
+            epi_idx = index // size_tRS_rD
+            coordinate = epi_coordinates[index % size_tRS_rD]
+            row = epi_idx // epi_columns * self.epi_tile[0] + coordinate[0]
+            column = epi_idx % epi_columns * self.epi_tile[1] + coordinate[1]
+            feature = tile_coord_mnl[0] * self.tile_shape_mnk[0] + row
+            token = tile_coord_mnl[1] * self.tile_shape_mnk[1] + column
+            value = totals[j]
+            if cutlass.const_expr(self.bias_features > 0):
+                if cutlass.const_expr(self.bias_along_m):
+                    value = value + bias[feature].to(cutlass.Float32)
+                else:
+                    value = value + bias[token].to(cutlass.Float32)
+            if cutlass.const_expr(len(self.epilogues) == 0):
+                store_bf16_if(
+                    c_address
+                    + (cutlass.Int64(feature) + cutlass.Int64(token) * c_extent[0]) * 2,
+                    value.to(self.c_dtype),
+                    cutlass.Int32(feature < c_extent[0] and token < c_extent[1]),
+                )
+            elif feature < c_extent[0] and token < c_extent[1]:
+                gC_mnl_slice[row, column] = self._apply_epilogue(
+                    value.to(self.c_dtype), value, value, token, feature, epilogue_state
+                )
+        # Reconverge before the next tile's wgmma (see _store_tile).
+        self.epilog_sync_barrier.arrive_and_wait()
 
     @cute.jit
     def _store_tile(

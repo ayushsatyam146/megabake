@@ -48,6 +48,7 @@ def main() -> None:
     parser.add_argument("--capacity", type=int, default=256)
     parser.add_argument("--context", type=int, default=100)
     parser.add_argument("--calls", type=int, default=9)
+    parser.add_argument("--batch", type=int, default=1, help="decode batch (sequences in lockstep)")
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
     if args.context + 2 * args.calls + 4 > args.capacity:
@@ -56,9 +57,9 @@ def main() -> None:
     backend = make_backend(mode="decode", compile_kernel=True, cache=False, scheduler="phase",
                            **({"dump_dir": os.environ["X_DUMP_DIR"]} if os.environ.get("X_DUMP_DIR") else {}))
     with torch.no_grad():
-        stateful, shapes = decode_module(model, args.capacity)
+        stateful, shapes = decode_module(model, args.capacity, args.batch)
         state = [torch.zeros(s, device="cuda", dtype=d) for layer in shapes for s, d in layer]
-        token = torch.tensor([[504]], device="cuda")
+        token = torch.full((args.batch, 1), 504, device="cuda")
         compiled_model = torch.compile(stateful, backend=backend, fullgraph=True, dynamic=False)
         for tensor in state:
             if tensor.dtype == torch.int32 and tensor.numel() == 1:

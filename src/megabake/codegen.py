@@ -15,6 +15,7 @@ from typing import Any
 from .bodies.catalog import is_table_gemm, provider, table_gemm
 from .bodies.cuda.generic import emit_map_body
 from .bodies.cuda.sm90.cutlass_gemm import STREAM_TAG_SLOT
+from .bodies.cuda.sm90.attention import ATTENTION_STAGING_SYMBOL
 from .bodies.cuda.sm90.gemm import (
     TABLE_DESCRIPTORS_PER_GEMM,
     HopperWgmmaGemmPersistentKernel,
@@ -60,6 +61,7 @@ from .runtime import (
     call_counter_offset,
     producer_ring_pages,
     ring_split_enabled,
+    split_spread_enabled,
     ring_token_rows,
     ring_pages_forced,
     producer_warp_enabled,
@@ -666,6 +668,8 @@ from cutlass._mlir.dialects import llvm
 {runtime_import}
 from megabake.bodies.cuda.sm90.gemm import HopperWgmmaGemmPersistentKernel
 
+{ATTENTION_STAGING_SYMBOL} = 0
+
 {"\n\n".join(g0_definitions)}
 
 
@@ -818,6 +822,8 @@ def _emit_table_module(
     variant_epilogues: dict[int, list[tuple[str, tuple[Any, ...]]]] = {}
     # Per variant: what its definition and runner need once all phases are seen.
     gemm_variant_specs: dict[int, dict[str, Any]] = {}
+    # The most work units (tiles x splits) any phase of a GEMM variant runs.
+    gemm_variant_units: dict[int, int] = {}
     gemm_shapes: list[tuple[int, int, int, bool]] = []
     gemm_template_phases: list[int] = []
     gemm_rows: list[tuple[int, ...]] = []
@@ -1107,6 +1113,9 @@ def _emit_table_module(
             phase_units[phase.index] = (
                 -(-gemm_shape[0] // tile[0]) * -(-gemm_shape[1] // tile[1]) * splits
             )
+            gemm_variant_units[gemm_variant] = max(
+                gemm_variant_units.get(gemm_variant, 0), phase_units[phase.index]
+            )
             phase_records.append(
                 PhaseEmission(
                     phase.index,
@@ -1294,6 +1303,11 @@ def _emit_table_module(
                             + (
                                 ", phase_table[phase, " + _HEAD_PUBLISH_COLUMN + "]"
                                 if call_index == 0 and phase.index in head_publish_bases
+                                else ""
+                            )
+                            + (
+                                ", _attention_staging"
+                                if getattr(call_generated, "staging", False)
                                 else ""
                             )
                             + "),"
@@ -1496,6 +1510,16 @@ def _emit_table_module(
             + (f"    epilogues=({epilogues}),\n" if kinds else "")
             + ("    paired=True,\n" if spec["paired"] else "")
             + (f"    ring_pages={ring_pages},\n" if ring_pages else "")
+            + (
+                "    split_spread=True,\n"
+                if split_spread_enabled()
+                and spec["splits"] > 1
+                and spec["swap_ab"]
+                and not spec["paired"]
+                # Every split waits on its tile's others: one wave of items.
+                and gemm_variant_units.get(gemm_variant, 0) <= plan.launch.grid_size
+                else ""
+            )
             + (
                 f"    stream_stages={WEIGHT_STREAM_STAGES},\n"
                 if gemm_variant in streamed_variants
@@ -1791,6 +1815,19 @@ def _emit_table_module(
         if has_gemm
         else ""
     )
+    # Decode attention stages key and value rows in the ring's B slots and
+    # epilogue stages: only a GEMM phase's B loader and epilogue write them,
+    # and the producer warp fills only A pages, so outside GEMM phases they
+    # are free (attention.py, ATTENTION_STAGING_SYMBOL).
+    # The epilogue stages (sC) follow the B slots and are free there too.
+    attention_staging_bytes = (
+        ring_pages * ring_rows * 64 * 2 + ring_epilogue_bytes if ring_pages else 0
+    )
+    attention_staging = (
+        "    _attention_staging = _gemm_scratch.sB.data_ptr()\n"
+        if attention_staging_bytes
+        else "    _attention_staging = None\n"
+    )
     gemm_scratch = (
         (
             "    _gemm_scratch = cutlass.utils.SmemAllocator().allocate(\n"
@@ -1901,6 +1938,10 @@ from megabake.runtime import (
     counting_grid_arrive,
     counting_grid_barrier,
     counting_grid_wait,
+    cp_async_shared,
+    ldmatrix_x4,
+    mma_bf16_16816,
+    pack_bf16x2,
     poll_at_least,
     prefetch_l1,
     publish_stall_base,
@@ -1912,6 +1953,9 @@ from megabake.runtime import (
 {gemm_import}
 {chr(10).join(epilogue_definitions)}
 {chr(10).join(gemm_definitions)}
+
+# Shared bytes decode attention may stage rows in (the ring's B slots).
+{ATTENTION_STAGING_SYMBOL} = {attention_staging_bytes}
 
 
 @cute.jit
@@ -1969,7 +2013,7 @@ def megabake_kernel(
     _ordinal = _call * cutlass.Int32({barrier_epochs})
     # Stall records (X0.3) go to the pinned tail of the dynamic-address ring.
     _stall_base = dynamic_addresses + cutlass.Int64({DYNAMIC_ADDRESS_RING * ring_words * 8})
-{_prelude_allocations(scratch_prelude) + gemm_scratch + _ROLE_SPLIT + _prelude_rest(scratch_prelude) if producer else scratch_prelude + chr(10) + gemm_scratch}
+{_prelude_allocations(scratch_prelude) + gemm_scratch + attention_staging + _ROLE_SPLIT + _prelude_rest(scratch_prelude) if producer else scratch_prelude + chr(10) + gemm_scratch + attention_staging}
 {"".join(body_definitions)}
     # Publish this call's boundary addresses before any phase reads them.
     if _block == 0:

@@ -88,6 +88,18 @@ def make_plan_key(
         "producer_warp": producer_warp_enabled(),
         # The ring with split-K and wide token tiles changes splits and the producer.
         "ring_split": os.environ.get("MEGABAKE_RING_SPLIT", "1"),
+        # The spread split-K fixup changes every split GEMM's kernel.
+        "split_spread": os.environ.get("MEGABAKE_SPLIT_SPREAD", "1"),
+        # Sibling GEMMs (q, k, v) split jointly to share one wave.
+        "sibling_splits": os.environ.get("MEGABAKE_SIBLING_SPLITS", "0"),
+        # Decode attention's load parallelism knobs change its body.
+        "attention_loads": (
+            os.environ.get("MEGABAKE_ATTENTION_SCORE_UNROLL"),
+            os.environ.get("MEGABAKE_ATTENTION_VALUE_VECTOR"),
+            os.environ.get("MEGABAKE_ATTENTION_VALUE_UNROLL"),
+            os.environ.get("MEGABAKE_ATTENTION_STAGED"),
+            os.environ.get("MEGABAKE_ATTENTION_STAGES"),
+        ),
         "ring_pages": producer_ring_pages(),
         # The device tree's digest: the planner's choices follow its numbers.
         "device": device,
