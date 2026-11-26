@@ -218,9 +218,24 @@ def producer_warp_enabled() -> bool:
     return os.environ.get("MEGABAKE_PRODUCER_WARP", "1") == "1"
 
 
+def ring_split_enabled() -> bool:
+    """Whether the producer ring also takes split-K GEMMs and 32- or 64-row
+    token tiles (step 1); MEGABAKE_RING_SPLIT=0 keeps it to unsplit 16-row
+    GEMMs, so a split GEMM takes the producer from the whole kernel."""
+    return os.environ.get("MEGABAKE_RING_SPLIT", "1") == "1"
+
+
+RING_TOKEN_ROWS = (16, 32, 64)
+
+
+def ring_token_rows() -> tuple[int, ...]:
+    """The swapAB token tiles (WGMMA N) whose GEMMs can use the ring."""
+    return RING_TOKEN_ROWS if ring_split_enabled() else (16,)
+
+
 def producer_ring_pages() -> int:
-    """Weight pages (8 KiB of A plus 2 KiB of B each) of the producer's
-    ring at most; MEGABAKE_RING_PAGES (default 20), even. Codegen fits it
+    """Weight pages (8 KiB of A plus a B slot of the token rows each) of
+    the producer's ring at most; MEGABAKE_RING_PAGES (default 20), even. Codegen fits it
     to the shared memory left next to the other bodies."""
     pages = int(os.environ.get("MEGABAKE_RING_PAGES", "20"))
     return pages + pages % 2

@@ -10,7 +10,7 @@ import pytest
 import torch
 
 from megabake.bodies import SelectionPolicy, TargetFacts
-from megabake.bodies.cuda.sm90.gemm import plan_splits
+from megabake.bodies.cuda.sm90.gemm import HopperLaunchOptions, plan_splits, split_variants
 from megabake.costmodel import Interval, gemm_work, generic_work
 from megabake.device import load_spec, tree_for_target
 from megabake.frontend import prepare_fx_graph
@@ -88,12 +88,38 @@ def test_split_planner_splits_where_few_leaves_leave_the_edge_idle(monkeypatch):
     assert splits[(9, 128)] > 1
 
 
-def test_split_planner_keeps_the_producer_when_it_can_have_one():
-    # A split GEMM takes the producer from every GEMM; its run-ahead is not in
-    # the per-interval model, and keeping it measured 12.5% faster on Llama-1B
-    # decode at 132 SMs. So with a producer, decode GEMMs stay whole.
+def test_split_planner_keeps_the_producer_without_ring_splits(monkeypatch):
+    # MEGABAKE_RING_SPLIT=0: a split GEMM takes the producer from every GEMM;
+    # its run-ahead is not in the per-interval model, and keeping it measured
+    # 12.5% faster on Llama-1B decode at 132 SMs. So decode GEMMs stay whole.
+    monkeypatch.setenv("MEGABAKE_RING_SPLIT", "0")
     slow_leaves = replace(load_spec("mi300x"), bodies=TREE.bodies, sync=TREE.sync)
     assert plan_splits([_program(1, 576, 8192)] * 30, 16, slow_leaves) == ()
+
+
+def test_split_planner_splits_ring_gemms_where_the_edge_is_idle():
+    # The ring takes split items, so a split keeps the producer and the
+    # model's choice applies with it.
+    slow_leaves = replace(load_spec("mi300x"), bodies=TREE.bodies, sync=TREE.sync)
+    assert dict(plan_splits([_program(1, 576, 8192)] * 30, 16, slow_leaves))[(9, 128)] > 1
+
+
+def test_split_variants_move_one_shape_class_at_a_time():
+    # Llama-1B o (32 tiles, 32 K tiles) split 4 ways and down (32, 128) whole:
+    # each variant changes one class to another split that fits 132 SMs.
+    graph = SimpleNamespace(
+        ops={
+            "o": SimpleNamespace(tensor_program=_program(64, 2048, 2048)),
+            "down": SimpleNamespace(tensor_program=_program(64, 2048, 8192)),
+        }
+    )
+    options = HopperLaunchOptions(swap_ab=True, swap_ab_rows=64, splits=(((32, 32), 4),))
+    assert {variant.splits for variant in split_variants(options, graph, 132)} == {
+        (),
+        (((32, 32), 2),),
+        (((32, 32), 4), ((32, 128), 2)),
+        (((32, 32), 4), ((32, 128), 4)),
+    }
 
 
 def _layer(tree, tile_bytes: float):

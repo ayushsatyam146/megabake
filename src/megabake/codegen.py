@@ -59,6 +59,8 @@ from .runtime import (
     WEIGHT_STREAM_STAGES,
     call_counter_offset,
     producer_ring_pages,
+    ring_split_enabled,
+    ring_token_rows,
     ring_pages_forced,
     producer_warp_enabled,
     stall_inject_phase,
@@ -866,6 +868,8 @@ def _emit_table_module(
             deferred_publishes.add(phase.index)
     representative_phases: list[Any] = []
     scratch_elements: dict[int, int] = {}
+    # Widening to the launch's CTA grows some bodies' scratch (see the ring).
+    widened_scratch: dict[int, int] = {}
 
     def body_variant(
         generated: Any, key: tuple[Any, ...], step: int, symbol: str | None = None
@@ -1154,6 +1158,10 @@ def _emit_table_module(
             phase_scratch[phase.index] = (scratch_floats, scratch_counters)
         if generated.__dataclass_fields__.get("scratch_elements") is not None:
             scratch_elements[phase.index] = generated.scratch_elements
+        elif selection.body.scratch.size_bytes > phase.body.scratch.size_bytes:
+            widened_scratch[phase.index] = -(
+                -selection.body.scratch.size_bytes // DTYPE_BYTES[selection.program.accumulator_dtype]
+            )
         step = generated.work_step
         body_symbol, body_variant_id = body_variant(
             generated, (phase.body.provider, phase.body.name, generated.source), step
@@ -1398,34 +1406,52 @@ def _emit_table_module(
     # X1.1/X1.2: a producer warp loads every GEMM's weights into one
     # persistent page ring (HopperWgmmaGemmPersistentKernel.ring_pages). It
     # needs swapAB decode GEMMs whose stages are 64-row weight pages and
-    # 16-row activation slots, without split-K; weight streaming is the
-    # older, mutually exclusive way to load ahead. The producer is a whole
-    # warpgroup: ptxas budgets registers per warpgroup, so one extra warp
-    # would cap every thread at 168 registers; setmaxnreg moves them to the
-    # body warpgroups instead (_split_roles).
+    # activation slots of one token tile (ring_token_rows), split-K or not;
+    # weight streaming is the older, mutually exclusive way to load ahead.
+    # The producer is a whole warpgroup: ptxas budgets registers per
+    # warpgroup, so one extra warp would cap every thread at 168 registers;
+    # setmaxnreg moves them to the body warpgroups instead (_split_roles).
+    token_rows = {tile[1] for tile in gemm_kernel_tiles.values()}
     producer = (
         has_gemm
         and not streaming
         and producer_warp_enabled()
         and plan.launch.threads_per_block % 128 == 0
         and plan.launch.threads_per_block <= 256
+        and len(token_rows) == 1
+        and next(iter(token_rows)) in ring_token_rows()
         and all(
-            spec["splits"] == 1
+            (spec["splits"] == 1 or ring_split_enabled())
             and spec["swap_ab"]
-            and gemm_kernel_tiles[variant] == ((128, 16) if spec["paired"] else (64, 16))
+            and gemm_kernel_tiles[variant][0] == (128 if spec["paired"] else 64)
             for variant, spec in gemm_variant_specs.items()
         )
     )
+    ring_rows = next(iter(token_rows), 16)
+    # A page: 64 weight rows and a B slot of the token rows; the epilogue's
+    # four 64 x min(32, rows) BF16 stages (_sm90_compute_tile_shape_or_override).
+    ring_page_bytes = (64 * 64 + ring_rows * 64) * 2
+    ring_epilogue_bytes = 4 * 64 * min(32, ring_rows) * 2
     ring_pages = 0
     if producer:
+        # The ring keeps GEMM state in shared memory across phases, so every
+        # body gets the scratch its widened config uses: widening to the
+        # launch's CTA adds a statistic and a head-dim row per warp to decode
+        # attention, and sized by the plan body its chunk scores overran into
+        # the ring's mbarriers (Llama-3.2-1B decode, batch 32 and 64, 2,048
+        # cached tokens: illegal instruction).
+        # shortcut: kernels without the ring keep the plan body's size; the
+        # overrun lands in phase-local GEMM storage. Size them too once such
+        # a kernel keeps GEMM state across phases (weight streaming's tag).
+        ring_scratch = {**scratch_elements, **widened_scratch}
         # As many pages as shared memory holds next to the generic bodies'
         # scratch, up to MEGABAKE_RING_PAGES (X1.0: the gain saturates at
         # 20-24 pages of 8 KiB); below 8 pages the producer cannot run ahead.
         target = plan.selection.target
         budget = target.max_shared_memory_per_cta if target is not None else 227 * 1024
         free = budget - _generic_scratch_bytes(
-            _representative_scratch_plan(plan, representative_phases), scratch_elements
-        ) - 1024 - 1024 - 4 * 64 * 16 * 2
+            _representative_scratch_plan(plan, representative_phases), ring_scratch
+        ) - 1024 - 1024 - ring_epilogue_bytes
         # The staging planner sizes the ring from the plan and the device
         # tree (plan.mapping). Without a mapping, on a tree that was not
         # measured, or with MEGABAKE_RING_PAGES set, the fixed count applies.
@@ -1439,9 +1465,11 @@ def _emit_table_module(
             if staging is not None and not ring_pages_forced()
             else producer_ring_pages()
         )
-        ring_pages = min(wanted, free // ((64 * 64 + 16 * 64) * 2)) // 2 * 2
+        ring_pages = min(wanted, free // ring_page_bytes) // 2 * 2
         if ring_pages < 8 or (staging is not None and not staging.producer):
             producer, ring_pages = False, 0
+        else:
+            scratch_elements = ring_scratch
     if gemm_wait_bases and not ring_pages:
         raise UnsupportedCodegen(
             "counted GEMMs wait in the ring-mode B loader; set MEGABAKE_COUNTED_GEMM=0"
@@ -1655,8 +1683,8 @@ def _emit_table_module(
         shared_memory_bytes = (
             (
                 # Ring: mbarriers in the first KiB, then the A pages, B slots
-                # and the epilogue's four 64x16 BF16 stages.
-                1024 + ring_pages * (64 * 64 + 16 * 64) * 2 + 4 * 64 * 16 * 2
+                # and the epilogue stages.
+                1024 + ring_pages * ring_page_bytes + ring_epilogue_bytes
                 if ring_pages
                 else table_gemm_shared_bytes(
                     tuple(gemm_kernel_tiles.values()), next(iter(gemm_scratch_bytes))

@@ -460,6 +460,8 @@ def search_plans(
     selections = enumerate_body_selections(
         graph, target, selected_policy, max_plans=selected_budget.max_plans
     )
+    if selected_budget.evaluator is not None and selected_budget.max_compilations > 1:
+        selections = (*selections, *_split_selections(graph, target, selected_policy))
     unique_selections: list[BodySelectionPlan] = []
     seen_selections: set[tuple[Any, ...]] = set()
     for selection in selections:
@@ -691,6 +693,25 @@ def search_plans(
         rejections,
         exhausted,
         None if selected is None else selected.description,
+    )
+
+
+def _split_selections(graph: ComputeGraph, target: TargetFacts, policy: Any) -> tuple:
+    """Selections with one GEMM shape class at another K split (sm90 swapAB
+    launches), so a timed search can pick a split the cost model rejects."""
+    from dataclasses import replace
+
+    from .bodies.cuda.sm90.gemm import HopperLaunchOptions, split_variants
+    from .planner import enumerate_body_selections
+
+    if not isinstance(policy.target_options, HopperLaunchOptions):
+        return ()
+    return tuple(
+        selection
+        for options in split_variants(policy.target_options, graph, target.multiprocessor_count)
+        for selection in enumerate_body_selections(
+            graph, target, replace(policy, target_options=options), max_plans=1
+        )
     )
 
 

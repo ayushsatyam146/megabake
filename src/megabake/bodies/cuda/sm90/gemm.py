@@ -9,7 +9,7 @@ module only drives it.
 import os
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import prod
 from typing import Any
 
@@ -36,7 +36,7 @@ from ...interface import (
     access_effects,
     validate_body_config,
 )
-from .cutlass_gemm import HopperWgmmaGemmPersistentKernel
+from .cutlass_gemm import SPLIT_ARRIVAL_SLOTS, HopperWgmmaGemmPersistentKernel
 
 # Pipeline barriers (1 KiB), eight 64x64x64 BF16 A/B stages, and four 64x32
 # BF16 epilogue stages; HopperWgmmaGemmPersistentKernel derives eight stages
@@ -145,7 +145,7 @@ def union_shared_storage(kernels):
     @cute.struct
     class SharedStorage:
         mainloop_pipeline_array_ptr: cute.struct.MemRange[cutlass.Int64, stages * 2]
-        split_arrival: cute.struct.MemRange[cutlass.Int32, 4]
+        split_arrival: cute.struct.MemRange[cutlass.Int32, SPLIT_ARRIVAL_SLOTS]
         sA: cute.struct.Align[cute.struct.MemRange[first.a_dtype, a_elements], align]
         sB: cute.struct.Align[cute.struct.MemRange[first.b_dtype, b_elements], align]
         sC: cute.struct.Align[cute.struct.MemRange[first.c_dtype, c_elements], align]
@@ -165,7 +165,7 @@ def table_gemm_shared_bytes(tiles: Sequence[tuple[int, int]], capacity: int) -> 
         a_bytes = max(a_bytes, stage_count * tile_m * 64 * 2)
         b_bytes = max(b_bytes, stage_count * tile_n * 64 * 2)
         c_bytes = max(c_bytes, epilogue_bytes)
-    barrier_bytes = stages * 2 * 8 + 4 * 4
+    barrier_bytes = stages * 2 * 8 + SPLIT_ARRIVAL_SLOTS * 4
     return -(-barrier_bytes // 1024) * 1024 + a_bytes + b_bytes + c_bytes
 
 
@@ -563,13 +563,7 @@ def launch_options(
     tree the planner chooses each GEMM shape's K split from the cost model
     (``plan_splits``); without one, split-K is on request
     (``MEGABAKE_SPLIT_K=1``)."""
-    programs = tuple(
-        operation.tensor_program
-        for operation in graph.ops.values()
-        if isinstance(operation.tensor_program, TensorProgram)
-        and operation.tensor_program.family == "contraction"
-        and len(operation.tensor_program.store.shape) == 2
-    )
+    programs = _contractions(graph)
     shapes = tuple(tuple(program.store.shape) for program in programs)
     swap_ab = table_launch and wants_swap_ab(shapes)
     rows = swap_ab_rows(shapes) if swap_ab else 16
@@ -585,6 +579,56 @@ def launch_options(
     )
 
 
+def _contractions(graph: ComputeGraph) -> tuple[TensorProgram, ...]:
+    return tuple(
+        operation.tensor_program
+        for operation in graph.ops.values()
+        if isinstance(operation.tensor_program, TensorProgram)
+        and operation.tensor_program.family == "contraction"
+        and len(operation.tensor_program.store.shape) == 2
+    )
+
+
+# The K splits the timed plan search tries for each swapAB shape class.
+SPLIT_SEARCH = (1, 2, 4, 8, 16)
+
+
+def split_variants(
+    options: HopperLaunchOptions, graph: ComputeGraph, workers: int
+) -> tuple[HopperLaunchOptions, ...]:
+    """``options`` with one swapAB GEMM shape class (output tiles, K tiles)
+    moved to another split of SPLIT_SEARCH, for the timed plan search: the
+    model's choice (``plan_splits``) is one candidate and timing decides."""
+    if not options.swap_ab:
+        return ()
+    chosen = dict(options.splits)
+    classes = set()
+    for program in _contractions(graph):
+        columns = program.store.shape[1]
+        reduction = next(
+            domain.size
+            for domain in program.iteration_domains
+            if domain.axis in program.reduction_axes
+        )
+        if columns % 64 == 0 and reduction % 64 == 0:
+            classes.add((columns // 64, reduction // 64))
+    variants = []
+    for tiles, k_tiles in sorted(classes):
+        for splits in SPLIT_SEARCH:
+            if (
+                splits == chosen.get((tiles, k_tiles), 1)
+                or k_tiles % splits
+                or k_tiles // splits < SPLIT_K_MIN_K_TILES
+                or tiles * splits > workers
+            ):
+                continue
+            changed = {**chosen, (tiles, k_tiles): splits}
+            variants.append(
+                replace(options, splits=tuple(sorted(item for item in changed.items() if item[1] > 1)))
+            )
+    return tuple(variants)
+
+
 def plan_splits(
     programs: Sequence[TensorProgram], token_rows: int, tree: Any
 ) -> tuple[tuple[tuple[int, int], int], ...]:
@@ -592,14 +636,14 @@ def plan_splits(
     model: ``((output tiles, K tiles), splits)`` for the shapes that split.
 
     Splitting is a launch-wide trade. A split GEMM puts more leaves on the
-    root edge, which pays where the edge is not yet saturated; but one split
-    GEMM takes the producer away from every GEMM of the kernel (its pages
-    hold whole K ranges), so the unsplit kernel keeps its staged starts. Both
-    kernels are joined class by class and the split one must win by the
-    model's margin."""
+    root edge, which pays where the edge is not yet saturated. The producer
+    ring takes split items too (MEGABAKE_RING_SPLIT), so both kernels keep
+    its staged starts; without that, one split GEMM takes the producer away
+    from every GEMM of the kernel. Both kernels are joined class by class
+    and the split one must win by the model's margin."""
     from ....costmodel import Interval, gemm_work, interval_time
     from ....einsum import einsum_view
-    from ....runtime import producer_warp_enabled
+    from ....runtime import producer_warp_enabled, ring_split_enabled, ring_token_rows
     from ....search import Candidate, ShapeClass, best_of, join
 
     workers = tree.workers
@@ -614,8 +658,8 @@ def plan_splits(
         counts[key] = counts.get(key, 0) + 1
     if not counts:
         return ()
-    staged = token_rows == 16 and producer_warp_enabled()
-    if staged:
+    staged = token_rows in ring_token_rows() and producer_warp_enabled()
+    if staged and not ring_split_enabled():
         # Keep the producer. Its gain is run-ahead: the next interval's weights
         # load during norms, attention and barriers. The per-interval model
         # below has no term for that (fitted on a full H200, staged_start_s
@@ -652,7 +696,7 @@ def plan_splits(
                     tuple(
                         Candidate(
                             splits,
-                            seconds(tiles, k_tiles, token, splits, staged and not split),
+                            seconds(tiles, k_tiles, token, splits, staged),
                             # Split partials: FP32 accumulators in phase scratch.
                             {"phase_scratch_bytes": 0.0 if splits == 1 else token * 64 * 4.0 * splits},
                         )

@@ -408,14 +408,17 @@ def counted_gemv_enabled() -> bool:
 
 def _ring_possible(phases: list[ScheduledPhase]) -> bool:
     """Whether codegen can give this schedule the producer ring, which
-    counted GEMMs wait in: one split-K GEMM (a ``_k<n>`` body) takes the
-    ring from the whole kernel (planner.producer_possible). Without the ring
-    the GEMMs keep their grid barriers; counting them would fail in codegen
-    (seen on 132 SMs, where the planner splits the narrow projections)."""
+    counted GEMMs wait in. The ring takes split-K GEMMs (``_k<n>`` bodies)
+    unless MEGABAKE_RING_SPLIT=0, where one split GEMM takes the ring from
+    the whole kernel (planner.producer_possible). Without the ring the GEMMs
+    keep their grid barriers; counting them would fail in codegen (seen on
+    132 SMs, where the planner splits the narrow projections)."""
     import re
 
-    from .runtime import producer_warp_enabled
+    from .runtime import producer_warp_enabled, ring_split_enabled
 
+    if ring_split_enabled():
+        return producer_warp_enabled()
     return producer_warp_enabled() and not any(
         phase.body.provider == "g0_range" and re.search(r"_k\d+(?=_|$)", phase.body.name)
         for phase in phases

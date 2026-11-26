@@ -126,7 +126,10 @@ STREAM_TAG_SLOT = 2
 # slots streaming would use (the two modes exclude each other).
 RING_CURSOR_SLOT = 2
 # Split-K: the count of published non-owner partials (see _reduce_splits).
-SPLIT_PUBLISHED_SLOT = 1
+# Past the ring's slots (0-1 stall base, 2-3 cursor), so a ring GEMM can split.
+SPLIT_PUBLISHED_SLOT = 4
+# Int32 slots of the GEMM shared storage's split_arrival.
+SPLIT_ARRIVAL_SLOTS = 8
 
 # Diagnostics, off unless MEGABAKE_GEMM_STAMPS=1 (tools/gemm_stages.py): every
 # variant writes globaltimer stamps per (CTA, work item) into one global Int32
@@ -374,8 +377,10 @@ class HopperWgmmaGemmPersistentKernel:
         # A stage takes one page, a paired stage two (an even page and the
         # next); a paired stage skips an odd page. Every page passes through
         # one full and one empty phase per lap, skipped pages included.
-        if ring_pages and (ring_pages % 2 or splits > 1 or stream_stages):
-            raise ValueError("ring pages must be even, without split-K or streaming")
+        # Split-K items are (tile, K range) pairs: the scheduler's L mode
+        # selects the range, so producer and consumers walk the same pages.
+        if ring_pages and (ring_pages % 2 or stream_stages):
+            raise ValueError("ring pages must be even, without streaming")
         self.ring_pages = ring_pages
 
         self.ab_stage = None
@@ -591,10 +596,10 @@ class HopperWgmmaGemmPersistentKernel:
             mainloop_pipeline_array_ptr: cute.struct.MemRange[
                 cutlass.Int64, self.b_stage * 2
             ]
-            # MegaBake: the split-K arrival count, shared by the MMA threads
-            # (slot 0), and the streamed GEMM's tag and K tiles (slots 2 and
-            # 3; see stream_stages).
-            split_arrival: cute.struct.MemRange[cutlass.Int32, 4]
+            # MegaBake: per-CTA scalars: the split-K published count
+            # (SPLIT_PUBLISHED_SLOT), the streamed GEMM's tag and K tiles
+            # (STREAM_TAG_SLOT), or in ring mode the stall base and cursor.
+            split_arrival: cute.struct.MemRange[cutlass.Int32, SPLIT_ARRIVAL_SLOTS]
             sA: cute.struct.Align[
                 cute.struct.MemRange[self.a_dtype, cute.cosize(self.a_smem_layout_staged)],
                 self.buffer_align_bytes,

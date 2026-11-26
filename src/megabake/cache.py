@@ -86,6 +86,8 @@ def make_plan_key(
         "stall_timeout_ns": stall_timeout_ns(),
         "stall_inject": stall_inject_phase(),
         "producer_warp": producer_warp_enabled(),
+        # The ring with split-K and wide token tiles changes splits and the producer.
+        "ring_split": os.environ.get("MEGABAKE_RING_SPLIT", "1"),
         "ring_pages": producer_ring_pages(),
         # The device tree's digest: the planner's choices follow its numbers.
         "device": device,

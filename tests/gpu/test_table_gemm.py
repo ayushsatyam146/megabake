@@ -210,7 +210,8 @@ def test_split_context_decode_matches_eager_at_long_contexts(tmp_path, table_lau
 def test_forced_split_k_decode_matches_fp32_like_eager(tmp_path, table_launch, monkeypatch):
     """Every decode GEMM split over K (paired, residual-epilogue and plain
     variants): logits and KV entries over four calls are as close to fp32 as
-    eager bf16 is, and repeat bit-exactly (fixed-owner sums in split order)."""
+    eager bf16 is, and repeat bit-exactly (fixed-owner sums in split order).
+    The producer ring loads the split items."""
     import copy
 
     from megabake import make_backend
@@ -220,6 +221,8 @@ def test_forced_split_k_decode_matches_fp32_like_eager(tmp_path, table_launch, m
     monkeypatch.setenv(
         "MEGABAKE_SPLIT_K_FORCE", "9,9:3;3,9:3;24,9:3;9,24:4;768,9:3"
     )
+    # Every projection a GEMM: narrow decode projections otherwise run as GEMVs.
+    monkeypatch.setenv("MEGABAKE_GEMV", "0")
     torch.manual_seed(7)
     model = StatefulSmolLMArchitecture(layers=LAYERS, device="cuda", dtype=torch.bfloat16)
     exact_model = copy.deepcopy(model).float()
@@ -264,6 +267,40 @@ def test_forced_split_k_decode_matches_fp32_like_eager(tmp_path, table_launch, m
     ]
     assert len(names) == PROJECTIONS
     assert all("_k" in name for name in names), names
+    assert ".produce_table(" in backend.megabake_last_compiled.generated.source
+
+
+@pytest.mark.parametrize("tokens", [32, 40])
+def test_forced_split_k_ring_takes_wide_token_tiles(tmp_path, table_launch, monkeypatch, tokens):
+    """Split GEMMs with 32- and 64-row token tiles (40 rows: a partial
+    tile) run from the producer ring, as close to fp32 as eager bf16 is."""
+    import copy
+
+    from megabake import make_backend
+
+    monkeypatch.setenv("MEGABAKE_SPLIT_K_FORCE", "9,9:3;3,9:3;24,9:3;9,24:4;768,9:3")
+    monkeypatch.setenv("MEGABAKE_GEMV", "0")
+    torch.manual_seed(7)
+    model = SmolLMArchitecture(layers=LAYERS, device="cuda", dtype=torch.bfloat16)
+    exact_model = copy.deepcopy(model).float()
+    backend = make_backend(
+        mode="prefill", compile_kernel=True, cache=False, dump_dir=tmp_path, scheduler="phase"
+    )
+    optimized = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
+    input_ids = torch.randint(0, 1000, (1, tokens), device="cuda")
+    mask = torch.ones(1, tokens, dtype=torch.int64, device="cuda")
+    with torch.no_grad():
+        actual = optimized(input_ids, mask).logits.float()
+        expected = model(input_ids, mask).logits.float()
+        exact = exact_model(input_ids, mask).logits
+    error = (actual - exact).norm() / exact.norm()
+    assert error <= 1.25 * (expected - exact).norm() / exact.norm() + 1e-3
+    compiled = backend.megabake_last_compiled
+    names = [phase.body.name for phase in compiled.plan.phases if phase.body.provider == "g0_range"]
+    assert len(names) == PROJECTIONS
+    rows = 32 if tokens == 32 else 64
+    assert all(name.startswith(f"g0_range_swapab_{rows}x64_k") for name in names), names
+    assert ".produce_table(" in compiled.generated.source
 
 
 def test_table_launch_streams_weights_in_stateful_decode(tmp_path, table_launch, monkeypatch):
