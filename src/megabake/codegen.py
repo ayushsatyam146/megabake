@@ -1841,6 +1841,12 @@ def _emit_table_module(
             f"phase_table[phase, {width + 1}]", sorted(streamed_variants), stall_timeout
         )
     )
+    if _cta_arrival_stamps(len(plan.phases)) and not streaming and stall_inject is None:
+        # CTA timer build: the same barrier, with its arrival stamped.
+        phase_barrier = (
+            f"            {_cta_timer_arrive(len(plan.phases))}\n"
+            f"            {_grid_barrier('_ordinal + phase_table[phase, 1]', 'phase', stall_timeout, wait_only=True)}\n"
+        )
     phase_table_width = len(phase_table[0])
     gemm_import = (
         "from megabake.bodies.cuda.sm90.gemm import (\n"
@@ -1872,6 +1878,7 @@ from megabake.runtime import (
     publish_stall_base,
     stall_base_from_counters,
     prefetch_tensormap,
+    stamped_grid_arrive,
     trap_if,
 )
 {gemm_import}
@@ -1984,7 +1991,7 @@ def megabake_kernel(
             # Independent phases share a barrier interval; the CTA still
             # synchronizes before the next body reuses its shared scratch.
             cute.arch.sync_threads()
-{_cta_timer_stamp("2 + 2 * phase", "        ")}
+{_cta_timer_stamp("2 + 2 * phase", "        ", ordered=True)}
 
 @cute.jit
 def launch(
@@ -2417,19 +2424,43 @@ def _descriptor_prefetch(runner_variants, paired_variants, phases: int) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _cta_timer_stamp(offset: str, indent: str, *, synchronize: bool = False) -> str:
+def _cta_timer_stamp(
+    offset: str, indent: str, *, synchronize: bool = False, ordered: bool = False
+) -> str:
     """This CTA records a stamp at ``offset`` within its own timer row.
 
     ``synchronize`` first waits for every thread of the CTA, so a stamp taken
-    after a body covers all of its warps."""
+    after a body covers all of its warps. ``ordered`` (implied by
+    ``synchronize``) is for a stamp that follows a CTA sync: bar.sync is
+    BAR.SYNC.DEFER_BLOCKING, so a timer read right after it runs as soon as
+    thread 0 arrives, before the other warps do; only the next memory
+    instruction waits. A CTA fence first makes the stamp the sync's release
+    (docs/decode-dataflow-plan.md §8.2)."""
     if not CTA_TIMER:
         return ""
     return (
         (f"{indent}cute.arch.sync_threads()\n" if synchronize else "")
         + f"{indent}if _thread == 0:\n"
-        f"{indent}    ready[workers + {2 + GRID_TIMER_SLOTS} + _block * {CTA_TIMER_STRIDE} + {offset}] = (\n"
+        + (f"{indent}    cute.arch.fence_acq_rel_cta()\n" if synchronize or ordered else "")
+        + f"{indent}    ready[workers + {2 + GRID_TIMER_SLOTS} + _block * {CTA_TIMER_STRIDE} + {offset}] = (\n"
         f"{indent}        cute.arch.globaltimer_lo()\n"
         f"{indent}    )\n"
+    )
+
+
+def _cta_arrival_stamps(phases: int) -> bool:
+    """Whether the CTA timer row has room for two arrival stamps per phase
+    after its done/left pairs and phase-start stamps."""
+    return CTA_TIMER and 5 * phases + 1 <= CTA_TIMER_STRIDE
+
+
+def _cta_timer_arrive(phases: int) -> str:
+    """A phase barrier's arrival that stamps, per phase, when the CTA has
+    synchronized (slot 1 + 4n + phase) and when its arrival reduction has
+    issued (slot 1 + 3n + phase); see ``runtime.stamped_grid_arrive``."""
+    return (
+        f"stamped_grid_arrive(ready, workers, workers + {2 + GRID_TIMER_SLOTS} + _block * {CTA_TIMER_STRIDE}, "
+        f"{1 + 4 * phases} + phase, {1 + 3 * phases} + phase)"
     )
 
 
@@ -3000,6 +3031,7 @@ def _source_map(
                 or "counting_grid_barrier(ready, workers, _ordinal + phase_table[phase, 1])" in line
                 or "checked_grid_barrier(ready, workers, _ordinal + phase_table[phase, 1]," in line
                 or "counting_grid_arrive(ready, workers)" in line
+                or "stamped_grid_arrive(ready, workers," in line
             )
             entries.append(
                 SourceMapEntry(

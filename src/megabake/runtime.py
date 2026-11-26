@@ -419,6 +419,33 @@ def counting_grid_arrive(ready: cute.Tensor, workers: cutlass.Int32):
 
 
 @cute.jit
+def stamped_grid_arrive(
+    ready: cute.Tensor,
+    workers: cutlass.Int32,
+    row: cutlass.Int32,
+    synced_slot: cutlass.Int32,
+    arrived_slot: cutlass.Int32,
+):
+    """``counting_grid_arrive`` for the CTA timer build (MEGABAKE_PHASE_TIMER=cta):
+    thread 0 also reads the global timer once the CTA has synchronized and
+    once its arrival reduction has issued, and stores both into its timer
+    row after the reduction. The release compiles to MEMBAR.ALL.GPU before
+    the reduction, so the second stamp includes the wait for this CTA's
+    earlier memory operations. The CTA fence orders the first read after the
+    sync's release (see codegen._cta_timer_stamp)."""
+    thread, _, _ = cute.arch.thread_idx()
+    cute.arch.sync_threads()
+    if thread == 0:
+        cute.arch.fence_acq_rel_cta()
+        synced = cute.arch.globaltimer_lo()
+        counter = ready.iterator + workers + 1
+        cute.arch.red(counter, cutlass.Int32(1), op="add", dtype="s32", sem="release", scope="gpu")
+        arrived = cute.arch.globaltimer_lo()
+        ready[row + synced_slot] = synced
+        ready[row + arrived_slot] = arrived
+
+
+@cute.jit
 def counting_grid_wait(ready: cute.Tensor, workers: cutlass.Int32, ordinal: cutlass.Int32):
     """The waiting half of ``counting_grid_barrier``."""
     thread, _, _ = cute.arch.thread_idx()
