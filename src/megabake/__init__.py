@@ -17,8 +17,10 @@ from .frontend import (
     CaptureCache,
     CaptureContext,
     PreparedFX,
+    default_backend,
     make_backend,
     prepare_fx_graph,
+    register_dynamo_backend,
 )
 from .graph import ComputeGraph, import_fx
 from .ir import KVCacheAccess
@@ -94,6 +96,7 @@ __all__ = [
     "canonicalize_semantics",
     "compile_plan",
     "compile_post_grad",
+    "default_backend",
     "derive_dependencies",
     "dump_lowering_graph",
     "dump_region_graph",
@@ -112,6 +115,7 @@ __all__ = [
     "make_plan_key",
     "make_tile_maps",
     "prepare_fx_graph",
+    "register_dynamo_backend",
     "search_plans",
     "select_bodies",
     "semantic_coverage",
@@ -119,3 +123,5 @@ __all__ = [
     "simulate_phase_schedule",
     "verify_plan",
 ]
+
+register_dynamo_backend()

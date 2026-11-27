@@ -608,7 +608,7 @@ def register_stall_region(
 def pending_stall_reports() -> list[str]:
     reports = []
     for owner, offset, workers, phase_names in _STALL_REGIONS:
-        region = torch.empty(0, dtype=torch.int64).set_(
+        region = torch.empty(0, dtype=torch.int64, device="cpu").set_(
             owner.untyped_storage(), offset, (stall_region_words(workers),)
         )
         records = stall_records(region.numpy())

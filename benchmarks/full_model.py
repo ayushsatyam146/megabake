@@ -141,18 +141,28 @@ def _decode_module(model, capacity: int) -> tuple[torch.nn.Module, list]:
     return stateful, stateful.state_shapes(capacity)
 
 
-def _megabake(mode: str, out: Path):
+def _megabake(mode: str, out: Path, *, cudagraphs: bool = False):
     return make_backend(
-        mode=mode, compile_kernel=True, cache=False, dump_dir=out / "dumps" / mode, scheduler="phase"
+        mode=mode,
+        compile_kernel=True,
+        cache=False,
+        dump_dir=out / "dumps" / mode,
+        scheduler="phase",
+        cudagraphs=cudagraphs,
     )
 
 
-def _compile(module, backend: str, args) -> object:
+def _compile(module, backend: str, args, *, cudagraphs: bool = False) -> object:
     if backend == "inductor":
         # mode="max-autotune" plus PDL; compile takes mode or options, not both.
         options = {**torch._inductor.list_mode_options("max-autotune"), "triton.enable_pdl": True}
         return torch.compile(module, options=options, fullgraph=True, dynamic=False)
-    return torch.compile(module, backend=_megabake(args.mode, args.out), fullgraph=True, dynamic=False)
+    return torch.compile(
+        module,
+        backend=_megabake(args.mode, args.out, cudagraphs=cudagraphs),
+        fullgraph=True,
+        dynamic=False,
+    )
 
 
 def _calls_needed(args) -> int:
@@ -217,10 +227,11 @@ def bench_prefill(name: str, revision: str | None, args) -> dict:
     model = _load(name, revision, args.attention)
 
     def build(backend):
-        compiled = _compile(model, backend, args)
+        use_trees = backend == "megabake" and args.cudagraph_mode == "trees"
+        compiled = _compile(model, backend, args, cudagraphs=use_trees)
         call = lambda tokens, attention_mask: compiled(tokens, attention_mask=attention_mask)  # noqa: E731
-        # Inductor replays its own CUDA graphs; MegaBake's are captured here.
-        return call if backend == "inductor" else graphed(call, ids, mask)
+        # Both Inductor and MegaBake (with cudagraph_trees) replay CUDA graphs natively.
+        return call if (backend == "inductor" or use_trees) else graphed(call, ids, mask)
 
     with torch.no_grad():
         results = {
@@ -270,7 +281,9 @@ def _inductor_decode(name: str, revision: str | None, capacity: int, context: in
     # and ignores ``cache_position``; start that counter at the context so the
     # calls attend over ``context`` cached tokens like MegaBake's.
     for layer in cache.layers:
-        layer.cumulative_length.fill_(context)
+        # Linear-attention layers (Qwen3.5) keep fixed-size state and no counter.
+        if hasattr(layer, "cumulative_length"):
+            layer.cumulative_length.fill_(context)
     compiled = _compile(model, "inductor", args)
     return lambda token, position: step(compiled, token, position)
 
@@ -281,7 +294,11 @@ def _megabake_decode(name: str, revision: str | None, capacity: int, context: in
     for tensor in state:
         if tensor.dtype == torch.int32 and tensor.numel() == 1:
             tensor.fill_(context)  # the per-layer valid length: start at the context
-    function = graphed(_compile(stateful, "megabake", args), token, torch.tensor([[context]], device="cuda"), *state)
+    use_trees = args.cudagraph_mode == "trees"
+    compiled = _compile(stateful, "megabake", args, cudagraphs=use_trees)
+    if use_trees:
+        return lambda token, position: compiled(token, position, *state)
+    function = graphed(compiled, token, torch.tensor([[context]], device="cuda"), *state)
     return lambda token, position: function(token, position, *state)
 
 
@@ -316,6 +333,7 @@ def _bench_model(name: str, revision: str | None, args: argparse.Namespace) -> N
         "model": f"{name}@{revision or 'main'}",
         "attention": args.attention,
         "hf_attention": args.hf_attention,
+        "cudagraph_mode": args.cudagraph_mode,
         "gpu": torch.cuda.get_device_name(),
         "samples": args.samples,
         "warmup": args.warmup,
@@ -352,6 +370,15 @@ def main() -> None:
     parser.add_argument("--prompt-tokens", type=int, default=len(PROMPT), help="prefill prompt length")
     parser.add_argument("--contexts", type=int, nargs="+", default=[0], help="decode: tokens already cached")
     parser.add_argument("--batch", type=int, default=1, help="decode batch size (sequences in lockstep)")
+    parser.add_argument(
+        "--cudagraph-mode",
+        choices=("trees", "graphed"),
+        default="trees",
+        help=(
+            "CUDA-graph runner for MegaBake: PyTorch cudagraph_trees ('trees') "
+            "or legacy graphed()"
+        ),
+    )
     parser.add_argument("--out", type=Path, default=Path("artifacts/full_model"))
     args = parser.parse_args()
     root = args.out

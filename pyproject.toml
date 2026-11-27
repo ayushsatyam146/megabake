@@ -45,6 +45,9 @@ explicit = true
 [project.scripts]
 megabake = "megabake.main:main"
 
+[project.entry-points."torch_dynamo_backends"]
+megabake = "megabake.frontend:default_backend"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 

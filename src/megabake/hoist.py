@@ -222,6 +222,14 @@ class WithHoistedParameters:
             self._key = key
         return self.megabake_inner(*args, *self._values)
 
+    def megabake_prepare_runtime(self, *args: Any) -> None:
+        """``megabake_prepare_runtime`` of ``forward``, with the derived inputs."""
+        key = self._source_key(args)
+        if key != self._key:
+            self._values = self.megabake_hoisted.derive(args)
+            self._key = key
+        self.megabake_inner.megabake_prepare_runtime(*args, *self._values)
+
     def __getattr__(self, name: str) -> Any:
         if name.startswith("megabake_inner") or name == "__setstate__":
             raise AttributeError(name)

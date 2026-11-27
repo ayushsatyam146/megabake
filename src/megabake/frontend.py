@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import operator
+import os
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -377,6 +378,9 @@ def _validate_options(options: Mapping[str, Any]) -> dict[str, Any]:
     scheduler = options.get("scheduler", "auto")
     if scheduler not in {"phase", "region-events", "auto"}:
         raise ValueError("scheduler must be 'phase', 'region-events', or 'auto'")
+    cudagraphs = options.get("cudagraphs", False)
+    if not isinstance(cudagraphs, bool):
+        raise TypeError("cudagraphs must be a boolean")
     return {
         "mode": mode,
         "fallback": fallback,
@@ -385,6 +389,7 @@ def _validate_options(options: Mapping[str, Any]) -> dict[str, Any]:
         "dump_dir": dump_dir,
         "compile_kernel": compile_kernel,
         "scheduler": scheduler,
+        "cudagraphs": cudagraphs,
     }
 
 
@@ -420,6 +425,155 @@ def _reject_symbolic_shapes(graph: Any) -> None:
                 not isinstance(dimension, int) for dimension in leaf.shape
             ):
                 raise ValueError("Symbolic tensor shape is unsupported")
+
+
+def _infer_graph_mode(
+    graph: Any, example_inputs: Sequence[Any], explicit_mode: str | None
+) -> str:
+    """Infer ``'decode'`` vs. ``'prefill'`` when ``mode`` was not explicitly set.
+
+    Enables ``torch.compile(model, backend='megabake')`` without callers having
+    to construct separate prefill and decode backend instances.
+    """
+    if explicit_mode in {"prefill", "decode"}:
+        return explicit_mode
+    env_mode = os.environ.get("MEGABAKE_MODE")
+    if env_mode in {"prefill", "decode"}:
+        return env_mode
+    for node in graph.graph.nodes:
+        if node.op != "call_function":
+            continue
+        target = str(node.target)
+        if "kv_attention" in target or "linear_attention" in target:
+            return "decode"
+        if "index_put" in target or target.endswith("copy_.default"):
+            return "decode"
+    shapes = [tuple(v.shape) for v in example_inputs if isinstance(v, torch.Tensor)]
+    has_single_token = any(len(s) == 2 and s[1] == 1 for s in shapes)
+    has_4d_cache = sum(1 for s in shapes if len(s) == 4 and max(s[1], s[2]) > 1) >= 2
+    if has_single_token and has_4d_cache:
+        return "decode"
+    return "prefill"
+
+
+def _wrap_cudagraph_trees(
+    forward: Callable[..., Any],
+    inner_compiled: Callable[..., Any],
+    dynamo_graph: Any,
+    original_context: CaptureContext,
+    original_inputs: Sequence[Any],
+    compiled_kernel: Any,
+) -> Callable[..., Any]:
+    """Wrap a MegaBake callable in PyTorch's ``cudagraphify_impl``
+    (``cudagraph_trees``), matching Inductor's CUDA-graph replay path.
+
+    ``forward`` is the outer callable (``WithHoistedParameters`` when parameter
+    hoisting is active) and takes every placeholder of the Dynamo graph,
+    parameters included, so its arguments line up with ``original_inputs``.
+    Parameters and in-place state (KV caches) are static inputs: their
+    addresses are baked into the captured table launch. ``forward`` is
+    returned unchanged when the plan has no capturable table launch.
+    """
+    from .compiler import is_capturable_table_launch
+
+    if not is_capturable_table_launch(compiled_kernel):
+        return forward
+    from torch._inductor.cudagraph_trees import cudagraphify_impl
+    from torch._inductor.cudagraph_utils import get_placeholder_info
+    from torch._inductor.utils import BoxedBool
+
+    input_count = len(original_context.input_order)
+    parameter_positions = {
+        index
+        for index, name in enumerate(original_context.input_order)
+        if name in original_context.parameter_names
+    }
+    bindings = compiled_kernel.plan.storage.bindings
+    state_value_ids = {binding.value_id for binding in bindings if binding.kind == "state"}
+    plan_graph = compiled_kernel.plan.graph
+    graph_inputs = plan_graph.inputs if plan_graph is not None else ()
+    # Hoisting only appends derived inputs, so the leading graph inputs are the
+    # Dynamo placeholders in order.
+    state_positions = {
+        index
+        for index, value_id in enumerate(graph_inputs[:input_count])
+        if value_id in state_value_ids
+    }
+    static_input_idxs = sorted(parameter_positions | state_positions)
+    placeholders = tuple(get_placeholder_info(dynamo_graph.graph))
+    # One stack trace per output, as Inductor records them; cudagraph_trees
+    # uses them in its diagnostics and requires them for every node.
+    output_node = next(node for node in dynamo_graph.graph.nodes if node.op == "output")
+    stack_traces = output_node.meta.get("output_stack_traces") or [
+        arg.stack_trace if isinstance(arg, torch.fx.Node) else None
+        for arg in pytree.tree_flatten(output_node.args[0])[0]
+    ]
+    if len(placeholders) != input_count or len(original_inputs) != input_count:
+        return forward
+    device_index = next(
+        (
+            value.device.index or 0
+            for value in original_inputs
+            if isinstance(value, torch.Tensor) and value.device.type == "cuda"
+        ),
+        0,
+    )
+
+    def boxed_forward(inputs: list[Any]) -> Any:
+        # cudagraph_trees calls this only to run the model (warm-up, recording
+        # or an eager fallback), never to replay.
+        args = tuple(inputs)
+        inputs.clear()
+        outputs = forward(*args)
+        # The arguments and outputs live in cudagraph_trees' private pool, which
+        # it checks for untracked live tensors right after this returns.
+        inner_compiled.megabake_release_call_tensors()
+        return outputs
+
+    cg_runner = cudagraphify_impl(
+        boxed_forward,
+        list(original_inputs),
+        static_input_idxs,
+        device_index=device_index,
+        stack_traces=list(stack_traces),
+        is_backward=False,
+        is_inference=True,
+        constants=(),
+        placeholders=placeholders,
+        mutated_input_idxs=tuple(sorted(state_positions)),
+    )
+    do_cudagraphs = BoxedBool(True)
+
+    def wrapped(*args: Any) -> Any:
+        if not do_cudagraphs or len(args) != input_count:
+            return forward(*args)
+        state = getattr(inner_compiled, "megabake_runtime_state", None)
+        if state is None:
+            # cudagraph_trees routes every allocation of its eager warm-up to its
+            # private pool and rejects any that is not an output, so the
+            # persistent runtime state is allocated here, before the first call.
+            forward.megabake_prepare_runtime(*args)
+            state = inner_compiled.megabake_runtime_state
+        # Keeps the host call counter in step with the device's (end_external_call).
+        calls_before = state.begin_external_call()
+        outputs = cg_runner(list(args))
+        state.end_external_call(calls_before)
+        return outputs
+
+    wrapped.megabake_cudagraphs = True
+    wrapped.megabake_disable_cudagraphs = do_cudagraphs
+    wrapped.megabake_eager_callable = forward
+    for attr in (
+        "megabake_compiled",
+        "megabake_trace",
+        "megabake_context",
+        "megabake_compile_us",
+        "megabake_cache_hit",
+        "megabake_hoisted",
+    ):
+        if hasattr(forward, attr):
+            setattr(wrapped, attr, getattr(forward, attr))
+    return wrapped
 
 
 def _prepare_fx_graph(
@@ -551,6 +705,7 @@ def _prepare_fx_graph(
 
 def make_backend(**options: Any) -> Callable[..., Any]:
     _check_torch_version()
+    explicit_mode = options.get("mode")
     validated_options = _validate_options(options)
     cache = CaptureCache()
     plan_cache = None
@@ -568,11 +723,13 @@ def make_backend(**options: Any) -> Callable[..., Any]:
         parameter_names: set[str] | None = None,
         output_tree_spec: Any = None,
         model_name: str | None = None,
+        options_override: Mapping[str, Any] | None = None,
     ) -> PreparedFX:
+        effective_options = validated_options if options_override is None else options_override
         return _prepare_fx_graph(
             graph,
             example_inputs,
-            validated_options,
+            effective_options,
             cache,
             contexts,
             input_kinds=input_kinds,
@@ -589,9 +746,15 @@ def make_backend(**options: Any) -> Callable[..., Any]:
         parameter_names: set[str] | None = None,
         **dynamo_kwargs: Any,
     ) -> Callable[..., Any]:
+        call_options = dynamo_kwargs.pop("options", None) or {}
         if dynamo_kwargs:
             unexpected = ", ".join(sorted(dynamo_kwargs))
             raise TypeError(f"Unsupported Dynamo backend options: {unexpected}")
+        merged_options = (
+            _validate_options({**validated_options, **call_options})
+            if call_options
+            else validated_options
+        )
         if torch.is_grad_enabled() and any(
             isinstance(value, torch.Tensor) and value.requires_grad for value in example_inputs
         ):
@@ -599,12 +762,19 @@ def make_backend(**options: Any) -> Callable[..., Any]:
         input_kinds, parameter_names = _infer_parameter_bindings(
             graph, example_inputs, input_kinds, parameter_names
         )
+        inferred_mode = _infer_graph_mode(
+            graph,
+            example_inputs,
+            call_options.get("mode") if "mode" in call_options else explicit_mode,
+        )
         prepared = prepare(
             graph,
             example_inputs,
             input_kinds=input_kinds,
             parameter_names=parameter_names,
+            options_override={**merged_options, "mode": inferred_mode},
         )
+        original_context = prepared.context
         hoisted = None
         if parameter_names:
             from .hoist import hoist_prepared, hoisting_enabled
@@ -622,7 +792,7 @@ def make_backend(**options: Any) -> Callable[..., Any]:
             return WithHoistedParameters(forward, hoisted, original_inputs)
 
         backend.megabake_last_prepared = prepared
-        compile_kernel = validated_options["compile_kernel"]
+        compile_kernel = merged_options["compile_kernel"]
         should_compile = compile_kernel is True or (
             compile_kernel is None and _can_auto_compile(example_inputs)
         )
@@ -638,15 +808,15 @@ def make_backend(**options: Any) -> Callable[..., Any]:
                 compiled = compile_post_grad(
                     prepared,
                     output_dir=(
-                        Path(validated_options["dump_dir"]) / "generated"
-                        if validated_options["dump_dir"] is not None
+                        Path(merged_options["dump_dir"]) / "generated"
+                        if merged_options["dump_dir"] is not None
                         else None
                     ),
-                    scheduler=validated_options["scheduler"],
+                    scheduler=merged_options["scheduler"],
                     cache=plan_cache,
                 )
             except CompilerError as error:
-                if validated_options["fallback"] != "inductor" or not error.safe_for_fallback:
+                if merged_options["fallback"] != "inductor" or not error.safe_for_fallback:
                     raise
                 forward = wrap(compile_inductor_fallback(prepared, str(error)))
                 backend.megabake_last_fallback = forward
@@ -661,13 +831,25 @@ def make_backend(**options: Any) -> Callable[..., Any]:
             forward = prepared.forward
             backend.megabake_last_fallback = None
         forward = wrap(forward)
+        use_cudagraphs = (
+            merged_options["cudagraphs"] or os.environ.get("MEGABAKE_CUDAGRAPHS") == "1"
+        )
+        if compiled is not None and use_cudagraphs:
+            forward = _wrap_cudagraph_trees(
+                forward,
+                compiled,
+                graph,
+                original_context,
+                original_inputs,
+                compiled.megabake_compiled,
+            )
         forward.megabake_contexts = contexts
         forward.megabake_cache = cache
         forward.megabake_plan_cache = plan_cache
         if compiled is not None:
             backend.megabake_last_compiled = compiled.megabake_compiled
-            backend.megabake_last_compile_us = forward.megabake_compile_us
-            backend.megabake_last_trace = forward.megabake_trace
+            backend.megabake_last_compile_us = compiled.megabake_compile_us
+            backend.megabake_last_trace = compiled.megabake_trace
             backend.megabake_last_callable = forward
         return forward
 
@@ -678,6 +860,67 @@ def make_backend(**options: Any) -> Callable[..., Any]:
     backend.megabake_prepare = prepare
     backend.__name__ = "megabake_backend"
     return backend
+
+
+_DEFAULT_BACKEND: Callable[..., Any] | None = None
+_DYNAMO_REGISTERED = False
+_ALLOWED_BACKEND_OPTIONS = frozenset(
+    {
+        "mode",
+        "fallback",
+        "cache",
+        "model_name",
+        "dump_dir",
+        "compile_kernel",
+        "scheduler",
+        "cudagraphs",
+    }
+)
+
+
+def default_backend(
+    graph: Any,
+    example_inputs: Sequence[Any],
+    *,
+    options: Mapping[str, Any] | None = None,
+    **kwargs: Any,
+) -> Callable[..., Any]:
+    """Named Dynamo backend entry point for ``torch.compile(..., backend='megabake')``.
+
+    Shares one persistent ``CaptureCache`` and ``PlanCache`` across compilations,
+    auto-infers ``prefill`` vs. ``decode`` when ``options['mode']`` is omitted, and
+    translates ``torch.compile(..., mode='max-autotune' | 'reduce-overhead')``
+    CUDA-graph flags into ``cudagraph_trees`` wrapping while ignoring Inductor-only
+    tuning keys so callers can swap ``backend='inductor'`` and ``backend='megabake'``
+    without changing compile arguments.
+    """
+    global _DEFAULT_BACKEND
+    if _DEFAULT_BACKEND is None:
+        _DEFAULT_BACKEND = make_backend(scheduler="phase")
+    raw_options = dict(options or {})
+    # torch.compile(..., mode=...) reaches a custom backend as a ``mode`` kwarg.
+    # It names an Inductor preset, not MegaBake's prefill/decode mode.
+    compile_mode = kwargs.pop("mode", None)
+    if compile_mode is not None:
+        from torch._inductor import list_mode_options
+
+        for key, value in list_mode_options(compile_mode).items():
+            raw_options.setdefault(key, value)
+    if raw_options.pop("triton.cudagraphs", False):
+        raw_options.setdefault("cudagraphs", True)
+    filtered = {k: v for k, v in raw_options.items() if k in _ALLOWED_BACKEND_OPTIONS}
+    return _DEFAULT_BACKEND(graph, example_inputs, options=filtered, **kwargs)
+
+
+def register_dynamo_backend(name: str = "megabake") -> None:
+    """Idempotently register ``name`` with ``torch._dynamo``."""
+    global _DYNAMO_REGISTERED
+    if _DYNAMO_REGISTERED and name == "megabake":
+        return
+    if name not in torch._dynamo.list_backends(exclude_tags=()):
+        torch._dynamo.register_backend(name=name, compiler_fn=default_backend)
+    if name == "megabake":
+        _DYNAMO_REGISTERED = True
 
 
 def _can_auto_compile(example_inputs: Sequence[Any]) -> bool:

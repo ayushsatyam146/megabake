@@ -891,6 +891,14 @@ def _max_active_clusters(generated: GeneratedCuTeModule) -> Any | None:
     return cutlass.utils.HardwareInfo().get_max_active_clusters(1)
 
 
+def is_capturable_table_launch(compiled_kernel: CompiledKernel | None) -> bool:
+    return (
+        compiled_kernel is not None
+        and compiled_kernel.event_schedule is None
+        and compiled_kernel.generated.launch.launch_policy == "megabake_cooperative_table"
+    )
+
+
 def bind_callable(
     compiled_kernel: CompiledKernel,
     context: CaptureContext,
@@ -933,8 +941,7 @@ def bind_callable(
     # (parameters, KV state) keep their validation.
     previous_inputs: list[Any] = []
 
-    def forward(*args: Any, **kwargs: Any) -> Any:
-        nonlocal state, next_epoch, previous_inputs
+    def full_graph_inputs(args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> list[Any]:
         if kwargs:
             raise CompilerError(
                 CompilerDiagnostic(
@@ -950,9 +957,9 @@ def bind_callable(
             else pytree.tree_flatten(args)[0]
         )
         if len(runtime_values) == len(context.input_order):
-            full_inputs = list(runtime_values)
-        elif len(runtime_values) == len(runtime_positions):
-            full_inputs = [None] * len(context.input_order)
+            return list(runtime_values)
+        if len(runtime_values) == len(runtime_positions):
+            full_inputs: list[Any] = [None] * len(context.input_order)
             for position, value in zip(runtime_positions, runtime_values, strict=True):
                 full_inputs[position] = value
             for position in parameter_positions:
@@ -967,53 +974,102 @@ def bind_callable(
                         )
                     )
                 full_inputs[position] = value
-        else:
+            return full_inputs
+        raise CompilerError(
+            CompilerDiagnostic(
+                "callable-binding",
+                "expected "
+                f"{len(runtime_positions)} runtime arguments "
+                f"or {len(context.input_order)} graph arguments, "
+                f"got {len(runtime_values)}",
+                requirement="runtime argument count",
+            )
+        )
+
+    def bind_state(full_inputs: list[Any]) -> tuple[Mapping[str, torch.Tensor], Any, bool]:
+        """Bind this call's inputs, creating the runtime state on the first call.
+
+        Must hold ``runtime_lock``. Returns the input tensors, the active stream
+        and whether that stream is capturing a CUDA graph."""
+        nonlocal state, previous_inputs
+        input_tensors = _input_tensors(graph, full_inputs, previous_inputs)
+        previous_inputs = full_inputs
+        if state is None:
+            # Structural: every graph input is bound on every call.
+            _validate_data_indices(compiled_kernel.plan, input_tensors)
+        active_stream = torch.cuda.current_stream(next(iter(input_tensors.values())).device)
+        capturing = _stream_is_capturing(active_stream)
+        if capturing and not is_capturable_table_launch(compiled_kernel):
             raise CompilerError(
                 CompilerDiagnostic(
                     "callable-binding",
-                    "expected "
-                    f"{len(runtime_positions)} runtime arguments "
-                    f"or {len(context.input_order)} graph arguments, "
-                    f"got {len(runtime_values)}",
-                    requirement="runtime argument count",
+                    "CUDA graph capture requires a phase-scheduled table launch",
+                    requirement="table launch",
                 )
             )
-
-        with runtime_lock:
-            input_tensors = _input_tensors(graph, full_inputs, previous_inputs)
-            previous_inputs = full_inputs
-            if state is None:
-                # Structural: every graph input is bound on every call.
-                _validate_data_indices(compiled_kernel.plan, input_tensors)
-            active_stream = torch.cuda.current_stream(next(iter(input_tensors.values())).device)
-            capturing = _stream_is_capturing(active_stream)
-            if capturing and (
-                _graph_capture is None
-                or state is None
-                or compiled_kernel.event_schedule is not None
-                or compiled_kernel.generated.launch.launch_policy != "megabake_cooperative_table"
-            ):
+        if state is None:
+            if capturing:
+                # Creating the state allocates device memory, which a capture forbids.
                 raise CompilerError(
                     CompilerDiagnostic(
                         "callable-binding",
-                        "CUDA graph capture needs megabake.graphed and a table launch",
-                        requirement="graphed table launch",
+                        "CUDA graph capture needs the runtime state from an earlier "
+                        "uncaptured call (or megabake_prepare_runtime)",
+                        requirement="runtime state before capture",
                     )
                 )
-
-            if state is None:
-                ready = _initial_ready(compiled_kernel, active_stream.device)
-                state = _RuntimeState.create(
-                    compiled_kernel.plan,
-                    compiled_kernel.generated,
-                    input_tensors,
-                    max_active_clusters=compiled_kernel.max_active_clusters,
-                    ready=ready,
-                    work_iterators=compiled_kernel.work_iterators,
+            ready = _initial_ready(compiled_kernel, active_stream.device)
+            state = _RuntimeState.create(
+                compiled_kernel.plan,
+                compiled_kernel.generated,
+                input_tensors,
+                max_active_clusters=compiled_kernel.max_active_clusters,
+                ready=ready,
+                work_iterators=compiled_kernel.work_iterators,
+            )
+            forward.megabake_runtime_state = state
+        else:
+            state.rebind(input_tensors, full_inputs)
+            if capturing and state.static_upload_needed():
+                # Uploading the static tables allocates and copies from pageable
+                # host memory, neither of which a capture allows.
+                raise CompilerError(
+                    CompilerDiagnostic(
+                        "callable-binding",
+                        "the static device tables changed since the last uncaptured "
+                        "call; run one uncaptured call (or megabake_prepare_runtime) "
+                        "with these inputs before capturing",
+                        requirement="static tables before capture",
+                    )
                 )
-                forward.megabake_runtime_state = state
-            else:
-                state.rebind(input_tensors, full_inputs)
+        return input_tensors, active_stream, capturing
+
+    def prepare_runtime(*args: Any, **kwargs: Any) -> None:
+        """Bind ``args`` and allocate and upload everything a launch needs,
+        without launching: afterwards a CUDA graph can capture a call with
+        these inputs, and nothing is allocated during an external runner's
+        warm-up (cudagraph_trees routes warm-up allocations to its pool)."""
+        full_inputs = full_graph_inputs(args, kwargs)
+        with runtime_lock:
+            _, active_stream, capturing = bind_state(full_inputs)
+            if not capturing:
+                state.ensure_static_tables(cuda.CUstream(active_stream.cuda_stream))
+                state.snapshot_bindings()
+
+    def release_call_tensors() -> None:
+        """Drop references to the tensors of the last call (see
+        ``_RuntimeState.snapshot_bindings``)."""
+        nonlocal previous_inputs
+        with runtime_lock:
+            previous_inputs = []
+            if state is not None:
+                state.restore_bindings()
+
+    def forward(*args: Any, **kwargs: Any) -> Any:
+        nonlocal next_epoch
+        full_inputs = full_graph_inputs(args, kwargs)
+        with runtime_lock:
+            input_tensors, active_stream, capturing = bind_state(full_inputs)
 
             launches = 0
             uploads_before = state.address_table_uploads
@@ -1067,6 +1123,8 @@ def bind_callable(
             )
 
     forward.megabake_compiled = compiled_kernel
+    forward.megabake_prepare_runtime = prepare_runtime
+    forward.megabake_release_call_tensors = release_call_tensors
     forward.megabake_trace = trace
     forward.megabake_context = context
     forward.megabake_runtime_state = state
@@ -2024,6 +2082,70 @@ class _RuntimeState:
         self._wrap_calls()
         self._calls += 1
 
+    def snapshot_bindings(self) -> None:
+        """Remember the current call bindings so ``restore_bindings`` can drop
+        every tensor later calls bound: an external CUDA-graph runner
+        (cudagraph_trees) passes tensors from its private pool, frees them
+        after the call and rejects any that stay alive without being an
+        output."""
+        rebind = self._table_rebind
+        self._binding_snapshot = (
+            self.input_tensors,
+            dict(self._values),
+            dict(self.outputs),
+            self._values_stale,
+            self.g0_tensors,
+            dict(self._g0_view_cache),
+            rebind,
+            None if rebind is None else list(rebind.inputs),
+            None if rebind is None or rebind.pointers is None else rebind.pointers.copy(),
+            None if self._slot_addresses is None else self._slot_addresses.copy(),
+            self._table_argument_cache,
+            self._packed_arguments,
+        )
+
+    def restore_bindings(self) -> None:
+        snapshot = getattr(self, "_binding_snapshot", None)
+        if snapshot is None:
+            return
+        (
+            self.input_tensors,
+            values,
+            outputs,
+            self._values_stale,
+            self.g0_tensors,
+            g0_view_cache,
+            rebind,
+            rebind_inputs,
+            pointers,
+            slot_addresses,
+            self._table_argument_cache,
+            self._packed_arguments,
+        ) = snapshot
+        self._values = dict(values)
+        self.outputs = dict(outputs)
+        self._g0_view_cache = dict(g0_view_cache)
+        self._table_rebind = rebind
+        if rebind is not None:
+            rebind.inputs = list(rebind_inputs)
+            rebind.pointers = None if pointers is None else pointers.copy()
+        self._slot_addresses = None if slot_addresses is None else slot_addresses.copy()
+
+    def begin_external_call(self) -> int:
+        """Before a call through an external CUDA-graph runner (cudagraph_trees)
+        that may replay a graph, record one, or run eagerly: restart the
+        counter if it would wrap, and return it for ``end_external_call``."""
+        self._wrap_calls()
+        return self._calls
+
+    def end_external_call(self, calls_before: int) -> None:
+        """Every call advances the device call counter once. An eager launch
+        (warm-up, or the runner falling back to eager) counts itself in
+        ``prepare_launch``; a replay, including the one right after a
+        recording, is counted here."""
+        if self._calls == calls_before:
+            self._calls += 1
+
     def poison_workspace(self, value: int = 0xE5) -> None:
         self.workspace_base.fill_(value)
 
@@ -2342,22 +2464,8 @@ class _RuntimeState:
                 )
         return tuple(arguments)
 
-    def _table_arguments(
-        self,
-        stream: cuda.CUstream,
-        *,
-        include_constants: bool = False,
-        ring: torch.Tensor | None = None,
-    ) -> tuple[Any, ...]:
-        """Kernel arguments of a table launch.
-
-        None of them changes between calls: per-call boundary addresses go
-        through the dynamic-address ring and barrier epochs come from the
-        device call counter. The same tuple is returned while the bound
-        tables and views are unchanged, so its packed form can be reused.
-        """
+    def _compute_addresses(self) -> np.ndarray:
         launch = self.generated.launch
-        device = self.ready.device
         if self._slot_addresses is None:
             for slot, argument in enumerate(launch.tensors):
                 if argument.layout is not None:
@@ -2377,7 +2485,6 @@ class _RuntimeState:
         if launch.gemm_table:
             self._check_gemm_alignment(addresses)
         if launch.resolved_slots:
-            # Each phase column's slot address follows the slot addresses.
             if self._resolved_index is None:
                 self._resolved_index = np.concatenate(
                     (
@@ -2386,6 +2493,43 @@ class _RuntimeState:
                     )
                 )
             addresses = addresses[self._resolved_index]
+        return addresses
+
+    def static_upload_needed(self) -> bool:
+        if self.generated.launch.launch_policy != "megabake_cooperative_table":
+            return False
+        if self._address_table is None or self._phase_table is None or self._phase_scratch is None:
+            return True
+        addresses = self._compute_addresses()
+        if self._dynamic_slot_indices is None:
+            self._dynamic_slot_indices = np.asarray(
+                self.generated.launch.dynamic_slots, dtype=np.int64
+            )
+        static_addresses = addresses.copy()
+        static_addresses[self._dynamic_slot_indices] = 0
+        return not np.array_equal(self._address_mirror, static_addresses)
+
+    def ensure_static_tables(self, stream: cuda.CUstream) -> None:
+        if self.generated.launch.launch_policy == "megabake_cooperative_table":
+            self._table_arguments(stream)
+
+    def _table_arguments(
+        self,
+        stream: cuda.CUstream,
+        *,
+        include_constants: bool = False,
+        ring: torch.Tensor | None = None,
+    ) -> tuple[Any, ...]:
+        """Kernel arguments of a table launch.
+
+        None of them changes between calls: per-call boundary addresses go
+        through the dynamic-address ring and barrier epochs come from the
+        device call counter. The same tuple is returned while the bound
+        tables and views are unchanged, so its packed form can be reused.
+        """
+        launch = self.generated.launch
+        device = self.ready.device
+        addresses = self._compute_addresses()
         if self._dynamic_slot_indices is None:
             self._dynamic_slot_indices = np.asarray(launch.dynamic_slots, dtype=np.int64)
         dynamic_slots = self._dynamic_slot_indices
@@ -2545,7 +2689,8 @@ class _RuntimeState:
             ring[:, 0] = -1
             ring[:, 1:] = torch.from_numpy(self._pending_dynamic_addresses)
             self._graph_rings.append(ring)
-            _graph_capture.append(self)
+            if _graph_capture is not None:
+                _graph_capture.append(self)
             return (None, arguments, *_pack_arguments(compiled, arguments))
         self._wrap_calls()
         arguments = self._table_arguments(cu_stream)
@@ -2681,7 +2826,9 @@ def _pinned_address_ring(
     followed in the same pinned allocation by the stall region the kernel
     writes on a timeout (runtime.stall_report; X0.3)."""
     ring_words = DYNAMIC_ADDRESS_RING * words
-    flat = torch.zeros(ring_words + stall_region_words(workers), dtype=torch.int64).pin_memory()
+    flat = torch.zeros(
+        ring_words + stall_region_words(workers), dtype=torch.int64, device="cpu"
+    ).pin_memory()
     ring = flat[:ring_words].view(DYNAMIC_ADDRESS_RING, words)
     register_stall_region(ring, ring_words, workers, phase_names)
     return ring
