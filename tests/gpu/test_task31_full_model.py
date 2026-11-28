@@ -22,14 +22,17 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _assert_tuned_projections(compiled, layers: int = 30) -> None:
-    # Every Q/K/V/O, gate/up/down, and vocabulary projection runs the tuned
-    # TMA GEMM inside the table launch, on every cooperative worker; gate and
-    # up run as one paired GEMM.
+def _assert_tuned_projections(compiled, layers: int = 30, decode_gemvs: int = 0) -> None:
+    # Every Q/K/V/O, gate/up/down, and vocabulary projection runs a tuned body
+    # inside the table launch, on every cooperative worker: the TMA GEMM, gate
+    # and up as one paired GEMM, or in batch-1 decode the CUDA-core GEMV
+    # (sm90.gemv, on by default) for each projection whose 64-row tiles would
+    # fill at most half the SMs.
     assert compiled.generated.launch.launch_policy == "megabake_cooperative_table"
-    assert (
-        sum(phase.body.provider == "g0_range" for phase in compiled.plan.phases) == 6 * layers + 1
-    )
+    providers = [phase.body.provider for phase in compiled.plan.phases]
+    assert providers.count("gemv") == decode_gemvs
+    assert providers.count("g0_range") + decode_gemvs == 6 * layers + 1
+    assert not any(phase.body.name == "generic_contraction" for phase in compiled.plan.phases)
     assert compiled.plan.launch.grid_size == compiled.resources.max_cooperative_workers
 
 
@@ -197,7 +200,9 @@ def test_task31_compiles_complete_stateful_smollm_decode(tmp_path):
     verify_plan(compiled.plan)
     assert len(compiled.plan.storage.state) == 30
     assert all(state.capacity == 4 for state in compiled.plan.storage.state)
-    _assert_tuned_projections(compiled)
+    # Q, K, V, O and down (576 or 192 outputs) run the decode GEMV; the paired
+    # gate/up GEMM and the 49,152-row vocabulary projection stay table GEMMs.
+    _assert_tuned_projections(compiled, decode_gemvs=5 * 30)
     assert compiled.resources.workspace_bytes == compiled.plan.storage.workspace_bytes
     assert compiled.resources.compiled_code_bytes > 0
     trace = backend.megabake_last_trace[-1]

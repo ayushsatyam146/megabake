@@ -42,6 +42,11 @@ def table_launch(monkeypatch):
     # paired CUDA-core GEMV reduces K in another order than eager's GEMM, so
     # its logits are not bit-exact (as close to fp32, measured on SmolLM-135M).
     monkeypatch.setenv("MEGABAKE_GEMV_PAIRED", "0")
+    # Likewise every projection stays a table GEMM: the batch-1 decode GEMV
+    # (on by default) reduces K on CUDA cores in another order than eager's
+    # GEMM, so stateful decode would no longer be bit-exact, and these tests
+    # count table GEMMs.
+    monkeypatch.setenv("MEGABAKE_GEMV", "0")
 
 
 def _assert_tuned_table_projections(backend) -> None:

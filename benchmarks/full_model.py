@@ -140,12 +140,23 @@ def _compile(module, backend: str, args) -> object:
         # mode="max-autotune" plus PDL; compile takes mode or options, not both.
         options = {**torch._inductor.list_mode_options("max-autotune"), "triton.enable_pdl": True}
         return torch.compile(module, options=options, fullgraph=True, dynamic=False)
+    # Kept for the report's plan counts (_plan_counts).
+    args.megabake_backend = _megabake(args.mode, args.out)
     return torch.compile(
         module,
-        backend=_megabake(args.mode, args.out),
+        backend=args.megabake_backend,
         fullgraph=True,
         dynamic=False,
     )
+
+
+def _plan_counts(args) -> dict:
+    """Phases and grid barriers of the last MegaBake megakernel, if any."""
+    compiled = getattr(getattr(args, "megabake_backend", None), "megabake_last_compiled", None)
+    if compiled is None:
+        return {}
+    phases = compiled.plan.phases
+    return {"phases": len(phases), "barriers": sum(phase.barrier is not None for phase in phases)}
 
 
 def _calls_needed(args) -> int:
@@ -157,6 +168,7 @@ def _measure(name: str, build, call, args) -> dict:
     ``index``, each index once, so decode advances one position per call."""
     try:
         torch._dynamo.reset()
+        args.megabake_backend = None
         index = iter(range(_calls_needed(args)))
         started = time.perf_counter()
         function = build()
@@ -193,6 +205,7 @@ def _measure(name: str, build, call, args) -> dict:
             "pipelined_call_us": pipelined,
             "launch_count": trace["launch_count"],
             "kernel_duration_us": trace["kernel_duration_us"],
+            **_plan_counts(args),
         }
     except Exception as error:  # noqa: BLE001 - keep benchmarking the other variants
         traceback.print_exc()

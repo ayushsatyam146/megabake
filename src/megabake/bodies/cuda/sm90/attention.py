@@ -297,8 +297,11 @@ class AttentionBodyProvider:
 
         if target.architecture != "sm90a" or not target.supports_wgmma:
             return reject("provider targets WGMMA-capable sm90a only")
+        # An absorbed StaticCache scatter (stateful, Hugging Face's attention)
+        # counts its visible keys like the read-only decode it extends.
+        absorbed = stateful and program.source_target != "megabake.kv_attention"
         has_inferred_vlen = (
-            not stateful
+            (not stateful or absorbed)
             and query_length == 1
             and "attention:valid_length" in loads
         )
@@ -695,6 +698,31 @@ def emit_attention_body(
     if not isinstance(query_length, int) or not isinstance(kv_length, int):
         raise UnsupportedAttentionBody("attention sequence lengths must be static")
 
+    if program.state_accesses and program.source_target != "megabake.kv_attention":
+        # Absorbed StaticCache scatters (ops.attention): the read-only decode
+        # body over the cache, after it writes the new key and value at the
+        # scatter's slot. Hugging Face's own op advances the length.
+        state = program.state_accesses[0]
+        if not set(("attention:new_k", "attention:new_v", "attention:valid_length")) <= set(loads):
+            raise UnsupportedAttentionBody("absorbed StaticCache attention lacks its new key and value")
+        if query_length != 1 or workers is None or not split_decode_head_dim(head_dim):
+            raise UnsupportedAttentionBody(
+                "absorbed StaticCache attention needs the split-context decode body"
+            )
+        if not isinstance(scale, (int, float)):
+            raise UnsupportedAttentionBody("attention scale must be static")
+        return _split_decode_attention_body(
+            program, loads, batch, query_heads // group_size, group_size, head_dim,
+            kv_length, scale, config.participants.participating_threads, workers,
+            config.scratch.size_bytes, attention.prologues,
+            decode_window(attention), attention.softcap,
+            decode_rates_of(config), publish_heads,
+            stateful=False,
+            valid_length_offset=attention.mask.valid_length_offset,
+            kv_write=(loads[state.valid_length_load_id], attention.kv_write_offset),
+            round_scores=bool(score_round),
+            round_probabilities=bool(probability_round),
+        )
     if program.state_accesses:
         state = program.state_accesses[0]
         required_state_loads = (
@@ -716,15 +744,7 @@ def emit_attention_body(
                 "stateful attention scratch must hold one score row per warp"
             )
         prologues = attention.prologues
-        # Absorbed StaticCache scatters: the valid length is the write position,
-        # which Hugging Face's own op advances, so no body may publish it.
-        is_absorbed_static_cache = program.source_target != "megabake.kv_attention"
-        split_decode = workers is not None and split_decode_head_dim(head_dim)
-        if is_absorbed_static_cache and not split_decode:
-            raise UnsupportedAttentionBody(
-                "absorbed StaticCache attention needs the split-context decode body"
-            )
-        if (defer_length_publish or is_absorbed_static_cache) and split_decode:
+        if defer_length_publish and workers is not None and split_decode_head_dim(head_dim):
             return _split_decode_attention_body(
                 program, loads, batch, query_heads // group_size, group_size, head_dim,
                 kv_length, scale, threads, workers, config.scratch.size_bytes,
@@ -1643,6 +1663,7 @@ def _split_decode_attention_body(
     valid_length_offset: int = 0,
     round_scores: bool = True,
     round_probabilities: bool = True,
+    kv_write: tuple[int, int] | None = None,
 ) -> GeneratedAttentionBody:
     """One-token decode with each row's visible keys split into chunks that
     run on different CTAs (flash decoding), keeping the captured rounding
@@ -1661,7 +1682,14 @@ def _split_decode_attention_body(
     The visible keys are the last ``window`` keys when ``window`` is set
     (sliding-window attention over a linear cache), else all of them; a
     ``softcap`` maps each scaled score s to softcap * tanh(s / softcap).
+
+    ``kv_write`` (read-only decode only) is the binding and offset of a cache
+    slot that the new key and value (``attention:new_k`` / ``new_v``, or the
+    key's prologue) are written to before any key is read: an absorbed
+    StaticCache scatter (_decode_variant's write pass).
     """
+    if kv_write is not None and stateful:
+        raise UnsupportedAttentionBody("a KV write pass extends the read-only decode body")
     length_index = loads["attention:valid_length"]
     binding_type = ", ".join("cute.Tensor" for _ in range(len(program.loads) + 1))
     packed = decode_packed_heads(group_size, head_dim)
@@ -1698,6 +1726,7 @@ def _split_decode_attention_body(
                 stateful=stateful,
                 round_scores=round_scores,
                 round_probabilities=round_probabilities,
+                kv_write=kv_write is not None,
             )
             for heads in dict.fromkeys(reached)
         ]
@@ -1768,7 +1797,7 @@ def run(
     workers, _, _ = cute.arch.grid_dim()
     floats, counters, float_base, counter_base{", publish_base" if publish_heads else ""}{", staging_memory" if staged else ""} = epilogue
 {staging_lines}{_split_length_preamble(program, length_index, kv_length, stateful, valid_length_offset)}
-    first = cutlass.Int32(0)
+{_write_position_preamble(program, kv_write, kv_length) if kv_write is not None else ""}    first = cutlass.Int32(0)
 {window_lines}    visible = keys - first
 {_unit_preamble(units, unit_threads, unit_scratch) if units > 1 else ""}    warp = thread // 32
     lane = thread % 32
@@ -1781,6 +1810,18 @@ def run(
         phase_floats=max(variant.phase_floats for variant in variants) + stamp_floats,
         phase_counters=max(variant.phase_counters for variant in variants),
         staging=staged,
+    )
+
+
+def _write_position_preamble(program: Any, kv_write: tuple[int, int], kv_length: int) -> str:
+    """``write_pos``: the cache slot of an absorbed scatter, trapping out of
+    bounds as ``index_put_`` raises."""
+    index, offset = kv_write
+    load = program.loads[index]
+    zeros = ", ".join("0" for _ in range(len(load.axes))) or "0"
+    return (
+        f"    write_pos = tensor_bindings[{index}][{zeros}].to(cutlass.Int32) + cutlass.Int32({offset})\n"
+        f"    trap_if(write_pos < 0 or write_pos >= cutlass.Int32({kv_length}))\n"
     )
 
 
@@ -1858,6 +1899,7 @@ def _decode_variant(
     stateful: bool = True,
     round_scores: bool = True,
     round_probabilities: bool = True,
+    kv_write: bool = False,
 ) -> _DecodeVariant:
     """The item loop of split-context decode with ``heads_per_item`` query
     heads of one KV group per row, so each cached key and value row is read
@@ -1882,6 +1924,15 @@ def _decode_variant(
     ``prologues`` computes the query or new key from its elementwise producer
     (RoPE) into shared scratch, rounded as the producer stores it; the new key
     appended to the cache is that row.
+
+    With ``kv_write`` (read-only decode extended by an absorbed StaticCache
+    scatter) a write pass runs before the item loop: for each of its items
+    whose keys include ``write_pos``, and for each KV head's chunk-0 item, a
+    CTA writes the new key and value rows to cache slot ``write_pos``, then
+    every key is read from the cache. A CTA reads that slot only after
+    writing it itself; CTAs that write it concurrently store the same bytes,
+    so every read sees the new row, wherever ``write_pos`` falls among the
+    visible keys (or past them).
     """
     warps = threads // 32
     # Each item serves ``groups`` query heads of one KV head: a tile of its group.
@@ -2028,8 +2079,13 @@ def _decode_variant(
                 f"                scratch[{layout.query_rows + g * head_dim} + d] = "
                 f"{q_elem}.to(cutlass.Float32)\n"
             )
-    if "attention:new_k" in prologues:
-        targets.append(("key", prologues["attention:new_k"], "kv_head", str(layout.key_row), kv_heads))
+    key_target = (
+        ("key", prologues["attention:new_k"], "kv_head", str(layout.key_row), kv_heads)
+        if "attention:new_k" in prologues
+        else None
+    )
+    if key_target is not None and not kv_write:
+        targets.append(key_target)
     if targets:
         # Statistic partials use the value-partial scratch, which is free
         # until this item's scores.
@@ -2048,6 +2104,50 @@ def _decode_variant(
         if not stateful
         else kv_elem(new_k_index, "b", "0", "kv_head", "d")
     )
+
+    write_pass = ""
+    if kv_write:
+        if stateful:
+            raise UnsupportedAttentionBody("a KV write pass extends the read-only decode body")
+        key_staging = (
+            _prologue_staging([key_target], program, batch, head_dim, threads, warps, layout.values)
+            if key_target is not None
+            else ""
+        )
+        written_key = (
+            f"scratch[{layout.key_row} + d].to(cutlass.BFloat16)"
+            if key_target is not None
+            else kv_elem(new_k_index, "b", "0", "kv_head", "d")
+        )
+        write_pass = (
+            "    # Write pass (kv_write): the absorbed scatter's new rows, by every\n"
+            "    # item that reads slot write_pos and by each KV head's chunk-0 item.\n"
+            f"    for item in cutlass.range(block, cutlass.Int32({rows}) * in_use, workers):\n"
+            "        row = item // in_use\n"
+            "        chunk = item % in_use\n"
+            f"        b = row // {kv_heads * tiles}\n"
+            f"        kv_head = row // {tiles} % {kv_heads}\n"
+            "        start = first + chunk * chunk_keys\n"
+            "        stop = start + chunk_keys\n"
+            "        if stop > keys:\n"
+            "            stop = keys\n"
+            "        writes = cutlass.Int32(0)\n"
+            "        if write_pos >= start and write_pos < stop:\n"
+            "            writes = cutlass.Int32(1)\n"
+            f"        if chunk == 0 and row % {tiles} == 0:\n"
+            "            writes = cutlass.Int32(1)\n"
+            "        if writes == cutlass.Int32(1):\n"
+            f"{key_staging}"
+            "            cute.arch.sync_threads()\n"
+            "            if warp == 0:\n"
+            f"                for d in cutlass.range(lane, {head_dim}, 32):\n"
+            f"                    {kv_elem(k_index, 'b', 'write_pos', 'kv_head', 'd')} = {written_key}\n"
+            f"                    {kv_elem(v_index, 'b', 'write_pos', 'kv_head', 'd')} = {kv_elem(new_v_index, 'b', '0', 'kv_head', 'd')}\n"
+            "            cute.arch.sync_threads()\n"
+            "    # The rows are visible to this CTA's reads, cp.async copies included.\n"
+            "    cute.arch.fence_acq_rel_gpu()\n"
+            "    cute.arch.sync_threads()\n"
+        )
 
     # One query row stays in registers across the key loop; a group's rows
     # would spill, so each key reloads them from shared scratch (measured
@@ -2756,7 +2856,7 @@ def _decode_variant(
     # Staged rows: whether the previous item issued this item's key prologue.
     next_ready_init = "    next_ready = cutlass.Int32(0)\n" if staged else ""
     block = f'''{choose_in_use}    chunk_keys = (visible + in_use - cutlass.Int32(1)) // in_use
-{next_ready_init}    # Only the chunks in use are items, row-major so a row's items are
+{write_pass}{next_ready_init}    # Only the chunks in use are items, row-major so a row's items are
     # consecutive (see the deadlock note above).
     for item in cutlass.range(block, cutlass.Int32({rows}) * in_use, workers):
         row = item // in_use

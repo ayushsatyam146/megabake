@@ -132,3 +132,38 @@ def test_decode_step_captures_one_kv_attention_region_per_layer(name, model_clas
         if candidate.id.endswith(":kv_attention")
     ]
     assert len(stateful) == config.num_hidden_layers
+
+
+def _value(shape, strides):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(shape=shape, strides=strides)
+
+
+def test_eager_attention_axes_resolve_a_head_major_static_cache_by_shape():
+    from megabake.ops.attention import _attention_axes
+
+    # Eager decode over StaticCache: q [1, 9, 1, 64] from RoPE, K and V the
+    # [1, 3, capacity, 64] cache, whose sequence axis (not its head axis)
+    # steps one head dim. Only heads on axis 1 fit the [9, 1, 58] scores.
+    q = _value((1, 9, 1, 64), (576, 64, 64, 1))
+    cache = _value((1, 3, 58, 64), (11136, 3712, 64, 1))
+    assert _attention_axes(q, cache, cache, (9, 1, 58)) == (1, 1, 1)
+    # Token-major K and V still resolve by stride first.
+    token_major = _value((1, 58, 3, 64), (11136, 192, 64, 1))
+    assert _attention_axes(q, token_major, token_major, (9, 1, 58)) == (1, 2, 2)
+
+
+def test_eager_attention_axes_reject_an_ambiguous_head_major_cache():
+    from megabake.ops.attention import _attention_axes
+
+    # Three KV heads and three cached keys: both axis readings fit the scores.
+    q = _value((1, 3, 3, 64), (576, 64, 192, 1))
+    cache = _value((1, 3, 3, 64), (576, 192, 64, 1))
+    by_stride = _attention_axes(q, cache, cache, (3, 3, 3))
+    # The stride rule still decides when it can: q's axis 1 and the cache's
+    # axis 2 step one head dim.
+    assert by_stride == (1, 2, 2)
+    head_major_q = _value((1, 3, 3, 64), (576, 192, 64, 1))
+    head_major = _value((1, 3, 3, 64), (2304, 192, 768, 1))
+    assert _attention_axes(head_major_q, head_major, head_major, (3, 3, 3)) is None

@@ -356,6 +356,10 @@ class Attention:
     # Scaled scores s become softcap * tanh(s / softcap) when set.
     softcap: float = 0.0
     recurrent: LinearRecurrence | None = None
+    # Absorbed StaticCache scatters (_try_absorb_static_cache_kv_scatter):
+    # the new key and value go to cache slot write_pos[0] + kv_write_offset,
+    # write_pos being the kv_state's valid_length_load_id.
+    kv_write_offset: int = 0
 
 
 def _declared_grouping(query: IndexedLoad, key: IndexedLoad) -> HeadGrouping:
@@ -694,37 +698,43 @@ def _unwrap_gqa_head_view(value_id: str, graph: ComputeGraph) -> tuple[str, tupl
 
 
 def _absorbed_kv_scatter(
-    candidate: RegionCandidate,
-    k_root: str,
-    v_root: str,
-    vlen_info: tuple[str, int] | None,
-    graph: ComputeGraph,
+    candidate: RegionCandidate, k_root: str, v_root: str, graph: ComputeGraph
 ) -> tuple[RegionCandidate, ...]:
     """The StaticCache-absorbing variant of ``candidate``, if any. Callers
     keep ``candidate`` too: the planner prefers the variant, which covers more
     ops, and falls back to the read-only attention when a provider rejects it."""
-    absorbed = _try_absorb_static_cache_kv_scatter(candidate, k_root, v_root, vlen_info, graph)
+    absorbed = _try_absorb_static_cache_kv_scatter(candidate, k_root, v_root, graph)
     return () if absorbed is candidate else (absorbed,)
 
 
 def _try_absorb_static_cache_kv_scatter(
-    candidate: RegionCandidate,
-    k_root: str,
-    v_root: str,
-    vlen_info: tuple[str, int] | None,
-    graph: ComputeGraph,
+    candidate: RegionCandidate, k_root: str, v_root: str, graph: ComputeGraph
 ) -> RegionCandidate:
-    """When a 1-token decode attention region (``SDPA``, ``flex``, or ``eager``)
-    reads ``k_root`` and ``v_root`` produced by ``StaticCache``'s in-place
-    ``index_put_`` scatters at ``write_pos``, and ``write_pos + 1 == valid_length``,
-    absorb both scatters into ``Attention`` as ``attention:new_k`` and
-    ``attention:new_v`` with a ``KVCacheAccess`` (leaving ``StaticCache``'s own
-    counter op to update ``cumulative_length``).
+    """Fold the ``index_put_`` scatters that write a one-token decode's new key
+    and value into a ``StaticCache`` (``k_root`` and ``v_root``) into the
+    read-only decode attention that reads that cache (SDPA, flex or eager).
 
-    This eliminates 2 scatter phases + 1 grid barrier per layer AND exposes
-    ``new_k`` so ``prologue_candidates`` fuses RoPE and Q/K norms directly into
-    ``Attention``."""
-    if vlen_info is None or candidate.tensor_program is None:
+    The result keeps the read-only attention's semantics unchanged: its
+    visible keys still come from its own valid length (``attention:valid_length``
+    and the mask's ``valid_length_offset``, whatever Hugging Face's mask makes
+    of them). It adds the scatter as the body's first step: ``new_k`` and
+    ``new_v`` are written at ``write_pos`` (the scatter index), then every
+    visible key, the new one included, is read from the cache. Nothing ties
+    ``write_pos`` to the valid length: each layer of a StaticCache scatters
+    at its own counter while the mask reads layer 0's, and flex's mask sees one
+    key past the written one. ``StaticCache``'s own op still advances
+    ``cumulative_length``.
+
+    The write position binds as ``attention:write_pos`` (or reuses the valid
+    length's tensor when it is the same one) with ``Attention.kv_write_offset``.
+    Exposing ``new_k`` lets ``prologue_candidates`` fuse its RoPE and norms."""
+    program = candidate.tensor_program
+    sem = candidate.semantics
+    if program is None or not isinstance(sem, Attention) or sem.kv_state is not None:
+        return candidate
+    loads_by_id = {load.id: load for load in program.loads}
+    vlen_load = loads_by_id.get("attention:valid_length")
+    if vlen_load is None or not {"attention:k", "attention:v"} <= set(loads_by_id):
         return candidate
     k_op = producer_of(k_root, graph)
     v_op = producer_of(v_root, graph)
@@ -755,123 +765,121 @@ def _try_absorb_static_cache_kv_scatter(
     v_cache_id = v_op.effects["mutated_operands"][0]
     if k_cache_id == v_cache_id:
         return candidate
-    k_idx_load = next((ld for ld in k_prog.loads if ld.id.startswith("scatter:index")), None)
-    v_idx_load = next((ld for ld in v_prog.loads if ld.id.startswith("scatter:index")), None)
+    k_idx_loads = [ld for ld in k_prog.loads if ld.id.startswith("scatter:index")]
+    v_idx_loads = [ld for ld in v_prog.loads if ld.id.startswith("scatter:index")]
     k_src_load = next((ld for ld in k_prog.loads if ld.id == "scatter:src"), None)
     v_src_load = next((ld for ld in v_prog.loads if ld.id == "scatter:src"), None)
-    if None in (k_idx_load, v_idx_load, k_src_load, v_src_load):
+    if len(k_idx_loads) != 1 or len(v_idx_loads) != 1 or k_src_load is None or v_src_load is None:
         return candidate
-    # Verify both scatters write at the exact slot ``valid_length - 1``.
-    k_pos = _unwrap_single_element_scalar_tensor(k_idx_load.value_id, graph)
-    v_pos = _unwrap_single_element_scalar_tensor(v_idx_load.value_id, graph)
-    vlen_unwrapped = _unwrap_single_element_scalar_tensor(vlen_info[0], graph)
-    if k_pos is None or v_pos is None or vlen_unwrapped is None or k_pos != v_pos:
+    # Both scatters write one slot, the same one: root[0] + offset.
+    k_pos = _unwrap_single_element_scalar_tensor(k_idx_loads[0].value_id, graph)
+    v_pos = _unwrap_single_element_scalar_tensor(v_idx_loads[0].value_id, graph)
+    if k_pos is None or k_pos != v_pos:
         return candidate
-    vlen_total_offset = vlen_unwrapped[1] + vlen_info[1]
-    if k_pos[0] != vlen_unwrapped[0] or k_pos[1] + 1 != vlen_total_offset:
-        return candidate
-    # Only zero-offset index tensors (``current_length == pos[0]``) map directly
-    # onto the split-decode body's ``current_length = valid_length[0]`` contract.
-    pos_tensor_id = k_pos[0]
-    if k_pos[1] != 0:
-        return candidate
-    pos_val = graph.values[pos_tensor_id]
+    pos_root, write_offset = k_pos
+    pos_val = graph.values[pos_root]
     k_cache = graph.values[k_cache_id]
     v_cache = graph.values[v_cache_id]
     new_k = graph.values[k_src_load.value_id]
     new_v = graph.values[v_src_load.value_id]
     if (
-        k_cache.shape is None
+        # The position is boundary state the plan binds (memory._verify_state_storage).
+        pos_root not in graph.inputs
+        or pos_val.shape is None
+        or pos_val.strides is None
+        or pos_val.dtype not in {"torch.int32", "torch.int64"}
+        or k_cache.shape is None
         or k_cache.strides is None
+        or len(k_cache.shape) != 4
         or v_cache.shape != k_cache.shape
         or v_cache.strides != k_cache.strides
         or new_k.shape is None
         or new_k.strides is None
-        or new_v.shape != new_k.shape
-        # The body reads each through its own binding: only the unit
-        # innermost stride (checked below) matters, so new V may be a permuted
-        # view whose size-1 axes have other strides than new K's.
         or new_v.strides is None
+        or new_v.shape != new_k.shape
         or len(new_k.shape) != 4
-        or pos_val.shape is None
-        or pos_val.strides is None
-        or pos_val.dtype not in {"torch.int32", "torch.int64"}
     ):
         return candidate
-    prog = candidate.tensor_program
-    sem = candidate.semantics
-    assert isinstance(sem, Attention)
     grouping = sem.grouping
-    batch_head = AxisAffine((AxisTerm("bh", divisor=grouping.query_heads),))
-    kv_head = AxisAffine((AxisTerm("bh", divisor=grouping.query_heads, modulus=grouping.group_size),))
-    k_load_orig = next(ld for ld in prog.loads if ld.id == "attention:k")
-    kv_bhsd = len(k_load_orig.axes) == 4 and k_load_orig.axes[2] == "k"
-    scatter_axes = k_prog.store.axes or ()
+    k_load = loads_by_id["attention:k"]
+    kv_bhsd = len(k_load.axes) == 4 and k_load.axes[2] == "k"
     seq_dim = 2 if kv_bhsd else 1
+    head_axis = 1 if kv_bhsd else 2
+    scatter_axes = k_prog.store.axes or ()
+    # The scatter writes new_k[b, h, 0, d] (BHSD; BSHD alike) at cache[b, h, pos, d]:
+    # one data-dependent index on the sequence axis, identity elsewhere.
     if (
         len(scatter_axes) != 4
         or not isinstance(scatter_axes[seq_dim], DataIndex)
+        or any(isinstance(axis, DataIndex) for i, axis in enumerate(scatter_axes) if i != seq_dim)
+        or (v_prog.store.axes or ()) != scatter_axes
         or new_k.shape[seq_dim] != 1
+        or any(new_k.shape[i] != k_cache.shape[i] for i in range(4) if i != seq_dim)
+        or new_k.shape[head_axis] != grouping.kv_heads
         or new_k.shape[3] != grouping.head_dim
         or new_k.strides[-1] != 1
         or new_v.strides[-1] != 1
     ):
         return candidate
-    new_kv_axes = (batch_head, kv_head, 0, "d") if kv_bhsd else (batch_head, 0, kv_head, "d")
-    capacity = k_cache.shape[seq_dim]
-    new_loads = []
-    for ld in prog.loads:
-        if ld.id == "attention:k":
-            new_loads.append(replace(ld, value_id=k_cache_id, strides=k_cache.strides, source_shape=k_cache.shape))
-        elif ld.id == "attention:v":
-            new_loads.append(replace(ld, value_id=v_cache_id, strides=v_cache.strides, source_shape=v_cache.shape))
-        elif ld.id == "attention:valid_length":
-            continue
-        elif ld.id == "attention:mask":
-            continue
-        else:
-            new_loads.append(ld)
-    new_loads.extend(
-        (
-            IndexedLoad("attention:new_k", new_k.id, new_kv_axes, new_k.strides, new_k.dtype or "", new_k.shape),
-            IndexedLoad("attention:new_v", new_v.id, new_kv_axes, new_v.strides, new_v.dtype or "", new_v.shape),
+    # Every load binds its own value (phase slots are per value): the write
+    # position reuses the valid length's tensor when it is that tensor.
+    if pos_root == vlen_load.value_id:
+        write_load_id = "attention:valid_length"
+        write_loads: tuple[IndexedLoad, ...] = ()
+    elif any(load.value_id == pos_root for load in program.loads):
+        return candidate
+    else:
+        write_load_id = "attention:write_pos"
+        write_loads = (
             IndexedLoad(
-                "attention:valid_length",
-                pos_tensor_id,
+                write_load_id,
+                pos_root,
                 (0,) * len(pos_val.shape),
                 pos_val.strides,
                 pos_val.dtype,
                 pos_val.shape,
             ),
         )
+    batch_head = AxisAffine((AxisTerm("bh", divisor=grouping.query_heads),))
+    kv_head = AxisAffine((AxisTerm("bh", divisor=grouping.query_heads, modulus=grouping.group_size),))
+    new_kv_axes = (batch_head, kv_head, 0, "d") if kv_bhsd else (batch_head, 0, kv_head, "d")
+    new_loads = []
+    for ld in program.loads:
+        if ld.id == "attention:k":
+            new_loads.append(replace(ld, value_id=k_cache_id, strides=k_cache.strides, source_shape=k_cache.shape))
+        elif ld.id == "attention:v":
+            new_loads.append(replace(ld, value_id=v_cache_id, strides=v_cache.strides, source_shape=v_cache.shape))
+        else:
+            new_loads.append(ld)
+    new_loads.extend(
+        (
+            IndexedLoad("attention:new_k", new_k.id, new_kv_axes, new_k.strides, new_k.dtype or "", new_k.shape),
+            IndexedLoad("attention:new_v", new_v.id, new_kv_axes, new_v.strides, new_v.dtype or "", new_v.shape),
+            *write_loads,
+        )
     )
+    if len({ld.value_id for ld in new_loads}) != len(new_loads):
+        return candidate
     state_access = KVCacheAccess(
         key_cache_value_id=k_cache_id,
         value_cache_value_id=v_cache_id,
-        valid_length_value_id=pos_tensor_id,
+        valid_length_value_id=pos_root,
         key_cache_load_id="attention:k",
         value_cache_load_id="attention:v",
         new_key_load_id="attention:new_k",
         new_value_load_id="attention:new_v",
-        valid_length_load_id="attention:valid_length",
-        capacity=capacity,
+        valid_length_load_id=write_load_id,
+        capacity=k_cache.shape[seq_dim],
         query_length=1,
         key_layout=KVCacheLayout(k_cache.shape, k_cache.strides, k_cache.dtype or ""),
         value_layout=KVCacheLayout(v_cache.shape, v_cache.strides, v_cache.dtype or ""),
         storage_identity=(k_cache_id, v_cache_id),
     )
-    new_prog = replace(prog, loads=tuple(new_loads), state_accesses=(state_access,))
-    new_mask = Mask(
-        "stateful_causal",
-        causal_offset=0,
-        window_offsets=sem.mask.window_offsets,
-        valid_length_offset=0,
-    )
+    new_prog = replace(program, loads=tuple(new_loads), state_accesses=(state_access,))
     new_sem = replace(
         sem,
         k=next(ld for ld in new_loads if ld.id == "attention:k"),
         v=next(ld for ld in new_loads if ld.id == "attention:v"),
-        mask=new_mask,
         cache=CacheEffects(
             "stateful",
             reads=(k_cache_id, v_cache_id),
@@ -879,6 +887,7 @@ def _try_absorb_static_cache_kv_scatter(
             updates=(k_cache_id, v_cache_id),
         ),
         kv_state=state_access,
+        kv_write_offset=write_offset,
     )
     merged_ops = ordered_operations(
         tuple(graph.ops[oid] for oid in (*candidate.source_op_ids, k_op.id, v_op.id)),
@@ -1052,7 +1061,7 @@ def sdpa_candidates(graph: ComputeGraph) -> tuple[RegionCandidate, ...]:
         )
         if q_len == 1 and vlen_info is not None:
             found.extend(
-                _absorbed_kv_scatter(cand, k_load.value_id, v_load.value_id, vlen_info, graph)
+                _absorbed_kv_scatter(cand, k_load.value_id, v_load.value_id, graph)
             )
         found.append(cand)
     return tuple(found)
@@ -1219,13 +1228,7 @@ def flex_candidates(graph: ComputeGraph) -> tuple[RegionCandidate, ...]:
         vlen_id = sem.get("valid_length")
         if q_len == 1 and vlen_id is not None:
             found.extend(
-                _absorbed_kv_scatter(
-                    cand,
-                    k_load.value_id,
-                    v_load.value_id,
-                    (vlen_id, int(sem.get("valid_length_offset") or 0)),
-                    graph,
-                )
+                _absorbed_kv_scatter(cand, k_load.value_id, v_load.value_id, graph)
             )
         found.append(cand)
     return tuple(found)
@@ -2007,7 +2010,7 @@ def _pattern_candidate(
         rejections=tuple(rejections),
     )
     if q_len == 1 and vlen_info is not None and not rejections:
-        return (*_absorbed_kv_scatter(cand, k_root, v_root, vlen_info, graph), cand)
+        return (*_absorbed_kv_scatter(cand, k_root, v_root, graph), cand)
     return (cand,)
 
 
@@ -2029,26 +2032,42 @@ def _attention_axes(
     q: Any, k: Any, v: Any, scores: tuple[int, ...] | None
 ) -> tuple[int, int, int] | None:
     """Head axes of q, k and v that agree with each other and with the
-    ``[batch * query_heads, query_length, kv_length]`` score matrix."""
-    for q_axis in _attention_head_axes(q):
-        query_heads, query_length = q.shape[q_axis], q.shape[3 - q_axis]
-        for k_axis in _attention_head_axes(k):
-            kv_heads, kv_length = k.shape[k_axis], k.shape[3 - k_axis]
-            for v_axis in _attention_head_axes(v):
-                if (
-                    query_heads % kv_heads
-                    or v.shape[v_axis] != kv_heads
-                    or v.shape[3 - v_axis] != kv_length
-                ):
-                    continue
-                if scores is not None and tuple(scores) != (
-                    q.shape[0] * query_heads,
-                    query_length,
-                    kv_length,
-                ):
-                    continue
-                return q_axis, k_axis, v_axis
-    return None
+    ``[batch * query_heads, query_length, kv_length]`` score matrix.
+
+    Axes whose stride steps over one head dim come first. A head-major cache
+    (StaticCache's ``[batch, kv_heads, capacity, head_dim]``, read by eager
+    attention) has no such head axis: its sequence axis steps one head dim.
+    Without a stride match the shapes decide, when exactly one assignment of
+    head and sequence axes fits the scores (head and key counts differ)."""
+
+    def consistent(q_axes, k_axes, v_axes):
+        for q_axis in q_axes:
+            query_heads, query_length = q.shape[q_axis], q.shape[3 - q_axis]
+            for k_axis in k_axes:
+                kv_heads, kv_length = k.shape[k_axis], k.shape[3 - k_axis]
+                for v_axis in v_axes:
+                    if (
+                        query_heads % kv_heads
+                        or v.shape[v_axis] != kv_heads
+                        or v.shape[3 - v_axis] != kv_length
+                    ):
+                        continue
+                    if scores is not None and tuple(scores) != (
+                        q.shape[0] * query_heads,
+                        query_length,
+                        kv_length,
+                    ):
+                        continue
+                    yield q_axis, k_axis, v_axis
+
+    by_stride = next(
+        consistent(_attention_head_axes(q), _attention_head_axes(k), _attention_head_axes(v)),
+        None,
+    )
+    if by_stride is not None or scores is None:
+        return by_stride
+    by_shape = set(consistent((2, 1), (2, 1), (2, 1)))
+    return by_shape.pop() if len(by_shape) == 1 else None
 
 
 def _producer_until(
