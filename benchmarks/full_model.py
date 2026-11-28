@@ -241,8 +241,12 @@ def bench_prefill(name: str, revision: str | None, args) -> dict:
     return {"prompt_tokens": len(prompt), **results}
 
 
-def _inductor_decode(name: str, revision: str | None, capacity: int, context: int, args):
-    """The model with its own attention and a ``StaticCache``, compiled whole."""
+def _unmodified_static_cache_decode(
+    name: str, revision: str | None, capacity: int, context: int, backend_name: str, args
+):
+    """Compile the unmodified Hugging Face model + ``StaticCache`` with either
+    ``backend="inductor"`` or ``backend="megabake"``—identical program, cache,
+    and CUDA-graph runner."""
     from transformers import AutoConfig, StaticCache
 
     # cuDNN's attention fails to load its sublibrary on the test machine;
@@ -284,11 +288,20 @@ def _inductor_decode(name: str, revision: str | None, capacity: int, context: in
         # Linear-attention layers (Qwen3.5) keep fixed-size state and no counter.
         if hasattr(layer, "cumulative_length"):
             layer.cumulative_length.fill_(context)
-    compiled = _compile(model, "inductor", args)
+    if backend_name == "inductor":
+        compiled = _compile(model, "inductor", args)
+    else:
+        # The same MegaBake backend (mode, dumps, scheduler, CUDA-graph runner)
+        # as the rewritten-decode path, so only the input program differs.
+        compiled = _compile(
+            model, "megabake", args, cudagraphs=args.cudagraph_mode == "trees"
+        )
     return lambda token, position: step(compiled, token, position)
 
 
 def _megabake_decode(name: str, revision: str | None, capacity: int, context: int, token, args):
+    if args.unmodified_decode:
+        return _unmodified_static_cache_decode(name, revision, capacity, context, "megabake", args)
     stateful, shapes = decode_module(_load(name, revision, args.attention), capacity, args.batch)
     state = [torch.zeros(shape, dtype=dtype, device="cuda") for layer in shapes for shape, dtype in layer]
     for tensor in state:
@@ -312,7 +325,9 @@ def bench_decode(name: str, revision: str | None, context: int, args) -> dict:
     # Made on the device ahead of time: a host copy would synchronize every call.
     positions = [torch.tensor([[context + i]], device="cuda") for i in range(_calls_needed(args))]
     builds = {
-        "inductor": lambda: _inductor_decode(name, revision, capacity, context, args),
+        "inductor": lambda: _unmodified_static_cache_decode(
+            name, revision, capacity, context, "inductor", args
+        ),
         "megabake": lambda: _megabake_decode(name, revision, capacity, context, token, args),
     }
     with torch.no_grad():
@@ -334,6 +349,7 @@ def _bench_model(name: str, revision: str | None, args: argparse.Namespace) -> N
         "attention": args.attention,
         "hf_attention": args.hf_attention,
         "cudagraph_mode": args.cudagraph_mode,
+        "unmodified_decode": args.unmodified_decode,
         "gpu": torch.cuda.get_device_name(),
         "samples": args.samples,
         "warmup": args.warmup,
@@ -378,6 +394,12 @@ def main() -> None:
             "CUDA-graph runner for MegaBake: PyTorch cudagraph_trees ('trees') "
             "or legacy graphed()"
         ),
+    )
+    parser.add_argument(
+        "--unmodified-decode",
+        action="store_true",
+        help="compile the unmodified Hugging Face model + StaticCache under backend='megabake' "
+        "(exact same graph and cache as Inductor)",
     )
     parser.add_argument("--out", type=Path, default=Path("artifacts/full_model"))
     args = parser.parse_args()

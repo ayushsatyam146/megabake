@@ -251,13 +251,24 @@ def _derive_dependencies(selection: BodySelectionPlan) -> DependencyPlan:
             producer = selected_by_region.get(producer_region_id)
             if producer is None:
                 continue
+            # A producer output may itself be a view (SDPA's getitem(..., 0)
+            # aliases the tuple result), so match on its storage root too.
+            produced = {
+                identity
+                for output_id in producer.outputs
+                for identity in (
+                    output_id,
+                    selection.graph.values[output_id].storage_relation.storage_id,
+                )
+                if identity is not None
+            }
             for value_id in consumer.inputs:
                 aliases = {
                     value_id,
                     *selection.graph.values[value_id].storage_relation.aliases,
                     selection.graph.values[value_id].storage_relation.storage_id,
                 }
-                if not aliases.intersection(producer.outputs):
+                if not aliases.intersection(produced):
                     continue
                 dependencies.append(
                     _tile_dependency(
@@ -659,7 +670,13 @@ def _counted_source(
     output is exactly the K extent the consumer reduces over."""
     if selected_by_region is None or phase.recompute:
         return None
+    if phase.body.provider not in {"g0_range", "gemv"}:
+        # Only GEMM/GEMV consumers wait on counters; other phases may store
+        # 0-dim values (StaticCache's per-layer length counters).
+        return None
     program = selected_by_region[phase.region_id].program
+    if not program.store.shape:
+        return None
     rows = program.store.shape[0]
     if phase.body.provider == "g0_range":
         if not (counted_gemm_enabled() and ring and _counted_consumer_body(phase.body, rows)):

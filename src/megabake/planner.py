@@ -554,7 +554,7 @@ def _make_tile_map(
         domain for domain in program.iteration_domains if domain.axis not in program.reduction_axes
     )
     output_axes = tuple(domain.axis for domain in output_domains)
-    if tuple(output_contract.axes) != output_axes:
+    if program.store.axes is None and tuple(output_contract.axes) != output_axes:
         raise InvalidTileMap(f"{selected.region_id} output axes do not match its domains")
 
     input_layouts: list[tuple[str, CuTeLayout]] = []
@@ -598,6 +598,16 @@ def _make_tile_map(
         input_layouts.append((load.value_id, layout))
 
     grid = TileGrid(program.store.shape, _output_tile_shape(program, body))
+    logical_output_layout = (
+        CuTeLayout(
+            program.store.dtype,
+            program.store.shape,
+            _contiguous_strides(program.store.shape),
+            output_layout.alignment_bytes,
+        )
+        if program.store.axes is not None
+        else output_layout
+    )
     reduction_size = prod(
         domain.size for domain in program.iteration_domains if domain.axis in program.reduction_axes
     )
@@ -607,7 +617,7 @@ def _make_tile_map(
             output=_logical_tile(
                 program.store.value_id,
                 output_axes,
-                output_layout,
+                logical_output_layout,
                 origin,
                 grid.tile_shape,
             ),
@@ -634,6 +644,15 @@ def _make_tile_map(
             if conversion.target_region_id == selected.region_id
         ),
     )
+
+
+def _contiguous_strides(shape: Sequence[int]) -> tuple[int, ...]:
+    strides = []
+    stride = 1
+    for size in reversed(shape):
+        strides.append(stride)
+        stride *= size
+    return tuple(reversed(strides))
 
 
 def _output_tile_shape(program: TensorProgram, body: BodyConfig) -> tuple[int, ...]:

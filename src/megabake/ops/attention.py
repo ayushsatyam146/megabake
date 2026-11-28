@@ -24,6 +24,7 @@ from ..ir import (
     AxisExpression,
     AxisPredicate,
     AxisTerm,
+    CanonicalProgram,
     Constant,
     IndexedLoad,
     IterationDomain,
@@ -214,6 +215,9 @@ class Mask:
     window_offsets: tuple[int, int] | None = None
     true_value: float | None = None
     false_value: float | None = None
+    # Offset added to ``attention:valid_length``[0] to obtain the number of live
+    # keys in a StaticCache decode step (0 for ``k < length``, 1 for ``k <= pos``).
+    valid_length_offset: int = 0
 
 
 @dataclass(frozen=True)
@@ -506,6 +510,7 @@ def attention_tensor_program(
     axes: tuple[int, int, int],
     mask_value: str | None,
     graph: ComputeGraph,
+    valid_length_value: str | None = None,
 ) -> TensorProgram | None:
     output = graph.values[output_id]
     if output.shape is None or output.dtype is None or output.strides is None:
@@ -566,6 +571,20 @@ def attention_tensor_program(
                 mask.shape,
             ),
         )
+    if valid_length_value is not None:
+        vlen = graph.values[valid_length_value]
+        if vlen.shape is not None and vlen.strides is not None and vlen.dtype is not None:
+            loads = (
+                *loads,
+                IndexedLoad(
+                    "attention:valid_length",
+                    valid_length_value,
+                    (0,) * len(vlen.shape),
+                    vlen.strides,
+                    vlen.dtype,
+                    vlen.shape,
+                ),
+            )
     zero = Constant(0.0, "torch.float32")
     return TensorProgram(
         family="attention",
@@ -631,6 +650,190 @@ def attention_program(
     if program is None:
         raise UnsupportedLowering("attention operands lack static layouts")
     return program
+
+
+def _unwrap_gqa_head_view(value_id: str, graph: ComputeGraph) -> tuple[str, tuple[Op, ...]]:
+    """Unwrap GQA ``unsqueeze -> expand -> reshape`` views on K or V back to
+    their ``[batch, kv_heads, seq, dim]`` (or ``[batch, seq, kv_heads, dim]``)
+    4-D root tensor so MegaBake's grouped-head attention reads K/V without
+    materializing expanded copies."""
+    ops: list[Op] = []
+    current = value_id
+    while True:
+        prod_op = producer_of(current, graph)
+        if prod_op is None or len(prod_op.operands) != 1:
+            break
+        prog = prod_op.tensor_program
+        if not isinstance(prog, TensorProgram) or prog.family not in {"view", "copy"}:
+            break
+        parent_id = prod_op.operands[0]
+        parent = graph.values[parent_id]
+        if parent.shape is None or len(parent.shape) not in {4, 5}:
+            break
+        ops.append(prod_op)
+        current = parent_id
+    val = graph.values[current]
+    if val.shape is not None and len(val.shape) == 4:
+        return current, tuple(ops)
+    return value_id, ()
+
+
+def sdpa_projection_program(
+    sdpa_op: Op, result: Value, graph: ComputeGraph
+) -> TensorProgram:
+    """Build the ``TensorProgram(family='attention')`` for ``getitem(sdpa, 0)``.
+
+    ATen SDPA inputs have shape ``[batch, heads, seq, head_dim]``; its output
+    is ``[batch, heads, query_len, head_dim]``—which in contiguous memory is
+    identical to ``[batch * heads, query_len, head_dim]`` when reshaped by its
+    consumers. We expose ``[batch * heads, query_len, head_dim]`` or preserve
+    4-D views seamlessly.
+    """
+    sem = sdpa_op.tensor_program.semantics
+    q_root, _ = _unwrap_gqa_head_view(sem["q"], graph)
+    k_root, _ = _unwrap_gqa_head_view(sem["k"], graph)
+    v_root, _ = _unwrap_gqa_head_view(sem["v"], graph)
+    q, k, v = graph.values[q_root], graph.values[k_root], graph.values[v_root]
+    if (
+        q.shape is None
+        or k.shape is None
+        or v.shape is None
+        or len(q.shape) != 4
+        or len(k.shape) != 4
+        or len(v.shape) != 4
+    ):
+        raise UnsupportedLowering("SDPA requires 4-D Q, K, and V tensors")
+    if result.shape != q.shape or result.strides is None:
+        raise UnsupportedLowering("SDPA output shape does not match query")
+    batch, q_heads, q_len, head_dim = q.shape
+    kv_heads = k.shape[1]
+    kv_len = k.shape[2]
+    if q_heads % kv_heads != 0 or v.shape != k.shape or k.shape[3] != head_dim:
+        raise UnsupportedLowering("SDPA K/V head shapes are incompatible with Q")
+    mask_id = sem["mask"]
+    vlen_info = _infer_mask_valid_length(mask_id, kv_len, graph) if q_len == 1 else None
+    vlen_id = vlen_info[0] if vlen_info is not None else None
+    prog = attention_tensor_program(
+        result.id,
+        q_root,
+        k_root,
+        v_root,
+        q,
+        k,
+        v,
+        (1, 1, 1),
+        mask_id,
+        graph,
+        valid_length_value=vlen_id,
+    )
+    if prog is None:
+        raise UnsupportedLowering("SDPA operands lack static layouts")
+    # SDPA returns [B, H, S, D] (the efficient kernel strides it as BSHD), but
+    # attention iterates rows of B * H: store through the [B*H, S, D] view of
+    # the same storage, which exists when the batch stride is H head strides.
+    batch_stride, head_stride, seq_stride, dim_stride = result.strides
+    if batch > 1 and batch_stride != q_heads * head_stride:
+        raise UnsupportedLowering("SDPA output does not merge batch and heads")
+    return replace(
+        prog,
+        store=replace(
+            prog.store,
+            shape=(batch * q_heads, q_len, head_dim),
+            strides=(head_stride, seq_stride, dim_stride),
+            # The value itself stays [B, H, S, D]: runtime bindings use its
+            # graph layout, so the body indexes the output in four dimensions.
+            target_shape=result.shape,
+        ),
+    )
+
+
+def sdpa_candidates(graph: ComputeGraph) -> tuple[RegionCandidate, ...]:
+    """Fuse each ``sdpa -> getitem(..., 0)`` pair into an ``Attention`` region."""
+    found: list[RegionCandidate] = []
+    for operation in graph.ops.values():
+        if operation_target(operation) != str(operator.getitem):
+            continue
+        if not operation.operands:
+            continue
+        sdpa_op = producer_of(operation.operands[0], graph)
+        if (
+            sdpa_op is None
+            or not isinstance(sdpa_op.tensor_program, CanonicalProgram)
+            or sdpa_op.tensor_program.family != "sdpa"
+        ):
+            continue
+        if not isinstance(operation.tensor_program, TensorProgram):
+            continue
+        # The projection lists every tuple result as an operand; any *other*
+        # reader of the auxiliary outputs (logsumexp, RNG state) blocks fusion.
+        other_users = [
+            u
+            for res_id in sdpa_op.results[1:]
+            for u in graph.values[res_id].users
+            if u != operation.id
+        ]
+        if other_users:
+            continue
+        # Rebuild against the lowered graph: lowering saw unlowered producers,
+        # so only now can GQA expand/reshape views be unwrapped to K/V roots.
+        try:
+            program = sdpa_projection_program(
+                sdpa_op, graph.values[operation.results[0]], graph
+            )
+        except UnsupportedLowering:
+            continue
+        sem = sdpa_op.tensor_program.semantics
+        loads = {load.id: load for load in program.loads}
+        q_load, k_load, v_load = loads["attention:q"], loads["attention:k"], loads["attention:v"]
+        batch, q_heads, q_len, head_dim = q_load.source_shape
+        kv_heads = k_load.source_shape[1]
+        kv_len = k_load.source_shape[2]
+        scale = sem["scale"] if sem["scale"] is not None else head_dim**-0.5
+        mask_id = sem["mask"]
+        vlen_info = _infer_mask_valid_length(mask_id, kv_len, graph) if q_len == 1 else None
+        if sem["is_causal"]:
+            mask_desc = Mask("typed_where", causal_offset=kv_len - q_len, false_value=float("-inf"))
+        elif mask_id is not None:
+            mask_desc, bound_mask = _mask(mask_id, graph)
+            if vlen_info is not None:
+                mask_desc = replace(mask_desc, valid_length_offset=vlen_info[1])
+            if bound_mask is None and "attention:mask" in loads:
+                program = replace(
+                    program,
+                    loads=tuple(ld for ld in program.loads if ld.id != "attention:mask"),
+                )
+        else:
+            mask_desc = Mask("none")
+        _, q_views = _unwrap_gqa_head_view(sem["q"], graph)
+        _, k_views = _unwrap_gqa_head_view(sem["k"], graph)
+        _, v_views = _unwrap_gqa_head_view(sem["v"], graph)
+        output_id = operation.results[0]
+        boundary_output, out_views = _boundary_output_path(output_id, graph)
+        ops = ordered_operations((*q_views, *k_views, *v_views, sdpa_op, operation), graph)
+        found.append(
+            RegionCandidate(
+                id=f"region:{operation.id.removeprefix('op:')}:sdpa_attention",
+                source_op_ids=tuple(o.id for o in ops),
+                external_inputs=tuple(dict.fromkeys(ld.value_id for ld in program.loads)),
+                live_outputs=(output_id,),
+                tensor_program=program,
+                semantics=Attention(
+                    algorithm="stable_softmax",
+                    numerics=HF_EAGER_NUMERICS,
+                    q=q_load,
+                    k=k_load,
+                    v=v_load,
+                    grouping=HeadGrouping(batch, q_heads, kv_heads, head_dim),
+                    scale=float(scale),
+                    mask=mask_desc,
+                    outputs=(output_id,),
+                    boundary_output=boundary_output if boundary_output in graph.outputs else None,
+                    cache=CacheEffects("read_only"),
+                ),
+                cost_bytes=0,
+            )
+        )
+    return tuple(found)
 
 
 def declared_candidate(operation: Op, graph: ComputeGraph) -> RegionCandidate | None:
@@ -1295,6 +1498,11 @@ def _pattern_candidate(value_bmm: Op, graph: ComputeGraph) -> RegionCandidate | 
     )
     score_dtype = graph.values[scale_operation.results[0]].dtype or ""
     mask, attention_mask = _mask(mask_value, graph)
+    q_len = q.shape[3 - q_head_axis]
+    kv_len = k.shape[3 - k_head_axis]
+    vlen_info = _infer_mask_valid_length(mask_value, kv_len, graph) if q_len == 1 else None
+    if vlen_info is not None:
+        mask = replace(mask, valid_length_offset=vlen_info[1])
 
     probability_value = graph.values[value_program.loads[0].value_id]
     probability_path = _producer_path(value_program.loads[0].value_id, division, graph)
@@ -1334,6 +1542,7 @@ def _pattern_candidate(value_bmm: Op, graph: ComputeGraph) -> RegionCandidate | 
                 k_root,
                 v_root,
                 *((attention_mask,) if attention_mask is not None else ()),
+                *((vlen_info[0],) if vlen_info is not None else ()),
             )
         )
     )
@@ -1353,6 +1562,7 @@ def _pattern_candidate(value_bmm: Op, graph: ComputeGraph) -> RegionCandidate | 
             axes,
             attention_mask,
             graph,
+            valid_length_value=vlen_info[0] if vlen_info is not None else None,
         ),
         semantics=Attention(
             algorithm=algorithm,
@@ -1679,6 +1889,181 @@ def _mask(value_id: str | None, graph: ComputeGraph) -> tuple[Mask, str | None]:
             )
             return mask, condition_loads[0].value_id if condition_loads else None
     return Mask("additive_tensor"), value_id
+
+
+def _unwrap_single_element_scalar_tensor(value_id: str, graph: ComputeGraph) -> tuple[str, int] | None:
+    """Trace a 1-element integer tensor back through views, casts, and ``+ c``
+    offsets to a 1-element integer tensor (such as ``cache_position`` or
+    ``cumulative_length``). Returns ``(tensor_value_id, added_const_offset)``."""
+    offset = 0
+    current = value_id
+    seen: set[str] = set()
+    while current not in seen:
+        seen.add(current)
+        val = graph.values.get(current)
+        if val is None or val.shape is None:
+            return None
+        numel = 1
+        for s in val.shape:
+            numel *= s
+        if numel != 1:
+            return None
+        if current in graph.inputs and val.dtype in {"torch.int32", "torch.int64"}:
+            return current, offset
+        op = producer_of(current, graph)
+        if op is None:
+            return (current, offset) if val.dtype in {"torch.int32", "torch.int64"} else None
+        prog = op.tensor_program
+        if isinstance(prog, TensorProgram) and prog.family in {"view", "copy"} and len(op.operands) == 1:
+            current = op.operands[0]
+            continue
+        if matches_target(op, "prims.convert_element_type.default") and len(op.operands) == 1:
+            current = op.operands[0]
+            continue
+        if matches_target(op, "aten.add.Tensor") or matches_target(op, "aten.sub.Tensor"):
+            c = scalar_operand(op, 1)
+            if isinstance(c, int) and len(op.operands) == 1:
+                offset += -c if matches_target(op, "aten.sub.Tensor") else c
+                current = op.operands[0]
+                continue
+            # ``arange(1) + past_length``: HF's one-token cache_position.
+            if matches_target(op, "aten.add.Tensor") and len(op.operands) == 2:
+                lhs, rhs = op.operands
+                if _is_iota(lhs, 1, graph):
+                    current = rhs
+                    continue
+                if _is_iota(rhs, 1, graph):
+                    current = lhs
+                    continue
+        if val.dtype in {"torch.int32", "torch.int64"}:
+            return current, offset
+        return None
+    return None
+
+
+def _is_kv_iota(value_id: str, kv_len: int, graph: ComputeGraph) -> bool:
+    """Whether ``value_id`` is ``arange(0, kv_len)`` (through views/casts)."""
+    return _is_iota(value_id, kv_len, graph)
+
+
+def _is_iota(value_id: str, length: int, graph: ComputeGraph) -> bool:
+    """Whether ``value_id`` is ``arange(0, length)`` through views, casts and
+    ``+ 0`` (HF adds a zero ``kv_offset`` to the key indices)."""
+    kv_len = length
+    current = value_id
+    seen: set[str] = set()
+    while current not in seen:
+        seen.add(current)
+        op = producer_of(current, graph)
+        if op is None:
+            return False
+        if matches_target(op, "prims.iota.default"):
+            args = op.attributes.get("fx_args", ())
+            kwargs = op.attributes.get("fx_kwargs", {}) or {}
+            return (
+                bool(args)
+                and args[0] == kv_len
+                and kwargs.get("start", 0) == 0
+                and kwargs.get("step", 1) == 1
+            )
+        if (
+            matches_target(op, "aten.add.Tensor")
+            and len(op.operands) == 1
+            and scalar_operand(op, 1) == 0
+        ):
+            current = op.operands[0]
+            continue
+        prog = op.tensor_program
+        if (
+            isinstance(prog, TensorProgram)
+            and (prog.family in {"view", "copy"} or matches_target(op, "prims.convert_element_type.default"))
+            and len(op.operands) == 1
+        ):
+            current = op.operands[0]
+            continue
+        return False
+    return False
+
+
+def _infer_mask_valid_length(
+    mask_value_id: str | None, kv_len: int, graph: ComputeGraph
+) -> tuple[str, int] | None:
+    """Infer ``(valid_length_tensor_id, offset)`` from Hugging Face's causal
+    StaticCache mask so 1-token decode only attends over ``0 .. valid_length - 1``
+    instead of reading all ``kv_len`` slots of ``StaticCache``.
+
+    Recognizes masks built from ``where(cond, 0, -inf)`` (or casts/slices of it)
+    where ``cond`` compares ``iota(kv_len)`` against a 1-element position/length
+    tensor (e.g. ``iota <= cache_position`` -> ``offset = 1``;
+    ``iota < cumulative_length`` -> ``offset = 0``), including ``bitwise_and``
+    with sliding-window or causal bounds.
+    """
+    if mask_value_id is None:
+        return None
+    cur = mask_value_id
+    seen: set[str] = set()
+    while cur not in seen:
+        seen.add(cur)
+        op = producer_of(cur, graph)
+        if op is None:
+            return None
+        if matches_target(op, "aten.where.self") and len(op.operands) == 3:
+            return _extract_upper_bound_from_cond(op.operands[0], kv_len, graph)
+        if matches_target(op, "aten.constant_pad_nd.default") and op.operands:
+            # The efficient SDPA kernel pads the mask's key axis up to a
+            # multiple of 8 and slices it back; padding only at the end keeps
+            # key k at index k, so the bound is unchanged.
+            pad = (op.attributes.get("fx_args") or ((), ()))[1]
+            if isinstance(pad, (list, tuple)) and all(p == 0 for p in pad[0::2]):
+                cur = op.operands[0]
+                continue
+            return None
+        prog = op.tensor_program
+        if (
+            isinstance(prog, TensorProgram)
+            and (prog.family in {"view", "copy"} or matches_target(op, "prims.convert_element_type.default"))
+            and len(op.operands) == 1
+        ):
+            cur = op.operands[0]
+            continue
+        return None
+    return None
+
+
+def _extract_upper_bound_from_cond(
+    cond_id: str, kv_len: int, graph: ComputeGraph
+) -> tuple[str, int] | None:
+    op = producer_of(cond_id, graph)
+    if op is None:
+        return None
+    if matches_target(op, "aten.bitwise_and.Tensor") and len(op.operands) == 2:
+        return _extract_upper_bound_from_cond(op.operands[0], kv_len, graph) or (
+            _extract_upper_bound_from_cond(op.operands[1], kv_len, graph)
+        )
+    if (
+        (matches_target(op, "aten.view.dtype") or matches_target(op, "prims.convert_element_type.default"))
+        and len(op.operands) == 1
+    ):
+        return _extract_upper_bound_from_cond(op.operands[0], kv_len, graph)
+    prog = op.tensor_program
+    if isinstance(prog, TensorProgram) and prog.family in {"view", "copy"} and len(op.operands) == 1:
+        return _extract_upper_bound_from_cond(op.operands[0], kv_len, graph)
+    if len(op.operands) != 2:
+        return None
+    lhs, rhs = op.operands
+    # Match: iota <= pos (valid_len = pos + 1), iota < len (valid_len = len),
+    # pos >= iota (valid_len = pos + 1), len > iota (valid_len = len).
+    if matches_target(op, "aten.le.Tensor") and _is_kv_iota(lhs, kv_len, graph):
+        found = _unwrap_single_element_scalar_tensor(rhs, graph)
+        return (found[0], found[1] + 1) if found is not None else None
+    if matches_target(op, "aten.lt.Tensor") and _is_kv_iota(lhs, kv_len, graph):
+        return _unwrap_single_element_scalar_tensor(rhs, graph)
+    if matches_target(op, "aten.ge.Tensor") and _is_kv_iota(rhs, kv_len, graph):
+        found = _unwrap_single_element_scalar_tensor(lhs, graph)
+        return (found[0], found[1] + 1) if found is not None else None
+    if matches_target(op, "aten.gt.Tensor") and _is_kv_iota(rhs, kv_len, graph):
+        return _unwrap_single_element_scalar_tensor(lhs, graph)
+    return None
 
 
 def _scalar_mask_value(load: IndexedLoad, graph: ComputeGraph) -> float | None:

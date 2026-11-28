@@ -187,8 +187,13 @@ def emit_map_body(program: TensorProgram, config: BodyConfig) -> GeneratedMapBod
     hoisted_names = {load.id: f"load_{index}" for index, load in enumerate(program.loads)}
     index_load_ids = {
         axis.load_id for load in program.loads for axis in load.axes if isinstance(axis, DataIndex)
+    } | {
+        axis.load_id
+        for axis in (program.store.axes or ())
+        if isinstance(axis, DataIndex)
     }
     ordered_loads = sorted(program.loads, key=lambda load: load.id not in index_load_ids)
+    is_scatter = program.store.axes is not None
     # Each thread covers MAP_ELEMENTS_PER_THREAD elements of a tile, strided by
     # the CTA size. Every element's loads are issued before any store, so a
     # tile costs one round of memory latency; a store between them would
@@ -197,6 +202,8 @@ def emit_map_body(program: TensorProgram, config: BodyConfig) -> GeneratedMapBod
     # is guarded.
     elements = MAP_ELEMENTS_PER_THREAD
     tile_elements = threads * elements
+    domain_shape = tuple(domain.size for domain in program.iteration_domains)
+    domain_strides = _contiguous_domain_strides(domain_shape) if is_scatter else program.store.strides
     load_lines = ""
     value_lines = ""
     store_lines = ""
@@ -207,7 +214,7 @@ def emit_map_body(program: TensorProgram, config: BodyConfig) -> GeneratedMapBod
         load_lines += f"        {index} = base + {element * threads}\n"
         load_lines += f"        remainder_{element} = {index}\n"
         coordinates = _coordinate_lines(
-            program.store.shape, program.store.strides, f"remainder_{element}"
+            domain_shape, domain_strides, f"remainder_{element}"
         )
         load_lines += re.sub(r"\bo(\d+)\b", rf"o\1_{element}", coordinates).replace(
             "            ", "        "
@@ -223,6 +230,12 @@ def emit_map_body(program: TensorProgram, config: BodyConfig) -> GeneratedMapBod
                 f"        {hoisted[load.id]} = "
                 f"{_load_access(load, load_indices[load.id], program.loads, names).code}\n"
             )
+        if is_scatter:
+            load_lines += (
+                _scatter_bounds_lines(program.store, hoisted, f"{index} < output_count")
+                .replace("            ", "        ", 1)
+                .replace("\n            ", "\n        ")
+            )
         token = _HOISTED_LOADS.set(hoisted)
         try:
             value = _emit_expression(program.combine, load_indices, names, program.loads)
@@ -230,7 +243,17 @@ def emit_map_body(program: TensorProgram, config: BodyConfig) -> GeneratedMapBod
             _HOISTED_LOADS.reset(token)
         value = _cast_expression(value, program.store.dtype)
         value_lines += f"        value_{element} = {value.code}\n"
-        output_index = ", ".join(names[domain.axis] for domain in program.iteration_domains) or "0"
+        if is_scatter:
+            output_index = ", ".join(
+                hoisted[axis.load_id]
+                if isinstance(axis, DataIndex)
+                else _axis_code(axis, names, program.loads)
+                for axis in (program.store.axes or ())
+            ) or "0"
+        else:
+            output_index = (
+                ", ".join(names[domain.axis] for domain in program.iteration_domains) or "0"
+            )
         store_lines += (
             f"        if {index} < output_count:\n"
             f"            output[{output_index}] = value_{element}\n"
@@ -238,6 +261,10 @@ def emit_map_body(program: TensorProgram, config: BodyConfig) -> GeneratedMapBod
 
     binding_type = ", ".join("cute.Tensor" for _ in range(len(input_value_ids) + 1))
     trap_import = "from megabake.runtime import trap_if\n" if index_load_ids else ""
+    element_count = 1
+    for size in domain_shape:
+        element_count *= size
+    count_expr = str(element_count) if is_scatter else "cute.size(output)"
     source = f"""import cutlass
 import cutlass.cute as cute
 {trap_import}
@@ -253,13 +280,10 @@ def run(
     thread, _, _ = cute.arch.thread_idx()
     workers, _, _ = cute.arch.grid_dim()
     output = tensor_bindings[{len(input_value_ids)}]
-    output_count = cute.size(output)
+    output_count = {count_expr}
     for tile in cutlass.range(block, cute.size(work_iterator), workers):
         base = work_iterator[tile] + thread
 {load_lines}{value_lines}{store_lines}"""
-    element_count = 1
-    for size in program.store.shape:
-        element_count *= size
     tile_count = (element_count + tile_elements - 1) // tile_elements
     return GeneratedMapBody(
         source=source,
@@ -739,9 +763,9 @@ def run(
 
 def _validate_map_body(program: TensorProgram, config: BodyConfig) -> None:
     validate_body_config(config)
-    if program.family not in {"elementwise", "copy", "gather", "concat"}:
+    if program.family not in {"elementwise", "copy", "gather", "concat", "scatter"}:
         raise UnsupportedMapBody(
-            f"map body generator supports elementwise, copy, and gather, not {program.family}"
+            f"map body generator supports elementwise, copy, gather, and scatter, not {program.family}"
         )
     if config.semantic.operation_family != program.family:
         raise UnsupportedMapBody("body config and tensor program families differ")
@@ -765,7 +789,49 @@ def _validate_map_body(program: TensorProgram, config: BodyConfig) -> None:
     if any(stride < 0 for stride in program.store.strides):
         raise UnsupportedMapBody("negative output strides are not supported")
 
-    _validate_body_layouts(program, config, program.iteration_domains)
+    if program.store.axes is not None:
+        _validate_scatter_layouts(program, config)
+    else:
+        _validate_body_layouts(program, config, program.iteration_domains)
+
+
+def _contiguous_domain_strides(shape: tuple[int, ...]) -> tuple[int, ...]:
+    strides: list[int] = []
+    stride = 1
+    for size in reversed(shape):
+        strides.append(stride)
+        stride *= size
+    return tuple(reversed(strides))
+
+
+def _validate_scatter_layouts(program: TensorProgram, config: BodyConfig) -> None:
+    expected_input_ids = {load.value_id for load in program.loads}
+    if set(config.layouts.inputs) != expected_input_ids:
+        raise UnsupportedMapBody("scatter input layouts do not match tensor program loads")
+    if set(config.layouts.outputs) != {program.store.value_id}:
+        raise UnsupportedMapBody("scatter output layouts do not match tensor program store")
+    target_shape = program.store.target_shape or program.store.shape
+    output_layout = config.layouts.outputs[program.store.value_id]
+    if (
+        output_layout.strides != tuple(program.store.strides)
+        or output_layout.dtype != program.store.dtype
+        or output_layout.shape != tuple(target_shape)
+    ):
+        raise UnsupportedMapBody("scatter output layout does not match target tensor")
+
+
+def _scatter_bounds_lines(
+    store: Any, hoisted_names: Mapping[str, str], active_guard: str
+) -> str:
+    lines = ""
+    target_shape = store.target_shape or store.shape
+    for position, axis in enumerate(store.axes or ()):
+        if not isinstance(axis, DataIndex):
+            continue
+        index = hoisted_names[axis.load_id]
+        size = target_shape[position]
+        lines += f"            trap_if(({active_guard}) and ({index} < 0 or {index} >= {size}))\n"
+    return lines
 
 
 def _validate_reduction_body(program: TensorProgram, config: BodyConfig) -> None:
@@ -1305,6 +1371,7 @@ class GenericBodyProvider:
             "copy",
             "gather",
             "concat",
+            "scatter",
             "reduction",
             "contraction",
         }:
@@ -1324,7 +1391,7 @@ class GenericBodyProvider:
         workers: int | None = None,
     ) -> GeneratedMapBody | GeneratedReductionBody | GeneratedContractionBody:
         del defer_length_publish, workers
-        if program.family in {"elementwise", "copy", "gather", "concat"}:
+        if program.family in {"elementwise", "copy", "gather", "concat", "scatter"}:
             return emit_map_body(program, config)
         if program.family == "reduction":
             return emit_reduction_body(program, config)
@@ -1340,7 +1407,7 @@ class GenericBodyProvider:
             if domain.axis not in program.reduction_axes
         )
         cta_shape = (threads,) + (1,) * max(len(output_domains) - 1, 0)
-        if program.family in {"elementwise", "copy", "gather", "concat", "contraction"}:
+        if program.family in {"elementwise", "copy", "gather", "concat", "scatter", "contraction"}:
             return replace(
                 config, participants=participants, tiles=replace(config.tiles, cta_shape=cta_shape)
             )
@@ -1480,13 +1547,15 @@ def _layouts(program: Any, alignment_bytes: int | None = None) -> LayoutContract
         for domain in program.iteration_domains
         if domain.axis not in program.reduction_axes
     )
+    store_axes = tuple(store.axes) if store.axes is not None else output_axes
+    store_shape = tuple(store.target_shape) if store.target_shape is not None else tuple(store.shape)
     outputs = {
         store.value_id: TensorLayout(
             dtype=store.dtype,
-            axes=output_axes,
+            axes=store_axes,
             strides=tuple(store.strides),
             alignment_bytes=alignment_bytes or DTYPE_BYTES[store.dtype],
-            shape=tuple(store.shape),
+            shape=store_shape,
         )
     }
     return LayoutContract(inputs, outputs)

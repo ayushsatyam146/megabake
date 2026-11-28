@@ -411,6 +411,152 @@ def _state_write_program(node: torch.fx.Node, op: Op, graph: ComputeGraph) -> Te
     return replace(program, store=replace(program.store, owns_storage=False))
 
 
+def _index_put_program(node: torch.fx.Node, op: Op, graph: ComputeGraph) -> TensorProgram:
+    """Lower ``aten.index_put(base, indices, values, accumulate=False)``.
+
+    Supports single-axis 1-D integer tensor indexing with leading/trailing
+    ``None`` slices (e.g. Hugging Face ``StaticCache``'s
+    ``cache.index_put_([None, None, cache_position], states)``).
+
+    - When paired with ``copy_(base, ...)`` on a graph input (``inplace_scatter``),
+      emits a ``scatter`` program whose iteration domain is ``values.shape``—writing
+      only the updated slice in place without reading or copying ``base``.
+    - Otherwise emits a functional ``elementwise`` program over ``base.shape``.
+    """
+    result = _result_value(op, graph)
+    if len(node.args) < 3:
+        raise UnsupportedLowering("index_put requires base, indices, and values")
+    accumulate = node.args[3] if len(node.args) > 3 else node.kwargs.get("accumulate", False)
+    if accumulate:
+        raise UnsupportedLowering("accumulating index_put is not supported yet")
+    base = _node_value(node.args[0], graph)
+    raw_indices = node.args[1]
+    source = _node_value(node.args[2], graph)
+    if not isinstance(raw_indices, Sequence):
+        raise UnsupportedLowering("index_put indices must be a sequence")
+    if base.shape is None or source.shape is None or result.shape is None:
+        raise UnsupportedLowering("index_put operands need static shapes")
+    rank = len(base.shape)
+    if len(raw_indices) > rank:
+        raise UnsupportedLowering("index_put has more indices than base dimensions")
+    padded_indices = [*raw_indices, *([None] * (rank - len(raw_indices)))]
+    active = [
+        (dim, idx_node)
+        for dim, idx_node in enumerate(padded_indices)
+        if idx_node is not None
+    ]
+    if len(active) != 1 or not isinstance(active[0][1], torch.fx.Node):
+        raise UnsupportedLowering(
+            "index_put currently supports one 1-D integer index tensor with None slices"
+        )
+    scatter_dim, index_node = active[0]
+    index_val = _node_value(index_node, graph)
+    if (
+        index_val.shape is None
+        or len(index_val.shape) != 1
+        or index_val.dtype not in {"torch.int32", "torch.int64"}
+    ):
+        raise UnsupportedLowering("index_put index tensor must be 1-D int32 or int64")
+    index_len = index_val.shape[0]
+
+    if op.effects.get("inplace_scatter"):
+        # Iteration domain is strictly the slice being written: [d0, ..., index_len, ..., d_{R-1}].
+        iter_shape = tuple(
+            index_len if dim == scatter_dim else base.shape[dim] for dim in range(rank)
+        )
+        domains = _domains("o", iter_shape)
+        iter_axes = tuple(d.axis for d in domains)
+        index_load = IndexedLoad(
+            id="scatter:index:0",
+            value_id=index_val.id,
+            axes=(iter_axes[scatter_dim],),
+            strides=index_val.strides or (1,),
+            dtype=index_val.dtype,
+            source_shape=index_val.shape,
+        )
+        source_axes = _broadcast_axes(source, iter_shape)
+        source_load = IndexedLoad(
+            id="scatter:src",
+            value_id=source.id,
+            axes=source_axes,
+            strides=source.strides or (),
+            dtype=source.dtype or "",
+            source_shape=source.shape,
+        )
+        store_axes = tuple(
+            DataIndex(index_load.id) if dim == scatter_dim else iter_axes[dim]
+            for dim in range(rank)
+        )
+        expression: ScalarExpression = Load(source_load.id, source_load.dtype)
+        if source.dtype != result.dtype:
+            expression = Cast(
+                expression,
+                result.dtype or "",
+                _cast_rounding(source.dtype or "", result.dtype or ""),
+            )
+        return TensorProgram(
+            family="scatter",
+            source_target=str(node.target),
+            decomposition="in-place slice scatter into graph input storage",
+            iteration_domains=domains,
+            reduction_axes=(),
+            loads=(index_load, source_load),
+            init=None,
+            combine=expression,
+            post=None,
+            accumulator_dtype=None,
+            store=TensorStore(
+                result.id,
+                iter_shape,
+                result.dtype or "",
+                result.strides or (),
+                owns_storage=False,
+                axes=store_axes,
+                target_shape=result.shape,
+            ),
+            predicates=_predicates(domains),
+        )
+
+    # Functional fallback when index_put is not mutating a graph input in place:
+    # supported when index_len == 1 (single-position functional update).
+    if index_len != 1:
+        raise UnsupportedLowering(
+            "functional non-mutating index_put requires a 1-element index tensor"
+        )
+    domains = _domains("o", result.shape)
+    out_axes = [d.axis for d in domains]
+    base_load = _load(base, out_axes, 0)
+    idx_load = IndexedLoad(
+        id="load:1",
+        value_id=index_val.id,
+        axes=(0,),
+        strides=index_val.strides or (1,),
+        dtype=index_val.dtype,
+        source_shape=index_val.shape,
+    )
+    src_shape_expected = tuple(1 if dim == scatter_dim else result.shape[dim] for dim in range(rank))
+    src_bcast = _broadcast_axes(source, src_shape_expected)
+    src_axes = tuple(0 if dim == scatter_dim else src_bcast[dim] for dim in range(rank))
+    src_load = _load(source, src_axes, 2)
+    src_expr: ScalarExpression = _value_load(src_load)
+    if source.dtype != result.dtype:
+        src_expr = Cast(src_expr, result.dtype or "", _cast_rounding(source.dtype or "", result.dtype or ""))
+    cond = Binary(
+        "eq",
+        AxisIndex(out_axes[scatter_dim], "torch.int64"),
+        Cast(_value_load(idx_load), "torch.int64", "exact"),
+        "torch.bool",
+    )
+    return _indexed_program(
+        node,
+        op,
+        graph,
+        (base_load, idx_load, src_load),
+        Where(cond, src_expr, _value_load(base_load), result.dtype or ""),
+        "functional single-slot index_put",
+    )
+
+
 def _where_program(node: torch.fx.Node, op: Op, graph: ComputeGraph) -> TensorProgram:
     result = _result_value(op, graph)
 
@@ -1075,6 +1221,74 @@ def _softmax_statistics_program(
     )
 
 
+def _sdpa_canonical_program(
+    node: torch.fx.Node, op: Op, graph: ComputeGraph
+) -> CanonicalProgram:
+    """Lower ATen's decomposed SDPA tuple kernels
+    (``_scaled_dot_product_efficient_attention``, ``_scaled_dot_product_flash_attention``,
+    ``_scaled_dot_product_cudnn_attention``) as a canonical multi-result op;
+    its ``getitem(..., 0)`` projection materializes the ``Attention`` TensorProgram."""
+    if len(node.args) < 3:
+        raise UnsupportedLowering("SDPA expects at least query, key, and value")
+    query = _node_value(node.args[0], graph)
+    key = _node_value(node.args[1], graph)
+    value = _node_value(node.args[2], graph)
+    target_name = str(node.target)
+    mask: Value | None = None
+    is_causal = False
+    scale: float | None = None
+    dropout_p = 0.0
+    if "efficient_attention" in target_name:
+        # (query, key, value, attn_bias, compute_log_sumexp, dropout_p=0.0, is_causal=False, *, scale=None)
+        if len(node.args) > 3 and isinstance(node.args[3], torch.fx.Node):
+            mask = _node_value(node.args[3], graph)
+        dropout_p = float(node.args[5]) if len(node.args) > 5 else float(node.kwargs.get("dropout_p", 0.0))
+        is_causal = bool(node.args[6]) if len(node.args) > 6 else bool(node.kwargs.get("is_causal", False))
+        scale = node.kwargs.get("scale")
+    elif "flash_attention" in target_name:
+        # (query, key, value, dropout_p=0.0, is_causal=False, return_debug_mask=False, *, scale=None)
+        dropout_p = float(node.args[3]) if len(node.args) > 3 else float(node.kwargs.get("dropout_p", 0.0))
+        is_causal = bool(node.args[4]) if len(node.args) > 4 else bool(node.kwargs.get("is_causal", False))
+        scale = node.kwargs.get("scale")
+    else:
+        # cudnn: (query, key, value, attn_bias, compute_log_sumexp, dropout_p, is_causal, return_debug_mask, *, scale=None)
+        if len(node.args) > 3 and isinstance(node.args[3], torch.fx.Node):
+            mask = _node_value(node.args[3], graph)
+        dropout_p = float(node.args[5]) if len(node.args) > 5 else float(node.kwargs.get("dropout_p", 0.0))
+        is_causal = bool(node.args[6]) if len(node.args) > 6 else bool(node.kwargs.get("is_causal", False))
+        scale = node.kwargs.get("scale")
+    if dropout_p != 0.0:
+        raise UnsupportedLowering("SDPA with nonzero dropout is not supported")
+    if scale is not None and not isinstance(scale, (int, float)):
+        raise UnsupportedLowering("SDPA scale must be static")
+    roles = tuple("output" if idx == 0 else f"unused_{idx}" for idx in range(len(op.results)))
+    return CanonicalProgram(
+        family="sdpa",
+        source_target=target_name,
+        decomposition="ATen scaled dot-product attention",
+        result_roles=roles,
+        semantics={
+            "q": query.id,
+            "k": key.id,
+            "v": value.id,
+            "mask": None if mask is None else mask.id,
+            "is_causal": is_causal,
+            "scale": None if scale is None else float(scale),
+        },
+    )
+
+
+_SDPA_TARGETS = frozenset(
+    getattr(torch.ops.aten, name).default
+    for name in (
+        "_scaled_dot_product_efficient_attention",
+        "_scaled_dot_product_flash_attention",
+        "_scaled_dot_product_cudnn_attention",
+    )
+    if hasattr(torch.ops.aten, name)
+)
+
+
 def _normalized_dims(dims: Any, rank: int) -> tuple[int, ...]:
     if dims is None:
         return tuple(range(rank))
@@ -1643,6 +1857,9 @@ LOWERERS: dict[Any, LoweringRule] = {
     torch.ops.aten.constant_pad_nd.default: _constant_pad_program,
     torch.ops.aten.copy.default: _functional_copy_program,
     torch.ops.aten.copy_.default: _state_write_program,
+    torch.ops.aten.index_put.default: _index_put_program,
+    torch.ops.aten.index_put_.default: _index_put_program,
+    torch.ops.aten._unsafe_index_put: _index_put_program,
     torch.ops.aten.squeeze.dim: _view_program,
     torch.ops.aten.squeeze.dims: _view_program,
     torch.ops.aten.squeeze.default: _view_program,
@@ -1685,7 +1902,12 @@ LOWERERS: dict[Any, LoweringRule] = {
     torch.ops.aten.scalar_tensor.default: _constant_program,
     torch.ops.prims.iota.default: _iota_program,
     "prims.prepare_softmax_online.default": _softmax_statistics_program,
+    **dict.fromkeys(_SDPA_TARGETS, _sdpa_canonical_program),
 }
+if hasattr(torch.ops.aten, "_unsafe_index_put") and hasattr(
+    torch.ops.aten._unsafe_index_put, "default"
+):
+    LOWERERS[torch.ops.aten._unsafe_index_put.default] = _index_put_program
 
 
 def _expression_loads(expression: ScalarExpression) -> set[str]:
@@ -1742,8 +1964,9 @@ def _verify_tensor_program(program: TensorProgram, op: Op, graph: ComputeGraph) 
     if program.store.value_id not in op.results:
         raise UnsupportedLowering("tensor program stores a non-result value")
     result = graph.values[program.store.value_id]
+    expected_store_shape = program.store.target_shape or program.store.shape
     if (
-        program.store.shape != result.shape
+        expected_store_shape != result.shape
         or program.store.dtype != result.dtype
         or program.store.strides != result.strides
     ):
@@ -1896,6 +2119,11 @@ def _verify_canonical_program(program: CanonicalProgram, op: Op, graph: ComputeG
     elif program.family == "softmax_statistics":
         if program.semantics.get("input") not in op.operands:
             raise UnsupportedLowering("softmax semantics reference a non-operand value")
+    elif program.family == "sdpa":
+        operand_ids = set(op.operands)
+        for key in ("q", "k", "v"):
+            if program.semantics.get(key) not in operand_ids:
+                raise UnsupportedLowering(f"SDPA semantics missing operand {key}")
     else:
         raise UnsupportedLowering(f"unknown canonical family {program.family}")
 
@@ -1918,7 +2146,10 @@ def lower_semantics(graph: ComputeGraph) -> ComputeGraph:
             if node.op == "get_attr"
             else LOWERERS.get(target) or LOWERERS.get(str(target))
         )
-        declared_effects = target in (KV_ATTENTION_OP, LINEAR_ATTENTION_OP, torch.ops.aten.copy_.default)
+        declared_effects = (
+            target in (KV_ATTENTION_OP, LINEAR_ATTENTION_OP, torch.ops.aten.copy_.default)
+            or bool(operation.effects.get("inplace_scatter"))
+        )
         unsupported_effects = not declared_effects and bool(
             operation.effects.get("unknown")
             or operation.effects.get("mutates_inputs")

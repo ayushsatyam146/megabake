@@ -56,6 +56,10 @@ class TensorStore:
     dtype: str
     strides: tuple[int, ...]
     owns_storage: bool
+    # Optional scatter target axes (length == len(target_shape)) when a program
+    # writes a smaller iteration domain into a larger pre-existing buffer.
+    axes: tuple[str | int | AxisAffine | DataIndex, ...] | None = None
+    target_shape: tuple[int, ...] | None = None
 
 
 @dataclass(frozen=True)

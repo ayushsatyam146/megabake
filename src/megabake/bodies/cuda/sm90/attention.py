@@ -216,7 +216,10 @@ class AttentionBodyProvider:
             or not _attention_shape_is_valid(q_load, batch, query_length, query_heads, head_dim)
             or not _attention_shape_is_valid(k_load, batch, kv_length, kv_heads, head_dim)
             or not _attention_shape_is_valid(v_load, batch, kv_length, kv_heads, head_dim)
-            or program.store.shape != (batch * query_heads, query_length, head_dim)
+            or program.store.shape not in {
+                (batch * query_heads, query_length, head_dim),
+                (batch, query_heads, query_length, head_dim),
+            }
         ):
             return reject("attention shapes do not match the captured access maps")
 
@@ -262,7 +265,12 @@ class AttentionBodyProvider:
 
         if target.architecture != "sm90a" or not target.supports_wgmma:
             return reject("provider targets WGMMA-capable sm90a only")
-        if attention_scratch_rows(kv_length) < 1:
+        has_inferred_vlen = (
+            not stateful
+            and query_length == 1
+            and "attention:valid_length" in loads
+        )
+        if not has_inferred_vlen and attention_scratch_rows(kv_length) < 1:
             return reject(
                 f"a {kv_length}-key FP32 score row exceeds {ATTENTION_SCRATCH_BYTES} scratch bytes"
             )
@@ -280,7 +288,11 @@ class AttentionBodyProvider:
                     program,
                     body_name,
                     target.multiprocessor_count,
-                    stateful and policy.table_launch and split_decode_head_dim(head_dim),
+                    (
+                        (stateful or has_inferred_vlen)
+                        and policy.table_launch
+                        and split_decode_head_dim(head_dim)
+                    ),
                     DecodeRates.from_tree(policy.device)
                     if policy.device is not None and policy.device.body("attention_decode")
                     else None,
@@ -327,7 +339,7 @@ def _attention_config(
         for length in (_attention_sequence_length(load),)
         if length is not None
     )
-    scratch_bytes = attention_scratch_rows(kv_capacity) * kv_capacity * 4
+    scratch_bytes = max(1, attention_scratch_rows(kv_capacity)) * kv_capacity * 4
     if split:
         # The split-context decode body's statistics, query rows and a
         # chunk's scores when ``workers`` CTAs run it (see _DecodeScratch).
@@ -373,9 +385,14 @@ def _attention_config(
         )
         for load in program.loads
     }
+    out_axes = (
+        ("b", "h", "s", "d")
+        if len(program.store.shape) == 4
+        else ("bh", "s", "d")
+    )
     layouts[program.store.value_id] = TensorLayout(
         program.store.dtype,
-        ("bh", "s", "d"),
+        out_axes,
         program.store.strides,
         16,
         program.store.shape,
@@ -839,10 +856,40 @@ def run(
     k_access = _attention_access(key_load, "kv_head", loads["attention:k"])
     value_load = next(load for load in program.loads if load.id == "attention:v")
     v_access = _attention_access(value_load, "kv_head", loads["attention:v"])
+    out_store_4d = len(program.store.target_shape or program.store.shape) == 4
+    out_lhs = (
+        f"tensor_bindings[{len(program.loads)}][b, h, s, d]"
+        if out_store_4d
+        else f"tensor_bindings[{len(program.loads)}][bh, s, d]"
+    )
+    vlen_bound = "attention:valid_length" in loads and query_length == 1
+    if vlen_bound:
+        vlen_load = next(load for load in program.loads if load.id == "attention:valid_length")
+        vlen_zeros = ", ".join("0" for _ in range(len(vlen_load.axes))) or "0"
+        vlen_offset = attention.mask.valid_length_offset
+        kv_limit_init = (
+            f"    raw_vlen = tensor_bindings[{loads['attention:valid_length']}][{vlen_zeros}].to(cutlass.Int32) + cutlass.Int32({vlen_offset})\n"
+            f"    kv_limit = raw_vlen\n"
+            f"    if kv_limit < cutlass.Int32(0):\n"
+            f"        kv_limit = cutlass.Int32(0)\n"
+            f"    if kv_limit > cutlass.Int32({kv_length}):\n"
+            f"        kv_limit = cutlass.Int32({kv_length})\n"
+        )
+        kv_limit_expr = "kv_limit"
+    else:
+        kv_limit_init = ""
+        kv_limit_expr = str(kv_length)
     warps = min(threads // 32, config.scratch.size_bytes // (kv_length * 4))
     if warps < 1:
         raise UnsupportedAttentionBody("attention scratch must hold one score row per warp")
     tile_count = (row_count + warps - 1) // warps
+    value_loop_code = (
+        f"for key in cutlass.range(kv_limit):\n"
+        f"                        value = value + scratch[base + key] * {v_access}.to(cutlass.Float32)"
+        if vlen_bound
+        else f"for key in cutlass.range({kv_length}, unroll=8):\n"
+        f"                        value = value + scratch[base + key] * {v_access}.to(cutlass.Float32)"
+    )
     source = f"""import cutlass
 import cutlass.cute as cute
 
@@ -864,7 +911,7 @@ def run(
     warp = thread // 32
     lane = thread % 32
     row_count = {row_count}
-    for tile in cutlass.range(block, cute.size(work_iterator), workers):
+{kv_limit_init}    for tile in cutlass.range(block, cute.size(work_iterator), workers):
         row = work_iterator[tile] * {warps} + warp
         if warp < {warps}:
             if row < row_count:
@@ -875,7 +922,7 @@ def run(
                 kv_head = h // {group_size}
                 base = warp * {kv_length}
                 maximum = cutlass.Float32(-1.0e30)
-                for key in cutlass.range(lane, {kv_length}, 32):
+                for key in cutlass.range(lane, {kv_limit_expr}, 32):
                     score = cutlass.Float32(0.0)
                     for d in cutlass.range_constexpr({head_dim}):
                         score = score + {q_access}.to(cutlass.Float32) * {k_access}.to(cutlass.Float32)
@@ -887,7 +934,7 @@ def run(
                     maximum = cute.arch.fmax(maximum, score, nan=True)
                 maximum = cute.arch.warp_reduction_max(maximum)
                 total = cutlass.Float32(0.0)
-                for key in cutlass.range(lane, {kv_length}, 32):
+                for key in cutlass.range(lane, {kv_limit_expr}, 32):
                     probability = cute.exp(scratch[base + key] - maximum)
                     scratch[base + key] = probability
                     total = total + probability
@@ -895,14 +942,13 @@ def run(
                 denominator = total
                 if total <= cutlass.Float32(0.0):
                     denominator = cutlass.Float32(1.0)
-                for key in cutlass.range(lane, {kv_length}, 32):
+                for key in cutlass.range(lane, {kv_limit_expr}, 32):
                     scratch[base + key] = (scratch[base + key] / denominator).to(cutlass.BFloat16).to(cutlass.Float32)
                 cute.arch.sync_warp()
                 for d in cutlass.range(lane, {head_dim}, 32):
                     value = cutlass.Float32(0.0)
-                    for key in cutlass.range({kv_length}, unroll=8):
-                        value = value + scratch[base + key] * {v_access}.to(cutlass.Float32)
-                    tensor_bindings[{len(program.loads)}][bh, s, d] = value.to({output_type})
+                    {value_loop_code}
+                    {out_lhs} = value.to({output_type})
                 cute.arch.sync_warp()
 """
     return GeneratedAttentionBody(
