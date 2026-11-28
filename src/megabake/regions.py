@@ -107,6 +107,9 @@ def _fusion_candidates(graph: ComputeGraph) -> dict[str, tuple[RegionCandidate, 
         if candidate is not None
     )
     candidates: dict[str, list[RegionCandidate]] = {}
+    flex_cands = attention.flex_candidates(graph)
+    sdpa_cands = attention.sdpa_candidates(graph)
+    pattern_cands = attention.pattern_candidates(graph)
     for candidate in (
         *declared,
         *chain_candidates,
@@ -115,11 +118,13 @@ def _fusion_candidates(graph: ComputeGraph) -> dict[str, tuple[RegionCandidate, 
         *norm_candidates,
         *rope_candidates,
         *attention.prologue_candidates(
-            graph, (*rope_candidates, *norm_candidates, *chain_candidates)
+            graph,
+            (*rope_candidates, *norm_candidates, *chain_candidates),
+            (*flex_cands, *sdpa_cands, *pattern_cands),
         ),
-        *attention.flex_candidates(graph),
-        *attention.sdpa_candidates(graph),
-        *attention.pattern_candidates(graph),
+        *flex_cands,
+        *sdpa_cands,
+        *pattern_cands,
     ):
         candidates.setdefault(candidate.source_op_ids[-1], []).append(candidate)
     return {tail: tuple(values) for tail, values in candidates.items()}

@@ -27,6 +27,7 @@ from ..ir import (
     CanonicalProgram,
     Constant,
     IndexedLoad,
+    DataIndex,
     IterationDomain,
     KVCacheAccess,
     KVCacheLayout,
@@ -692,6 +693,208 @@ def _unwrap_gqa_head_view(value_id: str, graph: ComputeGraph) -> tuple[str, tupl
     return value_id, ()
 
 
+def _absorbed_kv_scatter(
+    candidate: RegionCandidate,
+    k_root: str,
+    v_root: str,
+    vlen_info: tuple[str, int] | None,
+    graph: ComputeGraph,
+) -> tuple[RegionCandidate, ...]:
+    """The StaticCache-absorbing variant of ``candidate``, if any. Callers
+    keep ``candidate`` too: the planner prefers the variant, which covers more
+    ops, and falls back to the read-only attention when a provider rejects it."""
+    absorbed = _try_absorb_static_cache_kv_scatter(candidate, k_root, v_root, vlen_info, graph)
+    return () if absorbed is candidate else (absorbed,)
+
+
+def _try_absorb_static_cache_kv_scatter(
+    candidate: RegionCandidate,
+    k_root: str,
+    v_root: str,
+    vlen_info: tuple[str, int] | None,
+    graph: ComputeGraph,
+) -> RegionCandidate:
+    """When a 1-token decode attention region (``SDPA``, ``flex``, or ``eager``)
+    reads ``k_root`` and ``v_root`` produced by ``StaticCache``'s in-place
+    ``index_put_`` scatters at ``write_pos``, and ``write_pos + 1 == valid_length``,
+    absorb both scatters into ``Attention`` as ``attention:new_k`` and
+    ``attention:new_v`` with a ``KVCacheAccess`` (leaving ``StaticCache``'s own
+    counter op to update ``cumulative_length``).
+
+    This eliminates 2 scatter phases + 1 grid barrier per layer AND exposes
+    ``new_k`` so ``prologue_candidates`` fuses RoPE and Q/K norms directly into
+    ``Attention``."""
+    if vlen_info is None or candidate.tensor_program is None:
+        return candidate
+    k_op = producer_of(k_root, graph)
+    v_op = producer_of(v_root, graph)
+    if (
+        k_op is None
+        or v_op is None
+        or k_op.id == v_op.id
+        or not k_op.effects.get("inplace_scatter")
+        or not v_op.effects.get("inplace_scatter")
+    ):
+        return candidate
+    k_prog, v_prog = k_op.tensor_program, v_op.tensor_program
+    if (
+        not isinstance(k_prog, TensorProgram)
+        or not isinstance(v_prog, TensorProgram)
+        or k_prog.family != "scatter"
+        or v_prog.family != "scatter"
+    ):
+        return candidate
+    # Neither scatter result may be a graph output or read outside this region.
+    region_ops = set(candidate.source_op_ids) | {k_op.id, v_op.id}
+    for res_id in (k_root, v_root):
+        if res_id in graph.outputs:
+            return candidate
+        if any(user not in region_ops for user in graph.values[res_id].users):
+            return candidate
+    k_cache_id = k_op.effects["mutated_operands"][0]
+    v_cache_id = v_op.effects["mutated_operands"][0]
+    if k_cache_id == v_cache_id:
+        return candidate
+    k_idx_load = next((ld for ld in k_prog.loads if ld.id.startswith("scatter:index")), None)
+    v_idx_load = next((ld for ld in v_prog.loads if ld.id.startswith("scatter:index")), None)
+    k_src_load = next((ld for ld in k_prog.loads if ld.id == "scatter:src"), None)
+    v_src_load = next((ld for ld in v_prog.loads if ld.id == "scatter:src"), None)
+    if None in (k_idx_load, v_idx_load, k_src_load, v_src_load):
+        return candidate
+    # Verify both scatters write at the exact slot ``valid_length - 1``.
+    k_pos = _unwrap_single_element_scalar_tensor(k_idx_load.value_id, graph)
+    v_pos = _unwrap_single_element_scalar_tensor(v_idx_load.value_id, graph)
+    vlen_unwrapped = _unwrap_single_element_scalar_tensor(vlen_info[0], graph)
+    if k_pos is None or v_pos is None or vlen_unwrapped is None or k_pos != v_pos:
+        return candidate
+    vlen_total_offset = vlen_unwrapped[1] + vlen_info[1]
+    if k_pos[0] != vlen_unwrapped[0] or k_pos[1] + 1 != vlen_total_offset:
+        return candidate
+    # Only zero-offset index tensors (``current_length == pos[0]``) map directly
+    # onto the split-decode body's ``current_length = valid_length[0]`` contract.
+    pos_tensor_id = k_pos[0]
+    if k_pos[1] != 0:
+        return candidate
+    pos_val = graph.values[pos_tensor_id]
+    k_cache = graph.values[k_cache_id]
+    v_cache = graph.values[v_cache_id]
+    new_k = graph.values[k_src_load.value_id]
+    new_v = graph.values[v_src_load.value_id]
+    if (
+        k_cache.shape is None
+        or k_cache.strides is None
+        or v_cache.shape != k_cache.shape
+        or v_cache.strides != k_cache.strides
+        or new_k.shape is None
+        or new_k.strides is None
+        or new_v.shape != new_k.shape
+        # The body reads each through its own binding: only the unit
+        # innermost stride (checked below) matters, so new V may be a permuted
+        # view whose size-1 axes have other strides than new K's.
+        or new_v.strides is None
+        or len(new_k.shape) != 4
+        or pos_val.shape is None
+        or pos_val.strides is None
+        or pos_val.dtype not in {"torch.int32", "torch.int64"}
+    ):
+        return candidate
+    prog = candidate.tensor_program
+    sem = candidate.semantics
+    assert isinstance(sem, Attention)
+    grouping = sem.grouping
+    batch_head = AxisAffine((AxisTerm("bh", divisor=grouping.query_heads),))
+    kv_head = AxisAffine((AxisTerm("bh", divisor=grouping.query_heads, modulus=grouping.group_size),))
+    k_load_orig = next(ld for ld in prog.loads if ld.id == "attention:k")
+    kv_bhsd = len(k_load_orig.axes) == 4 and k_load_orig.axes[2] == "k"
+    scatter_axes = k_prog.store.axes or ()
+    seq_dim = 2 if kv_bhsd else 1
+    if (
+        len(scatter_axes) != 4
+        or not isinstance(scatter_axes[seq_dim], DataIndex)
+        or new_k.shape[seq_dim] != 1
+        or new_k.shape[3] != grouping.head_dim
+        or new_k.strides[-1] != 1
+        or new_v.strides[-1] != 1
+    ):
+        return candidate
+    new_kv_axes = (batch_head, kv_head, 0, "d") if kv_bhsd else (batch_head, 0, kv_head, "d")
+    capacity = k_cache.shape[seq_dim]
+    new_loads = []
+    for ld in prog.loads:
+        if ld.id == "attention:k":
+            new_loads.append(replace(ld, value_id=k_cache_id, strides=k_cache.strides, source_shape=k_cache.shape))
+        elif ld.id == "attention:v":
+            new_loads.append(replace(ld, value_id=v_cache_id, strides=v_cache.strides, source_shape=v_cache.shape))
+        elif ld.id == "attention:valid_length":
+            continue
+        elif ld.id == "attention:mask":
+            continue
+        else:
+            new_loads.append(ld)
+    new_loads.extend(
+        (
+            IndexedLoad("attention:new_k", new_k.id, new_kv_axes, new_k.strides, new_k.dtype or "", new_k.shape),
+            IndexedLoad("attention:new_v", new_v.id, new_kv_axes, new_v.strides, new_v.dtype or "", new_v.shape),
+            IndexedLoad(
+                "attention:valid_length",
+                pos_tensor_id,
+                (0,) * len(pos_val.shape),
+                pos_val.strides,
+                pos_val.dtype,
+                pos_val.shape,
+            ),
+        )
+    )
+    state_access = KVCacheAccess(
+        key_cache_value_id=k_cache_id,
+        value_cache_value_id=v_cache_id,
+        valid_length_value_id=pos_tensor_id,
+        key_cache_load_id="attention:k",
+        value_cache_load_id="attention:v",
+        new_key_load_id="attention:new_k",
+        new_value_load_id="attention:new_v",
+        valid_length_load_id="attention:valid_length",
+        capacity=capacity,
+        query_length=1,
+        key_layout=KVCacheLayout(k_cache.shape, k_cache.strides, k_cache.dtype or ""),
+        value_layout=KVCacheLayout(v_cache.shape, v_cache.strides, v_cache.dtype or ""),
+        storage_identity=(k_cache_id, v_cache_id),
+    )
+    new_prog = replace(prog, loads=tuple(new_loads), state_accesses=(state_access,))
+    new_mask = Mask(
+        "stateful_causal",
+        causal_offset=0,
+        window_offsets=sem.mask.window_offsets,
+        valid_length_offset=0,
+    )
+    new_sem = replace(
+        sem,
+        k=next(ld for ld in new_loads if ld.id == "attention:k"),
+        v=next(ld for ld in new_loads if ld.id == "attention:v"),
+        mask=new_mask,
+        cache=CacheEffects(
+            "stateful",
+            reads=(k_cache_id, v_cache_id),
+            appends=(new_k.id, new_v.id),
+            updates=(k_cache_id, v_cache_id),
+        ),
+        kv_state=state_access,
+    )
+    merged_ops = ordered_operations(
+        tuple(graph.ops[oid] for oid in (*candidate.source_op_ids, k_op.id, v_op.id)),
+        graph,
+    )
+    return replace(
+        candidate,
+        id=f"{candidate.id}:static_cache",
+        source_op_ids=tuple(o.id for o in merged_ops),
+        external_inputs=tuple(dict.fromkeys(ld.value_id for ld in new_loads)),
+        tensor_program=new_prog,
+        semantics=new_sem,
+        cost_bytes=candidate.cost_bytes + 2 * grouping.batch * grouping.kv_heads * grouping.head_dim * 2,
+    )
+
+
 def sdpa_projection_program(
     sdpa_op: Op, result: Value, graph: ComputeGraph
 ) -> TensorProgram:
@@ -824,7 +1027,7 @@ def sdpa_candidates(graph: ComputeGraph) -> tuple[RegionCandidate, ...]:
         output_id = operation.results[0]
         boundary_output, out_views = _boundary_output_path(output_id, graph)
         ops = ordered_operations((*q_views, *k_views, *v_views, sdpa_op, operation), graph)
-        found.append(
+        cand = (
             RegionCandidate(
                 id=f"region:{operation.id.removeprefix('op:')}:sdpa_attention",
                 source_op_ids=tuple(o.id for o in ops),
@@ -847,6 +1050,11 @@ def sdpa_candidates(graph: ComputeGraph) -> tuple[RegionCandidate, ...]:
                 cost_bytes=0,
             )
         )
+        if q_len == 1 and vlen_info is not None:
+            found.extend(
+                _absorbed_kv_scatter(cand, k_load.value_id, v_load.value_id, vlen_info, graph)
+            )
+        found.append(cand)
     return tuple(found)
 
 
@@ -984,7 +1192,7 @@ def flex_candidates(graph: ComputeGraph) -> tuple[RegionCandidate, ...]:
             (*q_views, *k_views, *v_views, *_flex_mod_attributes(flex_op, graph), flex_op, operation),
             graph,
         )
-        found.append(
+        cand = (
             RegionCandidate(
                 id=f"region:{operation.id.removeprefix('op:')}:flex_attention",
                 source_op_ids=tuple(o.id for o in ops),
@@ -1008,6 +1216,18 @@ def flex_candidates(graph: ComputeGraph) -> tuple[RegionCandidate, ...]:
                 cost_bytes=0,
             )
         )
+        vlen_id = sem.get("valid_length")
+        if q_len == 1 and vlen_id is not None:
+            found.extend(
+                _absorbed_kv_scatter(
+                    cand,
+                    k_load.value_id,
+                    v_load.value_id,
+                    (vlen_id, int(sem.get("valid_length_offset") or 0)),
+                    graph,
+                )
+            )
+        found.append(cand)
     return tuple(found)
 
 
@@ -1220,9 +1440,11 @@ def _reduction_rows(
 
 
 def operand_coordinates(prologue: Prologue, b: int, head: int, d: int) -> dict[str, int]:
-    """Coordinates of the last stage at the operand element (b, 0, head, d)."""
+    """Coordinates of the last stage at operand element (b, 0, head, d) for
+    BSHD or (b, head, 0, d) for BHSD."""
+    coords = (b, head, 0, d) if len(prologue.operand.axes) == 4 and prologue.operand.axes[2] in {0, "s", "k"} else (b, 0, head, d)
     element = prologue.offset + sum(
-        value * stride for value, stride in zip((b, 0, head, d), prologue.operand.strides)
+        value * stride for value, stride in zip(coords, prologue.operand.strides)
     )
     program = prologue.stages[-1].program
     axes = dense_axes(program.store)
@@ -1441,7 +1663,9 @@ def _is_sum(combine: ScalarExpression) -> bool:
 
 
 def prologue_candidates(
-    graph: ComputeGraph, producers: tuple[RegionCandidate, ...]
+    graph: ComputeGraph,
+    producers: tuple[RegionCandidate, ...],
+    attention_bases: tuple[RegionCandidate, ...] = (),
 ) -> tuple[RegionCandidate, ...]:
     """Stateful decode attention that computes its query and new key from
     their producers instead of reading them: RoPE, and before it q/k norms
@@ -1463,11 +1687,24 @@ def prologue_candidates(
         owner = _storage(value.id, graph)
         if owner is not None and owner != value.id:
             views_of.setdefault(owner, []).append(value.id)
+    base_list: list[RegionCandidate] = [
+        cand
+        for operation in graph.ops.values()
+        if (cand := stateful_candidate(operation, graph)) is not None
+    ]
+    for cand in attention_bases:
+        prog = cand.tensor_program
+        if (
+            prog is not None
+            and prog.family == "attention"
+            and any(ld.id == "attention:valid_length" for ld in prog.loads)
+            and isinstance(cand.semantics, Attention)
+            and cand.semantics.q.source_shape is not None
+            and cand.semantics.q.source_shape[2 if (len(cand.semantics.q.axes) == 4 and cand.semantics.q.axes[2] == "s") else 1] == 1
+        ):
+            base_list.append(cand)
     candidates = []
-    for operation in graph.ops.values():
-        attention = stateful_candidate(operation, graph)
-        if attention is None:
-            continue
+    for attention in base_list:
         program = attention.tensor_program
         assert program is not None
         loads = list(program.loads)
@@ -1500,7 +1737,7 @@ def prologue_candidates(
                 for view in views_of.get(owner, ())
                 if graph.values[view].producer is not None
             }
-            members.add(operation.id)
+            members.update(attention.source_op_ids)
             # An absorbed result, and each of its views, is used only in the
             # region and is no graph output.
             leaking = {
@@ -1548,7 +1785,7 @@ def prologue_candidates(
         fused = replace(program, loads=tuple(loads))
         candidates.append(
             RegionCandidate(
-                id=f"region:{operation.id.removeprefix('op:')}:attention_prologue",
+                id=f"{attention.id}:attention_prologue",
                 source_op_ids=tuple(item.id for item in graph.ops.values() if item.id in members),
                 external_inputs=tuple(dict.fromkeys(load.value_id for load in fused.loads)),
                 live_outputs=attention.live_outputs,
@@ -1572,13 +1809,17 @@ def pattern_candidates(graph: ComputeGraph) -> tuple[RegionCandidate, ...]:
     candidates = []
     for operation in graph.ops.values():
         if matches_target(operation, "aten.bmm.default"):
-            candidate = _pattern_candidate(operation, graph)
-            if candidate is not None:
-                candidates.append(candidate)
+            found = _pattern_candidate(operation, graph)
+            if found is not None:
+                candidates.extend(found)
     return tuple(candidates)
 
 
-def _pattern_candidate(value_bmm: Op, graph: ComputeGraph) -> RegionCandidate | None:
+def _pattern_candidate(
+    value_bmm: Op, graph: ComputeGraph
+) -> tuple[RegionCandidate, ...] | None:
+    """The eager attention candidate at ``value_bmm``, preceded by its
+    StaticCache-absorbing variant when there is one."""
     value_program = value_bmm.tensor_program
     if not is_contraction(value_bmm) or not isinstance(value_program, TensorProgram):
         return None
@@ -1721,7 +1962,7 @@ def _pattern_candidate(value_bmm: Op, graph: ComputeGraph) -> RegionCandidate | 
             )
         )
     )
-    return RegionCandidate(
+    cand = RegionCandidate(
         id=f"region:{value_bmm.id.removeprefix('op:')}:attention",
         source_op_ids=tuple(operation.id for operation in operations),
         external_inputs=external_inputs,
@@ -1765,6 +2006,9 @@ def _pattern_candidate(value_bmm: Op, graph: ComputeGraph) -> RegionCandidate | 
         ),
         rejections=tuple(rejections),
     )
+    if q_len == 1 and vlen_info is not None and not rejections:
+        return (*_absorbed_kv_scatter(cand, k_root, v_root, vlen_info, graph), cand)
+    return (cand,)
 
 
 def _attention_head_axes(value: Any) -> tuple[int, ...]:

@@ -663,6 +663,19 @@ def f32_to_bits(value, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def bits_to_f32(bits, *, loc=None, ip=None):
+    """The Float32 whose IEEE-754 bits are Int32 ``bits`` (a bitcast, the
+    inverse of ``f32_to_bits``): split argmax parks 32-bit key halves in
+    Float32 phase scratch without changing a bit."""
+    from .platform import ir
+
+    value = llvm.bitcast(
+        ir.F32Type.get(), cutlass.Int32(bits).ir_value(loc=loc, ip=ip), loc=loc, ip=ip
+    )
+    return cutlass.Float32(value)
+
+
+@dsl_user_op
 def cp_async_shared(shared_address, global_address, size: int, source_bytes, *, loc=None, ip=None):
     """``cp.async`` of ``size`` bytes (4, 8 or 16) from a global ``address``
     (Int64) to a shared one (Int32), zero-filling past ``source_bytes``

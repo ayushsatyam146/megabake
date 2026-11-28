@@ -78,6 +78,8 @@ class GeneratedReductionBody:
     # Work-iterator stride between tiles (``GeneratedBody.work_step``).
     work_step: int = 1
     scratch_elements: int = 4
+    phase_floats: int = 0
+    phase_counters: int = 0
     work_iterator_dtype: str = "torch.int64"
     work_iterator_encoding: str = "one flat output index per CTA"
     scratch_encoding: str = "scratch[block, warp] holds one accumulator partial per warp"
@@ -294,10 +296,12 @@ def run(
     )
 
 
-def emit_reduction_body(program: TensorProgram, config: BodyConfig) -> GeneratedReductionBody:
+def emit_reduction_body(
+    program: TensorProgram, config: BodyConfig, *, workers: int | None = None
+) -> GeneratedReductionBody:
     _validate_reduction_body(program, config)
     if _ordered_reduction_operator(program.combine) == "argmax":
-        return _emit_argmax_reduction_body(program, config)
+        return _emit_argmax_reduction_body(program, config, workers=workers)
 
     threads = config.participants.participating_threads
     warps = threads // 32
@@ -419,7 +423,7 @@ _ARGMAX_INDEX_MASK = 0xFFFFFFFF
 
 
 def _emit_argmax_reduction_body(
-    program: TensorProgram, config: BodyConfig
+    program: TensorProgram, config: BodyConfig, *, workers: int | None = None
 ) -> GeneratedReductionBody:
     """One output row per CTA, matching ``torch.argmax``: a NaN beats every
     number, equal values (+0.0 and -0.0 included) keep the lowest index.
@@ -459,11 +463,114 @@ def _emit_argmax_reduction_body(
         ),
         "torch.float32",
     )
+    output_count = 1
+    for size in program.store.shape:
+        output_count *= size
+    splits = 1
+    if workers is not None and reduction_domain.size >= 4096 and output_count < workers:
+        splits = min(workers // output_count, -(-reduction_domain.size // 256))
+    chunk_size = -(-reduction_domain.size // splits)
     coordinate_lines = _coordinate_lines(program.store.shape, program.store.strides, "output_index")
     output_coordinates = ", ".join(axis_coordinates[domain.axis] for domain in output_domains)
     binding_type = ", ".join("cute.Tensor" for _ in range(len(input_value_ids) + 1))
     output_type = _cutlass_type(program.store.dtype)
     mask = _ARGMAX_INDEX_MASK
+    if splits > 1:
+        unroll = ", unroll_full=True" if -(-chunk_size // threads) <= _UNROLL_ITERATIONS else ""
+        source = f"""import cutlass
+import cutlass.cute as cute
+from megabake.runtime import bits_to_f32, f32_to_bits
+
+
+@cute.kernel
+def run(
+    work_iterator: cute.Tensor,
+    tensor_bindings: tuple[{binding_type}],
+    scratch: cute.Tensor,
+    epilogue,
+):
+    block, _, _ = cute.arch.block_idx()
+    thread, _, _ = cute.arch.thread_idx()
+    workers, _, _ = cute.arch.grid_dim()
+    floats, counters, float_base, counter_base = epilogue
+    warp = thread // 32
+    lane = thread % 32
+    output = tensor_bindings[{len(input_value_ids)}]
+    output_count = cute.size(output)
+    for tile in cutlass.range(block, cute.size(work_iterator), workers):
+        item = cutlass.Int32(work_iterator[tile])
+        output_index = item // {splits}
+        split = item % {splits}
+        if output_index < output_count:
+{coordinate_lines}            start = split * {chunk_size}
+            stop = start + {chunk_size}
+            if stop > {reduction_domain.size}:
+                stop = cutlass.Int32({reduction_domain.size})
+            best = cutlass.Int64({-(2**63)})
+            for step_idx in cutlass.range(thread, {chunk_size}, {threads}{unroll}):
+                reduction_index = start + step_idx
+                if reduction_index < stop:
+                    {reduction_coordinate} = reduction_index
+                    bits = f32_to_bits({value.code})
+                    if (bits & cutlass.Int32(0x7FFFFFFF)) > cutlass.Int32(0x7F800000):
+                        bits = cutlass.Int32(0x7FC00000)
+                    if bits == cutlass.Int32({-(2**31)}):
+                        bits = cutlass.Int32(0)
+                    if bits < cutlass.Int32(0):
+                        bits = bits ^ cutlass.Int32(0x7FFFFFFF)
+                    key = (cutlass.Int64(bits) << 32) | (cutlass.Int64({mask}) - cutlass.Int64(reduction_index))
+                    if key > best:
+                        best = key
+            best = cute.arch.warp_reduction_max(best)
+            if lane == 0:
+                scratch[block, warp] = best
+            cute.arch.sync_threads()
+            if thread == 0:
+                cta_best = scratch[block, 0]
+                for warp_index in cutlass.range_constexpr(1, {warps}):
+                    partial = scratch[block, warp_index]
+                    if partial > cta_best:
+                        cta_best = partial
+                slot = float_base + (output_index * {splits} + split) * 2
+                low_i32 = (cta_best & cutlass.Int64(0xFFFFFFFF)).to(cutlass.Int32)
+                high_i32 = (cta_best >> 32).to(cutlass.Int32)
+                cute.arch.store(floats.iterator + slot, bits_to_f32(low_i32), cop="cg")
+                cute.arch.store(floats.iterator + slot + 1, bits_to_f32(high_i32), cop="cg")
+                cute.arch.fence_acq_rel_gpu()
+                arrived = cute.arch.atomic_add(
+                    counters.iterator + counter_base + output_index,
+                    cutlass.Int32(1),
+                    sem="acq_rel",
+                    scope="gpu",
+                )
+                if arrived == cutlass.Int32({splits - 1}):
+                    cute.arch.fence_acq_rel_gpu()
+                    first_slot = float_base + output_index * {splits * 2}
+                    row_best = cutlass.Int64({-(2**63)})
+                    for s in cutlass.range({splits}):
+                        lo = f32_to_bits(cute.arch.load(floats.iterator + first_slot + s * 2, cutlass.Float32, cop="cg")).to(cutlass.Int64) & cutlass.Int64(0xFFFFFFFF)
+                        hi = f32_to_bits(cute.arch.load(floats.iterator + first_slot + s * 2 + 1, cutlass.Float32, cop="cg")).to(cutlass.Int64)
+                        cand = (hi << 32) | lo
+                        if cand > row_best:
+                            row_best = cand
+                    output[{output_coordinates}] = (cutlass.Int64({mask}) - (row_best & cutlass.Int64({mask}))).to({output_type})
+                    cute.arch.atomic_exch(
+                        counters.iterator + counter_base + output_index,
+                        cutlass.Int32(0),
+                        sem="relaxed",
+                        scope="gpu",
+                    )
+            cute.arch.sync_threads()
+"""
+        return GeneratedReductionBody(
+            source=source,
+            threads_per_cta=threads,
+            reduction_tile=threads,
+            tile_count=output_count * splits,
+            scratch_elements=warps,
+            phase_floats=output_count * splits * 2,
+            phase_counters=output_count,
+        )
     source = f"""import cutlass
 import cutlass.cute as cute
 from megabake.runtime import f32_to_bits
@@ -512,9 +619,6 @@ def run(
                 output[{output_coordinates}] = (cutlass.Int64({mask}) - (best & cutlass.Int64({mask}))).to({output_type})
             cute.arch.sync_threads()
 """
-    output_count = 1
-    for size in program.store.shape:
-        output_count *= size
     return GeneratedReductionBody(
         source=source,
         threads_per_cta=threads,
@@ -1511,11 +1615,11 @@ class GenericBodyProvider:
         defer_length_publish: bool = False,
         workers: int | None = None,
     ) -> GeneratedMapBody | GeneratedReductionBody | GeneratedContractionBody:
-        del defer_length_publish, workers
+        del defer_length_publish
         if program.family in {"elementwise", "copy", "gather", "concat", "scatter"}:
             return emit_map_body(program, config)
         if program.family == "reduction":
-            return emit_reduction_body(program, config)
+            return emit_reduction_body(program, config, workers=workers)
         if program.family == "contraction":
             return emit_contraction_body(program, config)
         raise UnsupportedMapBody(f"no generic body emits {program.family} programs")

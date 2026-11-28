@@ -867,6 +867,8 @@ def _emit_table_module(
     for phase in plan.phases:
         if not selected[phase.region_id].program.state_accesses:
             continue
+        if selected[phase.region_id].program.source_target != "megabake.kv_attention":
+            continue
         closing = next(
             (
                 position
@@ -2066,6 +2068,7 @@ from megabake.runtime import (
     counting_grid_barrier,
     counting_grid_wait,
     cp_async_shared,
+    bits_to_f32,
     f32_to_bits,
     ldmatrix_x4,
     mma_bf16_16816,

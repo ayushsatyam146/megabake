@@ -1,24 +1,22 @@
 """Time a Hugging Face causal LM under torch.compile: Inductor against MegaBake.
 
-Both variants compile the same checkpoint with the same flags, and both replay
-CUDA graphs:
+Both backends compile the same unmodified Hugging Face model, cache and
+calling loop, and both replay CUDA graphs through PyTorch's ``cudagraph_trees``:
 
-- prefill (``--prompt-tokens``): the model itself. ``inductor`` is
-  ``torch.compile`` with max-autotune, CUDA graphs and PDL; ``megabake`` is
-  ``torch.compile(model, backend=megabake)``, replayed through ``megabake.graphed``.
+- prefill (``--prompt-tokens``): ``AutoModelForCausalLM`` compiled directly,
+  ``inductor`` with max-autotune, CUDA graphs and PDL, ``megabake`` as one
+  phase megakernel.
 - decode: one token per call, with ``--contexts`` tokens already in the cache.
-  ``inductor`` is the model with its own attention and a Hugging Face
-  ``StaticCache``, compiled the same way. ``megabake``
-  compiles the same model through ``decode_module`` (attention declared as
-  MegaBake ops over explicit KV tensors), because MegaBake does not compile
-  Hugging Face's cache object. Cache contents stay zero: decode time does not
-  depend on them.
+  Both backends compile the model with a Hugging Face ``StaticCache`` and the
+  attention ``--hf-attention`` names (``sdpa``, ``eager``, ``flex_attention``).
+  ``--argmax`` puts greedy token selection inside the compiled graph. Cache
+  contents stay zero: decode time does not depend on them.
 
 Per variant: ``setup_s`` (load, compile, capture and first call), the median
-synchronized call, the mean pipelined call (back to back, one sync), and the
-kernel count and kernel time of one call. A variant that fails is recorded
-with its error. Pass several ``--model``s for one report each under
-``--out/<org>--<name>``.
+synchronized call, the mean pipelined call (back to back, one sync), its share
+of the HBM speed-of-light floor (``pct_sol_pipelined``), and the kernel count
+and kernel time of one call. A variant that fails is recorded with its error.
+Pass several ``--model``s for one report each under ``--out/<org>--<name>``.
 
     .venv/bin/python benchmarks/full_model.py
     .venv/bin/python benchmarks/full_model.py --model Qwen/Qwen2-0.5B --modes decode --contexts 16 4096
@@ -45,16 +43,10 @@ if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from benchmarks.measure import kernel_trace
-from benchmarks.stateful_models import StatefulCausalLM, layer_types, text_config
-from megabake import graphed, make_backend
-from megabake.fx_handler.hf_attention import (
-    ATTENTION_IMPLEMENTATION,
-    DecodeStep,
-    mixer_of,
-    register_transformers_attention,
-)
+from benchmarks.stateful_models import layer_types, text_config
+from megabake import make_backend
 from megabake.machine import cached_machine_model
-from tests.fixtures import SMOLLM_MODEL_NAME, SMOLLM_REVISION, StatefulSmolLM
+from tests.fixtures import SMOLLM_MODEL_NAME, SMOLLM_REVISION
 
 
 class _ArgmaxWrapper(torch.nn.Module):
@@ -110,13 +102,10 @@ PROMPT = [1, 504, 3458, 314]
 VARIANTS = ("inductor", "megabake")
 
 
-def _load(name: str, revision: str | None, attention: str = "eager", config=None) -> torch.nn.Module:
-    """``attention="megabake"`` declares attention to MegaBake through the
-    transformers attention interface instead of leaving it to pattern matching."""
+def _load(name: str, revision: str | None, attention: str | None = None, config=None) -> torch.nn.Module:
+    """``attention`` is the Hugging Face ``attn_implementation`` (None: its default)."""
     from transformers import AutoModelForCausalLM
 
-    if attention == ATTENTION_IMPLEMENTATION:
-        register_transformers_attention()
     # Checkpoints that ship their own modeling code run it only on request:
     # MEGABAKE_TRUST_REMOTE_CODE=1, with a pinned --revision of code you read.
     trust = os.environ.get("MEGABAKE_TRUST_REMOTE_CODE") == "1"
@@ -125,7 +114,7 @@ def _load(name: str, revision: str | None, attention: str = "eager", config=None
     model = AutoModelForCausalLM.from_pretrained(
         name,
         revision=revision,
-        attn_implementation=attention,
+        **({"attn_implementation": attention} if attention is not None else {}),
         dtype=torch.bfloat16,
         trust_remote_code=trust,
         **({"config": config} if config is not None else {}),
@@ -135,70 +124,25 @@ def _load(name: str, revision: str | None, attention: str = "eager", config=None
     return model.to("cuda").eval()
 
 
-def decode_module(model, capacity: int, batch: int = 1) -> tuple[torch.nn.Module, list]:
-    """The one-token decode wrapper and the shapes and dtypes of its state tensors.
-
-    With ``batch`` > 1 every per-sequence state tensor (KV caches, conv and
-    recurrent state) gets that leading dimension; the int32 valid lengths stay
-    ``[1]``, shared by the batch, since every sequence decodes in lockstep.
-    """
-    stateful, state_shapes = _decode_module(model, capacity)
-    if batch == 1:
-        return stateful, state_shapes
-    return stateful, [
-        [((batch, *shape[1:]) if len(shape) > 1 else shape, dtype) for shape, dtype in layer]
-        for layer in state_shapes
-    ]
-
-
-def _decode_module(model, capacity: int) -> tuple[torch.nn.Module, list]:
-    if model.config.model_type == "llama":
-        # Keep the hand-written Llama wrapper the tests and published numbers use.
-        config = model.config
-        layers = config.num_hidden_layers
-        shape = (
-            1,
-            capacity,
-            config.num_key_value_heads,
-            config.hidden_size // config.num_attention_heads,
-        )
-        state_shapes = [[(shape, torch.bfloat16)]] * 2 * layers + [[((1,), torch.int32)]] * layers
-        return StatefulSmolLM(model).eval(), state_shapes
-    mixers = [module for module in model.modules() if mixer_of(module) is not None]
-    if mixers and len(mixers) == model.config.get_text_config(decoder=True).num_hidden_layers:
-        # Every layer's token mixer has a declaration (Mamba2, ComplexKDA and
-        # its hybrid attention): ``megabake::linear_attention`` and
-        # ``megabake::kv_attention`` over DecodeStep's explicit state.
-        step = DecodeStep(model, capacity).eval()
-        return step, step.state_shapes()
-    if set(layer_types(model)) <= {"full_attention", "sliding_attention"}:
-        # Any Hugging Face attention model: declared attention over explicit KV state.
-        step = DecodeStep(model, capacity).eval()
-        return step, step.state_shapes()
-    # Hybrid token mixers (linear attention) are not declared ops yet.
-    stateful = StatefulCausalLM(model).eval()
-    return stateful, stateful.state_shapes(capacity)
-
-
-def _megabake(mode: str, out: Path, *, cudagraphs: bool = False):
+def _megabake(mode: str, out: Path):
     return make_backend(
         mode=mode,
         compile_kernel=True,
         cache=False,
         dump_dir=out / "dumps" / mode,
         scheduler="phase",
-        cudagraphs=cudagraphs,
+        cudagraphs=True,
     )
 
 
-def _compile(module, backend: str, args, *, cudagraphs: bool = False) -> object:
+def _compile(module, backend: str, args) -> object:
     if backend == "inductor":
         # mode="max-autotune" plus PDL; compile takes mode or options, not both.
         options = {**torch._inductor.list_mode_options("max-autotune"), "triton.enable_pdl": True}
         return torch.compile(module, options=options, fullgraph=True, dynamic=False)
     return torch.compile(
         module,
-        backend=_megabake(args.mode, args.out, cudagraphs=cudagraphs),
+        backend=_megabake(args.mode, args.out),
         fullgraph=True,
         dynamic=False,
     )
@@ -263,14 +207,11 @@ def bench_prefill(name: str, revision: str | None, args) -> dict:
     prompt = (PROMPT * -(-args.prompt_tokens // len(PROMPT)))[: args.prompt_tokens]
     ids = torch.tensor([prompt], device="cuda")
     mask = torch.ones_like(ids)
-    model = _load(name, revision, args.attention)
+    model = _load(name, revision, args.hf_attention or "eager")
 
     def build(backend):
-        use_trees = backend == "megabake" and args.cudagraph_mode == "trees"
-        compiled = _compile(model, backend, args, cudagraphs=use_trees)
-        call = lambda tokens, attention_mask: compiled(tokens, attention_mask=attention_mask)  # noqa: E731
-        # Both Inductor and MegaBake (with cudagraph_trees) replay CUDA graphs natively.
-        return call if (backend == "inductor" or use_trees) else graphed(call, ids, mask)
+        compiled = _compile(model, backend, args)
+        return lambda tokens, attention_mask: compiled(tokens, attention_mask=attention_mask)
 
     with torch.no_grad():
         results = {
@@ -280,7 +221,7 @@ def bench_prefill(name: str, revision: str | None, args) -> dict:
     return {"prompt_tokens": len(prompt), **results}
 
 
-def _unmodified_static_cache_decode(
+def _static_cache_decode(
     name: str, revision: str | None, capacity: int, context: int, backend_name: str, args
 ):
     """Compile the unmodified Hugging Face model + ``StaticCache`` with either
@@ -329,34 +270,8 @@ def _unmodified_static_cache_decode(
         # Linear-attention layers (Qwen3.5) keep fixed-size state and no counter.
         if hasattr(layer, "cumulative_length"):
             layer.cumulative_length.fill_(context)
-    if backend_name == "inductor":
-        compiled = _compile(target_mod, "inductor", args)
-    else:
-        # The same MegaBake backend (mode, dumps, scheduler, CUDA-graph runner)
-        # as the rewritten-decode path, so only the input program differs.
-        compiled = _compile(
-            target_mod, "megabake", args, cudagraphs=args.cudagraph_mode == "trees"
-        )
+    compiled = _compile(target_mod, backend_name, args)
     return lambda token, position: step(compiled, token, position)
-
-
-def _megabake_decode(name: str, revision: str | None, capacity: int, context: int, token, args):
-    if args.unmodified_decode:
-        return _unmodified_static_cache_decode(name, revision, capacity, context, "megabake", args)
-    loaded = _load(name, revision, args.attention)
-    stateful, shapes = decode_module(loaded, capacity, args.batch)
-    if args.argmax:
-        stateful = _ArgmaxWrapper(stateful).eval()
-    state = [torch.zeros(shape, dtype=dtype, device="cuda") for layer in shapes for shape, dtype in layer]
-    for tensor in state:
-        if tensor.dtype == torch.int32 and tensor.numel() == 1:
-            tensor.fill_(context)  # the per-layer valid length: start at the context
-    use_trees = args.cudagraph_mode == "trees"
-    compiled = _compile(stateful, "megabake", args, cudagraphs=use_trees)
-    if use_trees:
-        return lambda token, position: compiled(token, position, *state)
-    function = graphed(compiled, token, torch.tensor([[context]], device="cuda"), *state)
-    return lambda token, position: function(token, position, *state)
 
 
 def bench_decode(name: str, revision: str | None, context: int, args) -> dict:
@@ -373,10 +288,8 @@ def bench_decode(name: str, revision: str | None, context: int, args) -> dict:
     del ref_model
     torch.cuda.empty_cache()
     builds = {
-        "inductor": lambda: _unmodified_static_cache_decode(
-            name, revision, capacity, context, "inductor", args
-        ),
-        "megabake": lambda: _megabake_decode(name, revision, capacity, context, token, args),
+        backend: (lambda b=backend: _static_cache_decode(name, revision, capacity, context, b, args))
+        for backend in args.variants
     }
     with torch.no_grad():
         results = {
@@ -391,7 +304,7 @@ def bench_decode(name: str, revision: str | None, context: int, args) -> dict:
                 100.0 * sol["sol_floor_us"] / backend_res["pipelined_call_us"], 2
             )
     attention = getattr(args, "hf_attention_used", None)
-    return {"capacity": capacity, "batch": args.batch, "argmax": args.argmax, **sol, "inductor_attention": attention, **results}
+    return {"capacity": capacity, "batch": args.batch, "argmax": args.argmax, **sol, "attention_used": attention, **results}
 
 
 def _bench_model(name: str, revision: str | None, args: argparse.Namespace) -> None:
@@ -399,10 +312,7 @@ def _bench_model(name: str, revision: str | None, args: argparse.Namespace) -> N
     print(f"== {name}@{revision or 'main'} -> {args.out}", flush=True)
     report: dict[str, object] = {
         "model": f"{name}@{revision or 'main'}",
-        "attention": args.attention,
         "hf_attention": args.hf_attention,
-        "cudagraph_mode": args.cudagraph_mode,
-        "unmodified_decode": args.unmodified_decode,
         "gpu": torch.cuda.get_device_name(),
         "samples": args.samples,
         "warmup": args.warmup,
@@ -422,15 +332,10 @@ def main() -> None:
         "--revision", help=f"checkpoint revision (default: pinned for {SMOLLM_MODEL_NAME}, else main)"
     )
     parser.add_argument(
-        "--attention",
-        choices=("eager", ATTENTION_IMPLEMENTATION),
-        default="eager",
-        help="attention of the prefill model (both backends) and of MegaBake's decode load",
-    )
-    parser.add_argument(
         "--hf-attention",
         default=None,
-        help="attention of the Inductor decode model (default: Hugging Face's choice; sdpa, eager, flex_attention, ...)",
+        help="Hugging Face attention of both backends' model (decode default: Hugging Face's choice; "
+        "prefill default: eager; sdpa, eager, flex_attention, ...)",
     )
     parser.add_argument("--modes", nargs="+", choices=("prefill", "decode"), default=["prefill", "decode"])
     parser.add_argument("--variants", nargs="+", choices=VARIANTS, default=list(VARIANTS))
@@ -439,21 +344,6 @@ def main() -> None:
     parser.add_argument("--prompt-tokens", type=int, default=len(PROMPT), help="prefill prompt length")
     parser.add_argument("--contexts", type=int, nargs="+", default=[0], help="decode: tokens already cached")
     parser.add_argument("--batch", type=int, default=1, help="decode batch size (sequences in lockstep)")
-    parser.add_argument(
-        "--cudagraph-mode",
-        choices=("trees", "graphed"),
-        default="trees",
-        help=(
-            "CUDA-graph runner for MegaBake: PyTorch cudagraph_trees ('trees') "
-            "or legacy graphed()"
-        ),
-    )
-    parser.add_argument(
-        "--unmodified-decode",
-        action="store_true",
-        help="compile the unmodified Hugging Face model + StaticCache under backend='megabake' "
-        "(exact same graph and cache as Inductor)",
-    )
     parser.add_argument(
         "--argmax",
         action="store_true",

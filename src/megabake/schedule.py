@@ -325,7 +325,7 @@ def make_phase_schedule(
             )
 
     order, barrier_after = _level_order(
-        _topological_order(selection.selections, dependencies), dependencies
+        _topological_order(selection.selections, dependencies), dependencies, selected_by_region
     )
     recompute: frozenset[str] = frozenset()
     if fold_small_intervals:
@@ -751,12 +751,18 @@ def counted_attention_producer(producer) -> bool:
         producer.body.name == "attention_stateful_decode_rows"
         and bool(producer.program.state_accesses)
     ) or (producer.body.name == "attention_decode_rows" and "attention:valid_length" in loads)
+    contiguous_rows = (
+        len(shape) == 3
+        and len(store.strides) == 3
+        and store.strides[0] == shape[1] * shape[2]
+        and store.strides[2] == 1
+        and (shape[1] == 1 or store.strides[1] == shape[2])
+    )
     return (
         producer.body.provider == "attention"
         and is_split_decode
-        and len(shape) == 3
+        and contiguous_rows
         and split_decode_head_dim(shape[-1])
-        and tuple(store.strides) == (shape[1] * shape[2], shape[2], 1)
     )
 
 
@@ -1637,7 +1643,9 @@ def _dependency_plan(
 
 
 def _level_order(
-    order: tuple[str, ...], dependencies: DependencyPlan
+    order: tuple[str, ...],
+    dependencies: DependencyPlan,
+    selected_by_region: Mapping[str, SelectedBody] | None = None,
 ) -> tuple[tuple[str, ...], tuple[bool, ...]]:
     """Group regions by dependency level and place one grid barrier per level.
 
@@ -1649,13 +1657,32 @@ def _level_order(
     """
     position = {region_id: index for index, region_id in enumerate(order)}
     prerequisites: dict[str, set[str]] = {region_id: set() for region_id in order}
+    consumers: dict[str, set[str]] = {region_id: set() for region_id in order}
     for dependency in dependencies.dependencies:
         prerequisites[dependency.consumer_region_id].add(dependency.producer_region_id)
+        consumers[dependency.producer_region_id].add(dependency.consumer_region_id)
     level: dict[str, int] = {}
     for region_id in order:
         level[region_id] = 1 + max(
             (level[producer] for producer in prerequisites[region_id]), default=-1
         )
+    if selected_by_region is not None and level:
+        # In-place state writes nothing depends on (StaticCache's per-layer
+        # ``copy_`` of cumulative_length) would otherwise land at
+        # level(attention) + 1 beside o_proj and keep o_proj from counting on
+        # the attention's heads. Moving a region nothing depends on to the
+        # last level is always legal and adds no barrier.
+        max_level = max(level.values())
+        for region_id in order:
+            if consumers[region_id]:
+                continue
+            selected = selected_by_region.get(region_id)
+            if (
+                selected is not None
+                and not selected.program.store.owns_storage
+                and selected.program.family == "elementwise"
+            ):
+                level[region_id] = max(level[region_id], max_level)
     leveled = tuple(sorted(order, key=lambda region_id: (level[region_id], position[region_id])))
     barrier_after = tuple(
         index + 1 < len(leveled) and level[leveled[index]] != level[leveled[index + 1]]

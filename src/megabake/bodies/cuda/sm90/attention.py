@@ -279,8 +279,18 @@ class AttentionBodyProvider:
         if attention.softcap and mask.kind != "stateful_causal":
             # Only the split-context decode body applies them (gated above).
             return reject("soft caps are declared for stateful decode only")
+        if (
+            stateful
+            and program.source_target != "megabake.kv_attention"
+            and not (policy.table_launch and split_decode_head_dim(head_dim))
+        ):
+            # Absorbed StaticCache scatters (ops.attention): Hugging Face's own
+            # op advances the length, and only the split-context body reads
+            # BHSD caches and leaves the length tensor alone.
+            return reject("absorbed StaticCache attention needs the split-context decode body")
+        can_split_decode = stateful or (query_length == 1 and "attention:valid_length" in loads)
         if attention.prologues and not (
-            stateful and policy.table_launch and split_decode_head_dim(head_dim)
+            can_split_decode and policy.table_launch and split_decode_head_dim(head_dim)
         ):
             # Only the table launch's split-context decode body computes them.
             return reject("query and key prologues need the split-context decode body")
@@ -706,7 +716,15 @@ def emit_attention_body(
                 "stateful attention scratch must hold one score row per warp"
             )
         prologues = attention.prologues
-        if defer_length_publish and workers is not None and split_decode_head_dim(head_dim):
+        # Absorbed StaticCache scatters: the valid length is the write position,
+        # which Hugging Face's own op advances, so no body may publish it.
+        is_absorbed_static_cache = program.source_target != "megabake.kv_attention"
+        split_decode = workers is not None and split_decode_head_dim(head_dim)
+        if is_absorbed_static_cache and not split_decode:
+            raise UnsupportedAttentionBody(
+                "absorbed StaticCache attention needs the split-context decode body"
+            )
+        if (defer_length_publish or is_absorbed_static_cache) and split_decode:
             return _split_decode_attention_body(
                 program, loads, batch, query_heads // group_size, group_size, head_dim,
                 kv_length, scale, threads, workers, config.scratch.size_bytes,
@@ -1054,10 +1072,17 @@ class _PrologueEmitter:
     def operand(
         self, b: str, head: str, d: str, lines: list[str], indent: str
     ) -> dict[str, str]:
-        """Coordinates of the last stage at operand element (b, 0, head, d)."""
+        """Coordinates of the last stage at operand element (b, 0, head, d) for
+        BSHD or (b, head, 0, d) for BHSD."""
+        op_axes = self.prologue.operand.axes
+        coords = (
+            (b, head, "0", d)
+            if len(op_axes) == 4 and op_axes[2] in {0, "s", "k"}
+            else (b, "0", head, d)
+        )
         terms = [
             f"({value}) * {stride}"
-            for value, stride in zip((b, "0", head, d), self.prologue.operand.strides)
+            for value, stride in zip(coords, self.prologue.operand.strides)
             if stride and value != "0"
         ]
         element = self.fresh()
@@ -2014,14 +2039,14 @@ def _decode_variant(
         if "attention:new_k" in prologues
         else "cutlass.Float32(0.0)"
         if not stateful
-        else f"tensor_bindings[{new_k_index}][(b, 0, kv_head, None)].load().to(cutlass.Float32)"
+        else f"{kv_row_slice(new_k_index, 'b', '0', 'kv_head')}.load().to(cutlass.Float32)"
     )
     new_key_value = (
         f"scratch[{layout.key_row} + d].to(cutlass.BFloat16)"
         if "attention:new_k" in prologues
         else "cutlass.BFloat16(0.0)"
         if not stateful
-        else f"tensor_bindings[{new_k_index}][b, 0, kv_head, d]"
+        else kv_elem(new_k_index, "b", "0", "kv_head", "d")
     )
 
     # One query row stays in registers across the key loop; a group's rows
@@ -2392,7 +2417,7 @@ def _decode_variant(
             (
                 "                if stop == keys:\n"
                 f"                    value = value + scratch[{layout.scores} + value_head * {capacity} + current_length - start] * "
-                f"tensor_bindings[{new_v_index}][b, 0, kv_head, value_dim].to(cutlass.Float32)\n"
+                f"{kv_elem(new_v_index, 'b', '0', 'kv_head', 'value_dim')}.to(cutlass.Float32)\n"
             )
             if stateful
             else ""
@@ -2494,9 +2519,9 @@ def _decode_variant(
         new_value = "\n".join(
             f"                    probability = {score_load(g, 'current_length')}\n"
             + lines(
-                "value_{g}_{j} = value_{g}_{j} + probability * tensor_bindings["
-                + str(new_v_index)
-                + "][b, 0, kv_head, {d}].to(cutlass.Float32)",
+                "value_{g}_{j} = value_{g}_{j} + probability * "
+                + kv_elem(new_v_index, "b", "0", "kv_head", "{d}")
+                + ".to(cutlass.Float32)",
                 "                    ",
                 g=g,
             )
@@ -2829,19 +2854,19 @@ def _decode_variant(
                                 scope="gpu",
                             )
                 cute.arch.sync_threads()
-{stamp(8)}{publish}{_append_kv_tail(tiles, head_dim, k_index, v_index, new_v_index, new_key_value) if stateful else "            cute.arch.sync_threads()\n"}
+{stamp(8)}{publish}{_append_kv_tail(tiles, head_dim, kv_elem(k_index, 'b', 'current_length', 'kv_head', 'd'), kv_elem(v_index, 'b', 'current_length', 'kv_head', 'd'), kv_elem(new_v_index, 'b', '0', 'kv_head', 'd'), new_key_value) if stateful else "            cute.arch.sync_threads()\n"}
 {stamp(9)}'''
     return _DecodeVariant(block, rows * chunks, floats, rows * 2, staged)
 
 
 def _append_kv_tail(
-    tiles: int, head_dim: int, k_index: int, v_index: int, new_v_index: int, new_key_value: str
+    tiles: int, head_dim: int, k_dst: str, v_dst: str, new_v_src: str, new_key_value: str
 ) -> str:
     return (
         "            if chunk == 0 and row % " + str(tiles) + " == 0:\n"
         "                if warp == 0:\n"
         f"                    for d in cutlass.range(lane, {head_dim}, 32):\n"
-        f"                        tensor_bindings[{k_index}][b, current_length, kv_head, d] = {new_key_value}\n"
-        f"                        tensor_bindings[{v_index}][b, current_length, kv_head, d] = tensor_bindings[{new_v_index}][b, 0, kv_head, d]\n"
+        f"                        {k_dst} = {new_key_value}\n"
+        f"                        {v_dst} = {new_v_src}\n"
         "            cute.arch.sync_threads()\n"
     )
