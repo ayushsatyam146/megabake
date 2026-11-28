@@ -1278,6 +1278,143 @@ def _sdpa_canonical_program(
     )
 
 
+def _flex_attention_canonical_program(
+    node: torch.fx.Node, op: Op, graph: ComputeGraph
+) -> CanonicalProgram:
+    """Lower ``torch.ops.higher_order.flex_attention(q, k, v, score_mod,
+    block_mask, scale, kernel_options, score_mod_other_buffers,
+    mask_mod_other_buffers)`` into a ``CanonicalProgram(family='flex_attention')``
+    whose ``getitem(..., 0)`` projection becomes an ``Attention`` region
+    (ops.attention.flex_candidates).
+
+    That region is causal attention with an optional soft cap, so the call
+    lowers only when its mods are exactly that: ``mask_mod`` is ``q_idx >=
+    kv_idx``, ``score_mod`` the identity or ``cap * tanh(score / cap)``, and
+    neither reads tensors. Hugging Face's StaticCache decode mask offsets the
+    query by the cache position (a tensor the mask reads), which the region
+    does not model; such calls stay unlowered rather than mask wrongly."""
+    if len(node.args) < 5:
+        raise UnsupportedLowering("flex_attention expects q, k, v, score_mod, and block_mask")
+    query = _node_value(node.args[0], graph)
+    key = _node_value(node.args[1], graph)
+    value = _node_value(node.args[2], graph)
+    score_mod_node = node.args[3]
+    block_mask = node.args[4]
+    scale = node.args[5] if len(node.args) > 5 else node.kwargs.get("scale")
+    if scale is not None and not isinstance(scale, (int, float)):
+        raise UnsupportedLowering("flex_attention scale must be static")
+    score_buffers = (
+        node.args[7] if len(node.args) > 7 else node.kwargs.get("score_mod_other_buffers", ())
+    )
+    mask_buffers = (
+        node.args[8] if len(node.args) > 8 else node.kwargs.get("mask_mod_other_buffers", ())
+    )
+    if score_buffers or mask_buffers:
+        raise UnsupportedLowering("flex_attention mods that read tensors are not modeled")
+    # BlockMask.as_tuple(): (Q_LEN, KV_LEN, kv_num_blocks, kv_indices, ...,
+    # Q_BLOCK_SIZE, KV_BLOCK_SIZE, mask_mod).
+    if (
+        not isinstance(block_mask, (tuple, list))
+        or len(block_mask) < 6
+        or not isinstance(block_mask[2], torch.fx.Node)
+        or not isinstance(block_mask[-2], int)
+    ):
+        raise UnsupportedLowering("flex_attention block mask has an unknown layout")
+    if not _flex_mask_mod_is_causal(_flex_submodule(block_mask[-1], graph)):
+        raise UnsupportedLowering("flex_attention mask_mod is not causal")
+    softcap = _flex_score_mod_softcap(_flex_submodule(score_mod_node, graph))
+    roles = tuple("output" if idx == 0 else f"unused_{idx}" for idx in range(len(op.results)))
+    return CanonicalProgram(
+        family="flex_attention",
+        source_target=str(node.target),
+        decomposition="PyTorch flex_attention HOP",
+        result_roles=roles,
+        semantics={
+            "q": query.id,
+            "k": key.id,
+            "v": value.id,
+            "kv_num_blocks": f"value:{block_mask[2].name}",
+            "kv_block_size": int(block_mask[-2]),
+            "scale": None if scale is None else float(scale),
+            "softcap": softcap,
+        },
+    )
+
+
+def _flex_submodule(node: Any, graph: ComputeGraph) -> torch.fx.GraphModule:
+    """The graph of a ``score_mod`` or ``mask_mod`` (a ``get_attr`` of the
+    traced module)."""
+    module = getattr(graph.runtime_context, "graph", None)
+    if not isinstance(node, torch.fx.Node) or node.op != "get_attr" or module is None:
+        raise UnsupportedLowering("flex_attention mod is not a graph attribute")
+    for name in str(node.target).split("."):
+        module = getattr(module, name, None)
+    if not isinstance(module, torch.fx.GraphModule):
+        raise UnsupportedLowering("flex_attention mod graph is unavailable")
+    return module
+
+
+def _flex_call_name(node: torch.fx.Node) -> str:
+    """``ge`` for ``aten.ge.Tensor`` and ``operator.ge`` alike."""
+    return getattr(node.target, "__name__", str(node.target)).split(".")[0]
+
+
+def _flex_mod_parts(
+    module: torch.fx.GraphModule,
+) -> tuple[list[torch.fx.Node], list[torch.fx.Node], Any]:
+    """A mod graph's placeholders, computing nodes and returned value."""
+    nodes = list(module.graph.nodes)
+    placeholders = [item for item in nodes if item.op == "placeholder"]
+    body = [item for item in nodes if item.op not in {"placeholder", "output"}]
+    output = next((item for item in nodes if item.op == "output"), None)
+    result = output.args[0] if output is not None and output.args else None
+    if isinstance(result, (tuple, list)):
+        result = result[0] if len(result) == 1 else None
+    return placeholders, body, result
+
+
+def _flex_mask_mod_is_causal(module: torch.fx.GraphModule) -> bool:
+    """Whether ``mask_mod(b, h, q_idx, kv_idx)`` is ``q_idx >= kv_idx``."""
+    placeholders, body, result = _flex_mod_parts(module)
+    if len(placeholders) != 4 or len(body) != 1 or result is not body[0]:
+        return False
+    (compare,) = body
+    q_idx, kv_idx = placeholders[2], placeholders[3]
+    name = _flex_call_name(compare)
+    return (name == "ge" and tuple(compare.args) == (q_idx, kv_idx)) or (
+        name == "le" and tuple(compare.args) == (kv_idx, q_idx)
+    )
+
+
+def _flex_score_mod_softcap(module: torch.fx.GraphModule) -> float:
+    """0.0 for an identity ``score_mod(score, b, h, q_idx, kv_idx)``, ``cap``
+    for ``cap * tanh(score / cap)``; any other score_mod is not modeled."""
+    placeholders, body, result = _flex_mod_parts(module)
+    if not placeholders:
+        raise UnsupportedLowering("flex_attention score_mod takes no score")
+    score = placeholders[0]
+    if not body and result is score:
+        return 0.0
+    if len(body) == 3 and result is body[2]:
+        divide, tanh, multiply = body
+        cap = divide.args[1] if len(divide.args) == 2 else None
+        others = [arg for arg in multiply.args if arg is not tanh]
+        if (
+            _flex_call_name(divide) in {"div", "truediv"}
+            and divide.args[0] is score
+            and isinstance(cap, (int, float))
+            and not isinstance(cap, bool)
+            and cap > 0
+            and _flex_call_name(tanh) == "tanh"
+            and tuple(tanh.args) == (divide,)
+            and _flex_call_name(multiply) == "mul"
+            and len(multiply.args) == 2
+            and others == [cap]
+        ):
+            return float(cap)
+    raise UnsupportedLowering("flex_attention score_mod is neither the identity nor a soft cap")
+
+
 _SDPA_TARGETS = frozenset(
     getattr(torch.ops.aten, name).default
     for name in (
@@ -1903,11 +2040,14 @@ LOWERERS: dict[Any, LoweringRule] = {
     torch.ops.prims.iota.default: _iota_program,
     "prims.prepare_softmax_online.default": _softmax_statistics_program,
     **dict.fromkeys(_SDPA_TARGETS, _sdpa_canonical_program),
+    "flex_attention": _flex_attention_canonical_program,
 }
 if hasattr(torch.ops.aten, "_unsafe_index_put") and hasattr(
     torch.ops.aten._unsafe_index_put, "default"
 ):
     LOWERERS[torch.ops.aten._unsafe_index_put.default] = _index_put_program
+if hasattr(torch.ops, "higher_order") and hasattr(torch.ops.higher_order, "flex_attention"):
+    LOWERERS[torch.ops.higher_order.flex_attention] = _flex_attention_canonical_program
 
 
 def _expression_loads(expression: ScalarExpression) -> set[str]:
@@ -2124,6 +2264,11 @@ def _verify_canonical_program(program: CanonicalProgram, op: Op, graph: ComputeG
         for key in ("q", "k", "v"):
             if program.semantics.get(key) not in operand_ids:
                 raise UnsupportedLowering(f"SDPA semantics missing operand {key}")
+    elif program.family == "flex_attention":
+        operand_ids = set(op.operands)
+        for key in ("q", "k", "v"):
+            if program.semantics.get(key) not in operand_ids:
+                raise UnsupportedLowering(f"flex_attention semantics missing operand {key}")
     else:
         raise UnsupportedLowering(f"unknown canonical family {program.family}")
 

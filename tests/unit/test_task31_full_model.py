@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import re
 
+import pytest
 import torch
 
 from megabake import (
@@ -248,16 +249,25 @@ def test_task31_down_projection_counts_on_its_gate_up(monkeypatch):
     assert barriers(baseline) == barriers(plan) + 2
 
 
-def test_task31_gemv_projections_count_on_attention_and_gate_up(monkeypatch):
+@pytest.mark.parametrize(("paired", "gate_up"), [("1", "gemv"), ("0", "g0_range")])
+def test_task31_gemv_projections_count_on_attention_and_gate_up(monkeypatch, paired, gate_up):
     # With GEMV bodies, each layer's o projection waits on its attention's
-    # head counters and its down projection on its gate.up tile counters.
+    # head counters and its down projection on its gate.up tile counters:
+    # a paired GEMV's (MEGABAKE_GEMV_PAIRED=1) or else the tensor-core GEMM's.
     monkeypatch.delenv("MEGABAKE_GEMV", raising=False)
+    monkeypatch.setenv("MEGABAKE_GEMV_PAIRED", paired)
     monkeypatch.setenv("MEGABAKE_COUNTED_GEMV", "1")
     plan = _table_decode_plan(monkeypatch, "1")
     by_region = {phase.region_id: phase for phase in plan.phases}
     counted = [phase for phase in plan.phases if phase.counted and phase.body.provider == "gemv"]
     producers = sorted(by_region[phase.counted[0]].body.provider for phase in counted)
-    assert producers == ["attention", "attention", "g0_range", "g0_range"]
+    assert producers == sorted(["attention", "attention", gate_up, gate_up])
+    if gate_up == "gemv":
+        assert all(
+            "_paired" in by_region[phase.counted[0]].body.name
+            for phase in counted
+            if by_region[phase.counted[0]].body.provider == "gemv"
+        )
     for phase in counted:
         assert plan.phases[phase.index - 1].barrier is None
     monkeypatch.setenv("MEGABAKE_COUNTED_GEMV", "0")

@@ -53,7 +53,46 @@ from megabake.fx_handler.hf_attention import (
     mixer_of,
     register_transformers_attention,
 )
+from megabake.machine import cached_machine_model
 from tests.fixtures import SMOLLM_MODEL_NAME, SMOLLM_REVISION, StatefulSmolLM
+
+
+class _ArgmaxWrapper(torch.nn.Module):
+    """Append greedy ``argmax(-1)`` inside the compiled graph so output traffic
+    is one ``int64`` token per sequence (matching Hazy's megakernel)."""
+
+    def __init__(self, inner: torch.nn.Module):
+        super().__init__()
+        self.inner = inner
+
+    def forward(self, *args, **kwargs):
+        out = self.inner(*args, **kwargs)
+        logits = out.logits if hasattr(out, "logits") else out
+        return logits.argmax(dim=-1)
+
+
+def _decode_sol_floor_us(model: torch.nn.Module, context: int, batch: int) -> dict[str, float]:
+    """Compute exact parameter + active KV cache bytes read and the hardware
+    speed-of-light floor using the calibrated ``MachineModel`` (or 4.39 TB/s H200
+    default when uncalibrated)."""
+    param_bytes = sum(p.numel() * p.element_size() for p in model.parameters())
+    cfg = text_config(model)
+    layers = getattr(cfg, "num_hidden_layers", 0)
+    kv_heads = getattr(cfg, "num_key_value_heads", getattr(cfg, "num_attention_heads", 0))
+    heads = getattr(cfg, "num_attention_heads", 1)
+    head_dim = getattr(cfg, "head_dim", None) or (cfg.hidden_size // heads if heads else 0)
+    kinds = layer_types(model)
+    attn_layers = sum(1 for k in kinds if k in {"full_attention", "sliding_attention"}) or layers
+    kv_bytes = batch * (context + 1) * attn_layers * 2 * kv_heads * head_dim * 2
+    machine = cached_machine_model()
+    hbm_bw = machine.hbm_read_bytes_per_s if machine is not None else 4.39e12
+    total_bytes = param_bytes + kv_bytes
+    return {
+        "param_bytes": param_bytes,
+        "active_kv_bytes": kv_bytes,
+        "hbm_bw_tb_s": round(hbm_bw / 1e12, 3),
+        "sol_floor_us": (total_bytes / hbm_bw) * 1e6,
+    }
 
 
 def _flex_mask_without_compile_flag() -> None:
@@ -268,19 +307,21 @@ def _unmodified_static_cache_decode(
     model = _load(name, revision, args.hf_attention, config=config)
     args.hf_attention_used = model.config._attn_implementation  # what Hugging Face resolved
     cache = StaticCache(config=model.config, max_cache_len=capacity)
+    target_mod: torch.nn.Module = _ArgmaxWrapper(model).eval() if args.argmax else model
 
     def step(forward, token, position):
-        return forward(
+        out = forward(
             input_ids=token,
             position_ids=position,
             cache_position=position.view(-1),
             past_key_values=cache,
             use_cache=True,
-        ).logits
+        )
+        return out.logits if hasattr(out, "logits") else out
 
     # StaticCache allocates its tensors on first use; one eager call does that
     # outside the CUDA graphs, so they stay the graphs' static inputs.
-    step(model, torch.full((args.batch, 1), 504, device="cuda"), torch.zeros((1, 1), dtype=torch.long, device="cuda"))
+    step(target_mod, torch.full((args.batch, 1), 504, device="cuda"), torch.zeros((1, 1), dtype=torch.long, device="cuda"))
     # StaticCache writes at, and masks up to, its own per-layer token counter
     # and ignores ``cache_position``; start that counter at the context so the
     # calls attend over ``context`` cached tokens like MegaBake's.
@@ -289,12 +330,12 @@ def _unmodified_static_cache_decode(
         if hasattr(layer, "cumulative_length"):
             layer.cumulative_length.fill_(context)
     if backend_name == "inductor":
-        compiled = _compile(model, "inductor", args)
+        compiled = _compile(target_mod, "inductor", args)
     else:
         # The same MegaBake backend (mode, dumps, scheduler, CUDA-graph runner)
         # as the rewritten-decode path, so only the input program differs.
         compiled = _compile(
-            model, "megabake", args, cudagraphs=args.cudagraph_mode == "trees"
+            target_mod, "megabake", args, cudagraphs=args.cudagraph_mode == "trees"
         )
     return lambda token, position: step(compiled, token, position)
 
@@ -302,7 +343,10 @@ def _unmodified_static_cache_decode(
 def _megabake_decode(name: str, revision: str | None, capacity: int, context: int, token, args):
     if args.unmodified_decode:
         return _unmodified_static_cache_decode(name, revision, capacity, context, "megabake", args)
-    stateful, shapes = decode_module(_load(name, revision, args.attention), capacity, args.batch)
+    loaded = _load(name, revision, args.attention)
+    stateful, shapes = decode_module(loaded, capacity, args.batch)
+    if args.argmax:
+        stateful = _ArgmaxWrapper(stateful).eval()
     state = [torch.zeros(shape, dtype=dtype, device="cuda") for layer in shapes for shape, dtype in layer]
     for tensor in state:
         if tensor.dtype == torch.int32 and tensor.numel() == 1:
@@ -324,6 +368,10 @@ def bench_decode(name: str, revision: str | None, context: int, args) -> dict:
     token = torch.full((args.batch, 1), 504, device="cuda")
     # Made on the device ahead of time: a host copy would synchronize every call.
     positions = [torch.tensor([[context + i]], device="cuda") for i in range(_calls_needed(args))]
+    ref_model = _load(name, revision, "eager")
+    sol = _decode_sol_floor_us(ref_model, context, args.batch)
+    del ref_model
+    torch.cuda.empty_cache()
     builds = {
         "inductor": lambda: _unmodified_static_cache_decode(
             name, revision, capacity, context, "inductor", args
@@ -337,8 +385,13 @@ def bench_decode(name: str, revision: str | None, context: int, args) -> dict:
             )
             for backend in args.variants
         }
+    for backend_res in results.values():
+        if isinstance(backend_res, dict) and "pipelined_call_us" in backend_res:
+            backend_res["pct_sol_pipelined"] = round(
+                100.0 * sol["sol_floor_us"] / backend_res["pipelined_call_us"], 2
+            )
     attention = getattr(args, "hf_attention_used", None)
-    return {"capacity": capacity, "batch": args.batch, "inductor_attention": attention, **results}
+    return {"capacity": capacity, "batch": args.batch, "argmax": args.argmax, **sol, "inductor_attention": attention, **results}
 
 
 def _bench_model(name: str, revision: str | None, args: argparse.Namespace) -> None:
@@ -400,6 +453,11 @@ def main() -> None:
         action="store_true",
         help="compile the unmodified Hugging Face model + StaticCache under backend='megabake' "
         "(exact same graph and cache as Inductor)",
+    )
+    parser.add_argument(
+        "--argmax",
+        action="store_true",
+        help="include greedy argmax(-1) inside the timed graph (matches Hazy megakernel output)",
     )
     parser.add_argument("--out", type=Path, default=Path("artifacts/full_model"))
     args = parser.parse_args()

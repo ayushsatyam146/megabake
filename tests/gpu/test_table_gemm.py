@@ -38,6 +38,10 @@ def table_launch(monkeypatch):
     from megabake import compiler
 
     monkeypatch.setattr(compiler, "_TABLE_LAUNCH_OPS", 0)
+    # Gate and up stay one tensor-core paired GEMM here (PROJECTIONS): the
+    # paired CUDA-core GEMV reduces K in another order than eager's GEMM, so
+    # its logits are not bit-exact (as close to fp32, measured on SmolLM-135M).
+    monkeypatch.setenv("MEGABAKE_GEMV_PAIRED", "0")
 
 
 def _assert_tuned_table_projections(backend) -> None:

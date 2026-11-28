@@ -117,6 +117,7 @@ def _fusion_candidates(graph: ComputeGraph) -> dict[str, tuple[RegionCandidate, 
         *attention.prologue_candidates(
             graph, (*rope_candidates, *norm_candidates, *chain_candidates)
         ),
+        *attention.flex_candidates(graph),
         *attention.sdpa_candidates(graph),
         *attention.pattern_candidates(graph),
     ):

@@ -52,11 +52,17 @@ from ....ir import TensorProgram
 GEMV_UNROLL = 2
 GEMV_MIN_ROWS = 8
 GEMV_MAX_ROWS = 24
+# A paired (gate + up) tile loads two weight vectors per row.
+GEMV_PAIRED_MAX_ROWS = 16
 GEMV_THREADS = 256
 
 
 def gemv_enabled() -> bool:
     return os.environ.get("MEGABAKE_GEMV", "1") in {"1", "epilogue"}
+
+
+def gemv_paired_enabled() -> bool:
+    return os.environ.get("MEGABAKE_GEMV_PAIRED", "1") == "1"
 
 
 @dataclass(frozen=True)
@@ -113,16 +119,21 @@ def interval_gemv_rows(columns: list[int], workers: int) -> int | None:
 def gemv_with_rows(config: BodyConfig, rows: int) -> BodyConfig:
     """``config`` with ``rows`` output columns per tile."""
     warps = config.participants.participating_threads // 32
+    paired = "_paired" in config.name
     epilogue = config.name.endswith("_epilogue")
+    scratch_ways = 2 if paired else 1
+    if paired:
+        # Two weight vectors per row in flight: gemv_config's paired bound.
+        rows = min(rows, GEMV_PAIRED_MAX_ROWS)
     return replace(
         config,
-        name=f"gemv_r{rows}" + ("_epilogue" if epilogue else ""),
+        name=f"gemv_r{rows}" + ("_paired" if paired else "") + ("_epilogue" if epilogue else ""),
         tiles=replace(
             config.tiles,
             cta_shape=(1, rows),
             work_partition=f"{rows} output columns per CTA, K split over its threads",
         ),
-        scratch=replace(config.scratch, size_bytes=warps * rows * 4),
+        scratch=replace(config.scratch, size_bytes=warps * rows * scratch_ways * 4),
     )
 
 
@@ -134,7 +145,8 @@ def gemv_rejection(program: TensorProgram, target: TargetFacts, policy: Selectio
         return "provider supports contraction only"
     if policy.mode != "decode" or not policy.table_launch:
         return "GEMV runs decode table launches only"
-    if paired_contraction(program):
+    is_paired = paired_contraction(program)
+    if is_paired and not gemv_paired_enabled():
         return "paired GEMMs stay on the tensor-core body"
     if len(program.store.shape) != 2 or program.store.shape[0] != 1:
         return "GEMV takes one output row"
@@ -147,9 +159,14 @@ def gemv_rejection(program: TensorProgram, target: TargetFacts, policy: Selectio
     # Only where that body can take the shape: N and K multiples of 64. Mamba's
     # 50,288-wide vocabulary projection otherwise fell to the generic
     # contraction (573 us on Mamba2-1.3B, 2026-11-21).
+    # A paired GEMM's 64-row tiles each cover both weights, so its tile count
+    # is that of one N-wide projection: the same bound applies.
     if columns > 32 * target.multiprocessor_count and columns % 64 == 0 and _reduction_size(program) % 64 == 0:
         return "64-row tensor-core tiles already fill half the SMs"
-    if len(program.loads) < 2 or any(load.dtype != "torch.bfloat16" for load in program.loads[:2]):
+    weight_count = 3 if is_paired else 2
+    if len(program.loads) < weight_count or any(
+        load.dtype != "torch.bfloat16" for load in program.loads[:weight_count]
+    ):
         return "GEMV reads BF16 operands"
     if program.store.dtype != "torch.bfloat16" or program.accumulator_dtype != "torch.float32":
         return "GEMV stores BF16 from an FP32 accumulator"
@@ -167,7 +184,7 @@ def gemv_rejection(program: TensorProgram, target: TargetFacts, policy: Selectio
         return "weight rows must be 16-byte aligned"
     if os.environ.get("MEGABAKE_GEMV") == "epilogue" and len(program.loads) <= 2:
         return "MEGABAKE_GEMV=epilogue: plain GEMMs stay on the tensor-core body"
-    if len(program.loads) > 2:
+    if len(program.loads) > 2 or is_paired:
         reason = _epilogue_rejection(program, policy)
         if reason is not None:
             return reason
@@ -195,12 +212,20 @@ def _post_code(program: TensorProgram) -> str:
     return _cast_expression(value, program.store.dtype).code
 
 
-def emit_gemv_body(program: TensorProgram, config: BodyConfig, wait_block: int = 0) -> GeneratedGemvBody:
+def emit_gemv_body(
+    program: TensorProgram,
+    config: BodyConfig,
+    wait_block: int = 0,
+    publish_tile: bool = False,
+) -> GeneratedGemvBody:
     """``wait_block``: a counted GEMV (schedule._count_gemm_inputs). Its
     activation's K elements come in blocks of that size, each block ready once
     its producer counter is nonzero; the body issues a K step's weight loads,
     then waits for the blocks that step reads, then loads the activation. The
     ``epilogue`` argument is then (counters, mode, base); mode 2 waits."""
+    from .gemm import paired_contraction
+
+    paired = paired_contraction(program)
     threads = config.participants.participating_threads
     rows = config.tiles.cta_shape[1]
     warps = threads // 32
@@ -208,10 +233,16 @@ def emit_gemv_body(program: TensorProgram, config: BodyConfig, wait_block: int =
     reduction = _reduction_size(program)
     vectors = reduction // 8
     # At most 16 weight vectors in flight per thread (128 FP32 registers).
-    unroll = GEMV_UNROLL if vectors >= GEMV_UNROLL * threads and rows * GEMV_UNROLL <= 16 else 1
+    ways = 2 if paired else 1
+    unroll = (
+        GEMV_UNROLL
+        if vectors >= GEMV_UNROLL * threads and rows * ways * GEMV_UNROLL <= 16
+        else 1
+    )
     indices = _binding_indices(program)
     left, right = program.loads[:2]
     x_index, w_index = indices[left.id], indices[right.id]
+    w2_index = indices[program.loads[2].id] if paired else -1
     row_stride = dict(zip(right.axes, right.strides, strict=True))["o1"]
     output_index = len(set(indices.values()))
     tiles = -(-columns // rows)
@@ -231,9 +262,13 @@ def emit_gemv_body(program: TensorProgram, config: BodyConfig, wait_block: int =
         for r in range(rows)
     ]
     lines += [f"        acc_{r} = cutlass.Float32(0.0)" for r in range(rows)]
+    if paired:
+        lines += [f"        acc1_{r} = cutlass.Float32(0.0)" for r in range(rows)]
     lines.append(f"        for base in cutlass.range(0, {vectors}, {threads * unroll}):")
     if wait_block:
-        lines += _counted_step(rows, unroll, threads, vectors, row_stride, wait_block, vector)
+        lines += _counted_step(
+            rows, unroll, threads, vectors, row_stride, wait_block, vector, paired
+        )
     for u in range(0 if wait_block else unroll):
         lines.append(f"            j_{u} = base + {u * threads} + thread")
         lines.append(f"            if j_{u} < {vectors}:")
@@ -243,15 +278,32 @@ def emit_gemv_body(program: TensorProgram, config: BodyConfig, wait_block: int =
                 f"                w_{u}_{r} = "
                 + vector("w_base", f"cutlass.Int64(row_{r}) * {row_stride} + cutlass.Int64(j_{u}) * 8")
             )
+            if paired:
+                lines.append(
+                    f"                w1_{u}_{r} = "
+                    + vector("w2_base", f"cutlass.Int64(row_{r}) * {row_stride} + cutlass.Int64(j_{u}) * 8")
+                )
         for r in range(rows):
             lines.append(
                 f"                acc_{r} = acc_{r} + "
                 f"(x_{u} * w_{u}_{r}).reduce(cute.ReductionOp.ADD, cutlass.Float32(0.0), 0)"
             )
+            if paired:
+                lines.append(
+                    f"                acc1_{r} = acc1_{r} + "
+                    f"(x_{u} * w1_{u}_{r}).reduce(cute.ReductionOp.ADD, cutlass.Float32(0.0), 0)"
+                )
     for r in range(rows):
         lines.append(f"        acc_{r} = cute.arch.warp_reduction_sum(acc_{r})")
+        if paired:
+            lines.append(f"        acc1_{r} = cute.arch.warp_reduction_sum(acc1_{r})")
     lines.append("        if lane == 0:")
     lines += [f"            scratch[warp * {rows} + {r}] = acc_{r}" for r in range(rows)]
+    if paired:
+        lines += [
+            f"            scratch[{warps * rows} + warp * {rows} + {r}] = acc1_{r}"
+            for r in range(rows)
+        ]
     lines.append("        cute.arch.sync_threads()")
     lines.append(f"        if thread < {rows}:")
     lines.append("            o1 = n0 + thread")
@@ -260,14 +312,32 @@ def emit_gemv_body(program: TensorProgram, config: BodyConfig, wait_block: int =
         "                accumulator = "
         + " + ".join(f"scratch[{w * rows} + thread]" for w in range(warps))
     )
+    if paired:
+        lines.append(
+            "                accumulator_1 = "
+            + " + ".join(f"scratch[{warps * rows + w * rows} + thread]" for w in range(warps))
+        )
     lines.append("                o0 = cutlass.Int32(0)")
     # The output slot's layout need not have the program's rank: store
     # through the program's own (contiguous) row.
     lines.append(f"                stored = {_post_code(program)}")
     lines.append("                cute.make_tensor(output.iterator + o1, cute.make_layout(1))[0] = stored")
     lines.append("        cute.arch.sync_threads()")
+    if publish_tile:
+        lines.append("        if wait_mode == 1:")
+        lines.append("            if thread == 0:")
+        lines.append(
+            "                cute.arch.red("
+            "counters.iterator + wait_base + cutlass.Int32(tile), "
+            "cutlass.Int32(1), op=\"add\", dtype=\"s32\", sem=\"release\", scope=\"gpu\")"
+        )
     body = "\n".join(lines)
-    counted_unpack = "    counters, wait_mode, wait_base = epilogue\n" if wait_block else ""
+    counted_unpack = (
+        "    counters, wait_mode, wait_base = epilogue\n"
+        if (wait_block or publish_tile)
+        else ""
+    )
+    w2_init = f"    w2_base = tensor_bindings[{w2_index}].iterator\n" if paired else ""
 
     source = f'''import cutlass
 import cutlass.cute as cute
@@ -286,7 +356,7 @@ def run(
     output = tensor_bindings[{output_index}]
     x_base = tensor_bindings[{x_index}].iterator
     w_base = tensor_bindings[{w_index}].iterator
-    lane = thread % 32
+{w2_init}    lane = thread % 32
     warp = thread // 32
 {counted_unpack}    for tile in cutlass.range(block, {tiles}, workers):
         n0 = cutlass.Int32(tile) * {rows}
@@ -296,12 +366,19 @@ def run(
         source=source,
         threads_per_cta=threads,
         tile_count=tiles,
-        scratch_elements=warps * rows,
+        scratch_elements=warps * rows * ways,
     )
 
 
 def _counted_step(
-    rows: int, unroll: int, threads: int, vectors: int, row_stride: int, block: int, vector
+    rows: int,
+    unroll: int,
+    threads: int,
+    vectors: int,
+    row_stride: int,
+    block: int,
+    vector,
+    paired: bool = False,
 ) -> list[str]:
     """One K step of a counted GEMV: weight loads (clamped to the last vector
     so every lane loads), then a warp-uniform wait on the counters of the
@@ -317,16 +394,27 @@ def _counted_step(
                 f"            w_{u}_{r} = "
                 + vector("w_base", f"cutlass.Int64(row_{r}) * {row_stride} + cutlass.Int64(c_{u}) * 8")
             )
+            if paired:
+                lines.append(
+                    f"            w1_{u}_{r} = "
+                    + vector("w2_base", f"cutlass.Int64(row_{r}) * {row_stride} + cutlass.Int64(c_{u}) * 8")
+                )
     lines.append("            if wait_mode == 2:")
+    # A vector's 8 elements lie in one block when the block is a multiple of
+    # 8 (GEMM tiles, attention heads); a GEMV producer's tile of 4, 12 or 20
+    # rows can split it, so the vector's last element's block is waited on too.
+    ends = ("c_{u} * 8", "(c_{u} * 8 + 7)") if block % 8 else ("c_{u} * 8",)
     for u in range(unroll):
-        counter = f"counters.iterator + wait_base + c_{u} * 8 // {block}"
-        lines.append(
-            f"                seen_{u} = cute.arch.load({counter}, cutlass.Int32, sem=\"acquire\", scope=\"gpu\")"
-        )
-        lines.append(f"                while cute.arch.vote_any_sync(seen_{u} < cutlass.Int32(1)):")
-        lines.append(
-            f"                    seen_{u} = cute.arch.load({counter}, cutlass.Int32, sem=\"acquire\", scope=\"gpu\")"
-        )
+        for e, end in enumerate(ends):
+            seen = f"seen_{u}" if e == 0 else f"seen_{u}_{e}"
+            counter = f"counters.iterator + wait_base + {end.format(u=u)} // {block}"
+            lines.append(
+                f"                {seen} = cute.arch.load({counter}, cutlass.Int32, sem=\"acquire\", scope=\"gpu\")"
+            )
+            lines.append(f"                while cute.arch.vote_any_sync({seen} < cutlass.Int32(1)):")
+            lines.append(
+                f"                    {seen} = cute.arch.load({counter}, cutlass.Int32, sem=\"acquire\", scope=\"gpu\")"
+            )
     for u in range(unroll):
         lines.append(f"            if j_{u} < {vectors}:")
         lines.append(f"                x_{u} = {vector('x_base', f'j_{u} * 8')}")
@@ -335,20 +423,30 @@ def _counted_step(
                 f"                acc_{r} = acc_{r} + "
                 f"(x_{u} * w_{u}_{r}).reduce(cute.ReductionOp.ADD, cutlass.Float32(0.0), 0)"
             )
+            if paired:
+                lines.append(
+                    f"                acc1_{r} = acc1_{r} + "
+                    f"(x_{u} * w1_{u}_{r}).reduce(cute.ReductionOp.ADD, cutlass.Float32(0.0), 0)"
+                )
     return lines
 
 
 def gemv_config(
     region: Region, program: TensorProgram, workers: int, threads: int = GEMV_THREADS
 ) -> BodyConfig:
+    from .gemm import paired_contraction
     from ..generic import _layouts
 
     warps = threads // 32
+    paired = paired_contraction(program)
+    ways = 2 if paired else 1
     rows = gemv_rows(program.store.shape[1], workers)
+    if paired:
+        rows = max(4, min(rows, GEMV_PAIRED_MAX_ROWS) // 4 * 4)
     epilogue = len(program.loads) > 2
     return BodyConfig(
         provider=GemvBodyProvider.provider_name,
-        name=f"gemv_r{rows}" + ("_epilogue" if epilogue else ""),
+        name=f"gemv_r{rows}" + ("_paired" if paired else "") + ("_epilogue" if epilogue else ""),
         semantic=SemanticContract(
             operation_family="contraction",
             source_op_ids=region.source_op_ids,
@@ -376,7 +474,7 @@ def gemv_config(
             async_operations=(),
             drain_rule="no asynchronous pipeline to drain",
         ),
-        scratch=ScratchContract(owner="cta", size_bytes=warps * rows * 4, alignment_bytes=16),
+        scratch=ScratchContract(owner="cta", size_bytes=warps * rows * ways * 4, alignment_bytes=16),
         completion=CompletionContract(
             outputs_ready="assigned output columns are stored when run returns",
             scratch_reusable="scratch is reusable after the closing CTA barrier",
@@ -386,7 +484,7 @@ def gemv_config(
             measured=False,
             source="CUDA-core batch-1 GEMV, K split over the CTA (mvm gemv_bf16 loop shape)",
             revision="2026-11-20",
-            resources={"threads": threads, "shared_bytes": warps * rows * 4},
+            resources={"threads": threads, "shared_bytes": warps * rows * ways * 4},
             measurements={},
         ),
     )
@@ -421,14 +519,18 @@ class GemvBodyProvider:
         defer_length_publish: bool = False,
         workers: int | None = None,
         wait_block: int = 0,
+        publish_tile: bool = False,
     ) -> GeneratedGemvBody:
         del defer_length_publish, workers
-        return emit_gemv_body(program, config, wait_block)
+        return emit_gemv_body(program, config, wait_block, publish_tile)
 
     def widen(self, program: TensorProgram, config: BodyConfig, threads: int) -> BodyConfig:
         warps = threads // 32
+        ways = 2 if "_paired" in config.name else 1
         return replace(
             config,
             participants=widened_participants(config, threads),
-            scratch=replace(config.scratch, size_bytes=warps * config.tiles.cta_shape[1] * 4),
+            scratch=replace(
+                config.scratch, size_bytes=warps * config.tiles.cta_shape[1] * ways * 4
+            ),
         )

@@ -656,7 +656,13 @@ def _count_gemm_inputs(
         )
         interval = {item.region_id: item for item in phases[start:index]}
         needed = dependencies.prerequisites_for(phase.region_id) & set(interval)
-        if needed == {producer_region} and not interval[producer_region].recompute:
+        # A counted phase cannot also publish (codegen keeps one counter mode
+        # and base per phase), so a producer that itself waits keeps its barrier.
+        if (
+            needed == {producer_region}
+            and not interval[producer_region].recompute
+            and not interval[producer_region].counted
+        ):
             phases[index - 1] = replace(phases[index - 1], barrier=None)
             phases[index] = replace(phase, counted=(producer_region,))
     return phases
@@ -706,6 +712,12 @@ def _counted_source(
             return None
         if rows > producer.body.tiles.cta_shape[0]:
             return None
+    elif (
+        phase.body.provider == "gemv"
+        and producer.body.provider == "gemv"
+        and tuple(producer.program.store.shape) == (1, reduction)
+    ):
+        pass
     elif phase.body.provider == "gemv" and counted_attention_producer(producer):
         if _numel(producer.program.store.shape) != reduction:
             return None
@@ -716,9 +728,12 @@ def _counted_source(
 
 def counter_block(producer) -> int:
     """Consumer K elements one producer counter covers: a GEMM output tile
-    (64 columns) or one attention head (head_dim)."""
+    (64 columns), a GEMV output tile (its rows, a multiple of 4) or one
+    attention head (head_dim)."""
     if producer.body.provider == "g0_range":
         return 64
+    if producer.body.provider == "gemv":
+        return producer.body.tiles.cta_shape[1]
     return producer.program.store.shape[-1]
 
 
@@ -729,10 +744,16 @@ def counted_attention_producer(producer) -> bool:
 
     store = producer.program.store
     shape = tuple(store.shape)
+    loads = {ld.id for ld in producer.program.loads}
+    # Stateful decode, or read-only StaticCache decode with an inferred valid
+    # length (emit_attention_body sends both to the split-context body).
+    is_split_decode = (
+        producer.body.name == "attention_stateful_decode_rows"
+        and bool(producer.program.state_accesses)
+    ) or (producer.body.name == "attention_decode_rows" and "attention:valid_length" in loads)
     return (
         producer.body.provider == "attention"
-        and producer.body.name == "attention_stateful_decode_rows"
-        and bool(producer.program.state_accesses)
+        and is_split_decode
         and len(shape) == 3
         and split_decode_head_dim(shape[-1])
         and tuple(store.strides) == (shape[1] * shape[2], shape[2], 1)

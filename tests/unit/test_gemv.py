@@ -115,3 +115,62 @@ def test_interval_rows_give_each_cta_one_gemv():
     assert config.name == "gemv_r24" and config.tiles.cta_shape == (1, 24)
     assert config.scratch.size_bytes == (256 // 32) * 24 * 4
     assert emit_gemv_body(program, config).tile_count == 22
+
+
+def _paired_program(columns: int, k: int) -> TensorProgram:
+    """gate.up as one paired contraction: x times W_gate and W_up (loads 1
+    and 2), the post multiplying the two accumulators."""
+    from megabake.ir import Binary
+
+    program = _program(1, columns, k)
+    second = IndexedLoad("load:2", "b2", ("r0", "o1"), (1, k), "torch.bfloat16", (k, columns))
+    product = Binary(
+        "mul", Accumulator("torch.float32"), Accumulator("torch.float32", index=1), "torch.float32"
+    )
+    return TensorProgram(
+        **{
+            **program.__dict__,
+            "loads": (*program.loads, second),
+            "post": Cast(product, "torch.bfloat16", "round_nearest_even"),
+        }
+    )
+
+
+def test_paired_gemv_streams_both_weights_and_reduces_two_accumulators():
+    from megabake.bodies.cuda.sm90.gemv import GEMV_PAIRED_MAX_ROWS, gemv_with_rows
+
+    program = _paired_program(1536, 576)
+    config = gemv_config(_region(program), program, 60)
+    rows = config.tiles.cta_shape[1]
+    assert "_paired" in config.name and rows <= GEMV_PAIRED_MAX_ROWS
+    generated = emit_gemv_body(program, config)
+    ast.parse(generated.source)
+    assert "w2_base = tensor_bindings[2].iterator" in generated.source
+    assert "w1_0_0 =" in generated.source and "accumulator_1 =" in generated.source
+    assert generated.scratch_elements == (256 // 32) * rows * 2
+    # Interval re-tiling keeps the paired bound.
+    assert gemv_with_rows(config, 24).tiles.cta_shape == (1, GEMV_PAIRED_MAX_ROWS)
+
+
+def test_gemv_producer_publishes_a_counter_per_tile():
+    program = _program(1, 2048, 2048)
+    config = gemv_config(_region(program), program, 132)
+    source = emit_gemv_body(program, config, publish_tile=True).source
+    ast.parse(source)
+    assert "counters, wait_mode, wait_base = epilogue" in source
+    assert "if wait_mode == 1:" in source
+    assert 'wait_base + cutlass.Int32(tile), cutlass.Int32(1), op="add"' in source
+    assert "wait_mode" not in emit_gemv_body(program, config).source
+
+
+@pytest.mark.parametrize(("block", "split"), [(64, False), (16, False), (12, True), (20, True)])
+def test_counted_gemv_waits_on_every_block_a_vector_reads(block, split):
+    # A GEMV producer's 12- or 20-column tiles split some 8-element vectors
+    # across two counters; the consumer waits on both.
+    program = _program(1, 2048, 2048)
+    source = emit_gemv_body(
+        program, gemv_config(_region(program), program, 132), wait_block=block
+    ).source
+    ast.parse(source)
+    assert f"wait_base + c_0 * 8 // {block}" in source
+    assert (f"wait_base + (c_0 * 8 + 7) // {block}" in source) == split

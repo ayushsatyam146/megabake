@@ -940,7 +940,7 @@ def _emit_table_module(
         producer_index = phase_of_region[phase.counted[0]].index
         offset = STALL_COUNTER_SLOTS + wait_counters
         block = counter_block(producer)
-        if producer.body.provider == "g0_range":
+        if producer.body.provider in {"g0_range", "gemv"}:
             publish_bases[producer_index] = offset
         elif counted_attention_producer(producer):
             head_publish_bases[producer_index] = offset
@@ -957,7 +957,7 @@ def _emit_table_module(
         # every row, schedule._counted_source); attention per row and head.
         wait_counters += (
             -(-producer.program.store.shape[-1] // block)
-            if producer.body.provider == "g0_range"
+            if producer.body.provider in {"g0_range", "gemv"}
             else -(-math.prod(producer.program.store.shape) // block)
         )
 
@@ -1165,6 +1165,8 @@ def _emit_table_module(
         counting: dict[str, Any] = {}
         if phase.index in wait_blocks:
             counting["wait_block"] = wait_blocks[phase.index]
+        if phase.index in publish_bases and phase.body.provider == "gemv":
+            counting["publish_tile"] = True
         if phase.index in head_publish_bases:
             counting["publish_heads"] = True
         generated = _generate_device_body(
@@ -1309,7 +1311,11 @@ def _emit_table_module(
                         f"                {scratch_name if call_index == 0 else 'None'},",
                         (
                             "                (phase_counters, phase_table[phase, 4], phase_table[phase, 5]),"
-                            if call_index == 0 and phase.index in wait_blocks
+                            if call_index == 0
+                            and (
+                                phase.index in wait_blocks
+                                or (phase.index in publish_bases and phase.body.provider == "gemv")
+                            )
                             else "                (phase_floats, phase_counters, "
                             "phase_table[phase, 4], phase_table[phase, 5]"
                             + (
@@ -1450,7 +1456,9 @@ def _emit_table_module(
         gemm_rows[gemm_of_phase[index]][0] for index in split_waits
     }
     for index, phase in enumerate(plan.phases):
-        if phase.index in publish_bases and phase.index in gemm_wait_bases:
+        if phase.index in publish_bases and (
+            phase.index in gemm_wait_bases or phase.index in gemv_wait_bases
+        ):
             raise UnsupportedCodegen(f"phase {phase.index} would both publish and wait")
         if phase.index in publish_bases:
             row = phase_rows[index]

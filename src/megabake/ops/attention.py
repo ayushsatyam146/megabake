@@ -836,6 +836,127 @@ def sdpa_candidates(graph: ComputeGraph) -> tuple[RegionCandidate, ...]:
     return tuple(found)
 
 
+def flex_projection_program(
+    flex_op: Op, result: Value, graph: ComputeGraph
+) -> TensorProgram:
+    """Build the ``TensorProgram(family='attention')`` for ``getitem(flex_attention, 0)``."""
+    sem = flex_op.tensor_program.semantics
+    q_root, _ = _unwrap_gqa_head_view(sem["q"], graph)
+    k_root, _ = _unwrap_gqa_head_view(sem["k"], graph)
+    v_root, _ = _unwrap_gqa_head_view(sem["v"], graph)
+    q, k, v = graph.values[q_root], graph.values[k_root], graph.values[v_root]
+    if (
+        q.shape is None
+        or k.shape is None
+        or v.shape is None
+        or len(q.shape) != 4
+        or len(k.shape) != 4
+        or len(v.shape) != 4
+    ):
+        raise UnsupportedLowering("flex_attention requires 4-D Q, K, and V tensors")
+    if result.shape != q.shape or result.strides is None:
+        raise UnsupportedLowering("flex_attention output shape does not match query")
+    batch, q_heads, q_len, head_dim = q.shape
+    kv_heads, kv_len = k.shape[1], k.shape[2]
+    if q_heads % kv_heads != 0 or v.shape != k.shape or k.shape[3] != head_dim:
+        raise UnsupportedLowering("flex_attention K/V head shapes are incompatible with Q")
+    prog = attention_tensor_program(
+        result.id,
+        q_root,
+        k_root,
+        v_root,
+        q,
+        k,
+        v,
+        (1, 1, 1),
+        None,
+        graph,
+    )
+    if prog is None:
+        raise UnsupportedLowering("flex_attention operands lack static layouts")
+    batch_stride, head_stride, seq_stride, dim_stride = result.strides
+    if batch > 1 and batch_stride != q_heads * head_stride:
+        raise UnsupportedLowering("flex_attention output does not merge batch and heads")
+    return replace(
+        prog,
+        store=replace(
+            prog.store,
+            shape=(batch * q_heads, q_len, head_dim),
+            strides=(head_stride, seq_stride, dim_stride),
+            target_shape=result.shape,
+        ),
+    )
+
+
+def flex_candidates(graph: ComputeGraph) -> tuple[RegionCandidate, ...]:
+    """Fuse ``flex_attention -> getitem(..., 0)`` into an ``Attention`` region."""
+    found: list[RegionCandidate] = []
+    for operation in graph.ops.values():
+        if operation_target(operation) != str(operator.getitem) or not operation.operands:
+            continue
+        flex_op = producer_of(operation.operands[0], graph)
+        if (
+            flex_op is None
+            or not isinstance(flex_op.tensor_program, CanonicalProgram)
+            or flex_op.tensor_program.family != "flex_attention"
+        ):
+            continue
+        if not isinstance(operation.tensor_program, TensorProgram):
+            continue
+        other_users = [
+            u
+            for res_id in flex_op.results[1:]
+            for u in graph.values[res_id].users
+            if u != operation.id
+        ]
+        if other_users:
+            continue
+        try:
+            program = flex_projection_program(flex_op, graph.values[operation.results[0]], graph)
+        except UnsupportedLowering:
+            continue
+        sem = flex_op.tensor_program.semantics
+        loads = {load.id: load for load in program.loads}
+        q_load, k_load, v_load = loads["attention:q"], loads["attention:k"], loads["attention:v"]
+        batch, q_heads, q_len, head_dim = q_load.source_shape
+        kv_heads = k_load.source_shape[1]
+        scale = sem["scale"] if sem["scale"] is not None else head_dim**-0.5
+        # The lowering admitted only mask_mod ``q_idx >= kv_idx`` on raw
+        # indices (no cache offset), so key k is masked past query s.
+        mask_desc = Mask("typed_where", causal_offset=0, false_value=float("-inf"))
+        _, q_views = _unwrap_gqa_head_view(sem["q"], graph)
+        _, k_views = _unwrap_gqa_head_view(sem["k"], graph)
+        _, v_views = _unwrap_gqa_head_view(sem["v"], graph)
+        output_id = operation.results[0]
+        boundary_output, _ = _boundary_output_path(output_id, graph)
+        ops = ordered_operations((*q_views, *k_views, *v_views, flex_op, operation), graph)
+        found.append(
+            RegionCandidate(
+                id=f"region:{operation.id.removeprefix('op:')}:flex_attention",
+                source_op_ids=tuple(o.id for o in ops),
+                external_inputs=tuple(dict.fromkeys(ld.value_id for ld in program.loads)),
+                live_outputs=(output_id,),
+                tensor_program=program,
+                semantics=Attention(
+                    algorithm="stable_softmax",
+                    numerics=HF_EAGER_NUMERICS,
+                    q=q_load,
+                    k=k_load,
+                    v=v_load,
+                    grouping=HeadGrouping(batch, q_heads, kv_heads, head_dim),
+                    scale=float(scale),
+                    mask=mask_desc,
+                    outputs=(output_id,),
+                    boundary_output=boundary_output if boundary_output in graph.outputs else None,
+                    cache=CacheEffects("read_only"),
+                    softcap=float(sem.get("softcap", 0.0)),
+                ),
+                cost_bytes=0,
+            )
+        )
+    return tuple(found)
+
+
 def declared_candidate(operation: Op, graph: ComputeGraph) -> RegionCandidate | None:
     """``megabake::attention``: the model declares its attention, so the
     region needs no pattern matching and no layout inference."""
