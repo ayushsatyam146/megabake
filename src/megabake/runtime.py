@@ -651,6 +651,18 @@ def prefetch_l1(pointer, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def f32_to_bits(value, *, loc=None, ip=None):
+    """The IEEE-754 bits of Float32 ``value`` as an Int32 (a bitcast, not a
+    conversion): argmax orders values through their integer bits."""
+    from .platform import ir
+
+    bits = llvm.bitcast(
+        ir.IntegerType.get_signless(32), cutlass.Float32(value).ir_value(loc=loc, ip=ip), loc=loc, ip=ip
+    )
+    return cutlass.Int32(bits)
+
+
+@dsl_user_op
 def cp_async_shared(shared_address, global_address, size: int, source_bytes, *, loc=None, ip=None):
     """``cp.async`` of ``size`` bytes (4, 8 or 16) from a global ``address``
     (Int64) to a shared one (Int32), zero-filling past ``source_bytes``

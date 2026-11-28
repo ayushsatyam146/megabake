@@ -232,6 +232,14 @@ def _schema_alias_sources(
     return sources
 
 
+def _is_functional_higher_order_op(target: Any) -> bool:
+    """HigherOrderOperators with no ATen ``_schema`` that neither mutate nor
+    alias their inputs: ``flex_attention`` returns fresh output and logsumexp
+    tensors."""
+    flex = getattr(getattr(torch.ops, "higher_order", None), "flex_attention", None)
+    return flex is not None and target is flex
+
+
 def _storage_relation(
     node: torch.fx.Node,
     result_index: int,
@@ -248,6 +256,8 @@ def _storage_relation(
             aliases=(source_id,),
             unknown=source.unknown,
         )
+    if _is_functional_higher_order_op(node.target):
+        return StorageRelation(storage_id=value_id)
     schema = getattr(node.target, "_schema", None)
     if schema is None:
         operand_ids = tuple(
@@ -286,6 +296,8 @@ def _effects(node: torch.fx.Node) -> dict[str, Any]:
     if node.op == "get_attr":
         return {"unknown": False, "mutates_inputs": False}
     if node.target is operator.getitem:
+        return {"unknown": False, "mutates_inputs": False}
+    if _is_functional_higher_order_op(node.target):
         return {"unknown": False, "mutates_inputs": False}
     schema = getattr(node.target, "_schema", None)
     if schema is None:

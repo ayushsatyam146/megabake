@@ -8,7 +8,7 @@ from functools import cache
 from typing import Any, Sequence
 
 from ....graph import Region
-from ....ops import HF_EAGER_NUMERICS, Attention, HeadGrouping, Prologue
+from ....ops import Attention, HeadGrouping, NumericalPolicy, Prologue
 from ...interface import (
     BodyConfig,
     CandidateSet,
@@ -34,6 +34,22 @@ def split_decode_head_dim(head_dim: int) -> bool:
     """Head dims the split-context decode body serves: whole 16-byte vectors,
     at most one per lane of a warp."""
     return head_dim % 8 == 0 and head_dim <= 256
+
+
+def _numerics_supported(numerics: NumericalPolicy) -> bool:
+    """Whether the bodies honor ``numerics``: each score and probability
+    rounded to BF16 (Hugging Face eager) or kept in float32 (PyTorch's SDPA
+    and flex_attention scores), softmax statistics and value sums float32."""
+    return (
+        numerics.score_dtype in _ROUNDINGS
+        and numerics.probability_dtype in _ROUNDINGS
+        and numerics.statistics_dtype == "torch.float32"
+        and numerics.accumulator_dtype == "torch.float32"
+    )
+
+
+# Each policy dtype as the conversions that round a Float32 to it.
+_ROUNDINGS = {"torch.bfloat16": ".to(cutlass.BFloat16).to(cutlass.Float32)", "torch.float32": ""}
 
 
 def decode_window(attention: Attention) -> int:
@@ -164,8 +180,11 @@ class AttentionBodyProvider:
             # Linear attention: no scores, masks or KV cache.
             return linear_attention.candidates(region, program, attention, target)
 
-        if attention.numerics != HF_EAGER_NUMERICS:
-            return reject("provider preserves only the captured BF16/float32 policy")
+        if not _numerics_supported(attention.numerics):
+            return reject(
+                "provider rounds scores and probabilities to BF16 or keeps them in "
+                "float32, with float32 statistics and accumulators only"
+            )
         if program.accumulator_dtype != "torch.float32":
             return reject("attention accumulator must be float32")
         if program.store.dtype != "torch.bfloat16":
@@ -228,8 +247,10 @@ class AttentionBodyProvider:
             if "attention:mask" not in loads:
                 return reject("additive mask is not bound")
         elif mask.kind == "stateful_causal":
-            if not program.state_accesses:
-                return reject("stateful causal mask has no KV state contract")
+            if not program.state_accesses and not (
+                query_length == 1 and "attention:valid_length" in loads
+            ):
+                return reject("stateful causal mask has neither KV state nor a valid length")
             if (mask.window_offsets is not None or attention.softcap) and not (
                 policy.table_launch and split_decode_head_dim(head_dim)
             ):
@@ -255,7 +276,8 @@ class AttentionBodyProvider:
             return reject("provider supports read-only or bounded stateful KV caches only")
         if stateful and query_length != 1:
             return reject("stateful KV attention supports one-token decode only")
-        if attention.softcap and not stateful:
+        if attention.softcap and mask.kind != "stateful_causal":
+            # Only the split-context decode body applies them (gated above).
             return reject("soft caps are declared for stateful decode only")
         if attention.prologues and not (
             stateful and policy.table_launch and split_decode_head_dim(head_dim)
@@ -647,6 +669,10 @@ def emit_attention_body(
         grouping.head_dim,
     )
     scale = attention.scale
+    if not _numerics_supported(attention.numerics):
+        raise UnsupportedAttentionBody("attention numerics are not BF16-or-float32 rounding")
+    score_round = _ROUNDINGS[attention.numerics.score_dtype]
+    probability_round = _ROUNDINGS[attention.numerics.probability_dtype]
 
     loads = {load.id: index for index, load in enumerate(program.loads)}
     required_loads = ("attention:q", "attention:k", "attention:v")
@@ -686,6 +712,8 @@ def emit_attention_body(
                 kv_length, scale, threads, workers, config.scratch.size_bytes,
                 prologues, decode_window(attention), attention.softcap,
                 decode_rates_of(config), publish_heads,
+                round_scores=bool(score_round),
+                round_probabilities=bool(probability_round),
             )
         if publish_heads:
             raise UnsupportedAttentionBody("only split-context decode publishes head counters")
@@ -769,7 +797,7 @@ def run(
                     else:
                         for d in cutlass.range_constexpr({head_dim}):
                             score = score + tensor_bindings[{loads["attention:q"]}][b, s, h, d].to(cutlass.Float32) * tensor_bindings[{loads["attention:new_k"]}][b, 0, kv_head, d].to(cutlass.Float32)
-                    score = score.to(cutlass.BFloat16).to(cutlass.Float32)
+                    score = score{score_round}
                     score = score * cutlass.Float32({scale!r})
                     scratch[base + key] = score
                     maximum = cute.arch.fmax(maximum, score, nan=True)
@@ -784,7 +812,7 @@ def run(
                 if total <= cutlass.Float32(0.0):
                     denominator = cutlass.Float32(1.0)
                 for key in cutlass.range(lane, current_length + cutlass.Int32(1), 32):
-                    scratch[base + key] = (scratch[base + key] / denominator).to(cutlass.BFloat16).to(cutlass.Float32)
+                    scratch[base + key] = (scratch[base + key] / denominator){probability_round}
                 cute.arch.sync_warp()
                 for d in cutlass.range(lane, {head_dim}, 32):
                     value = cutlass.Float32(0.0)
@@ -815,6 +843,9 @@ def run(
         )
 
     mask = attention.mask
+    # HF eager adds the mask to the BF16 scaled score and keeps BF16.
+    mask_round = ".to(cutlass.BFloat16)" if score_round else ""
+    vlen_bound = "attention:valid_length" in loads and query_length == 1
     if mask.kind == "additive_tensor":
         if "attention:mask" not in loads:
             raise UnsupportedAttentionBody("additive mask is not bound")
@@ -827,21 +858,24 @@ def run(
             if mask_head_is_broadcast
             else f"tensor_bindings[{loads['attention:mask']}][b, h, s, key]"
         )
-        mask_code = f"score = (score.to(cutlass.Float32) + ({mask_access}).to(cutlass.Float32)).to(cutlass.BFloat16)"
+        mask_code = f"score = (score.to(cutlass.Float32) + ({mask_access}).to(cutlass.Float32)){mask_round}"
     elif mask.kind == "typed_where":
         causal_offset = mask.causal_offset
         masked_value = mask.false_value
         if not isinstance(masked_value, (int, float)):
             raise UnsupportedAttentionBody("attention mask lacks a fill value")
         if isinstance(causal_offset, int):
-            mask_code = f"score = (score.to(cutlass.Float32) + cutlass.Float32({masked_value!r})).to(cutlass.BFloat16) if key > s + {causal_offset} else score"
+            mask_code = f"score = (score.to(cutlass.Float32) + cutlass.Float32({masked_value!r})){mask_round} if key > s + {causal_offset} else score"
         else:
             if "attention:mask" not in loads:
                 raise UnsupportedAttentionBody("typed attention mask is not bound")
             mask_load = next(load for load in program.loads if load.id == "attention:mask")
             mask_access = _attention_access(mask_load, "h", loads["attention:mask"])
-            mask_code = f"score = (score.to(cutlass.Float32) + cutlass.Float32({masked_value!r})).to(cutlass.BFloat16) if not {mask_access} else score"
+            mask_code = f"score = (score.to(cutlass.Float32) + cutlass.Float32({masked_value!r})){mask_round} if not {mask_access} else score"
     elif mask.kind == "none":
+        mask_code = "pass"
+    elif mask.kind == "stateful_causal" and vlen_bound and mask.window_offsets is None:
+        # The key loops stop at the valid length: no key past it is read.
         mask_code = "pass"
     else:
         raise UnsupportedAttentionBody("unsupported attention mask hook")
@@ -871,6 +905,8 @@ def run(
             decode_rates_of(config), publish_heads,
             stateful=False,
             valid_length_offset=attention.mask.valid_length_offset,
+            round_scores=bool(score_round),
+            round_probabilities=bool(probability_round),
         )
     if publish_heads:
         # A counted consumer would wait forever on counters this body never bumps.
@@ -881,7 +917,6 @@ def run(
         if out_store_4d
         else f"tensor_bindings[{len(program.loads)}][bh, s, d]"
     )
-    vlen_bound = "attention:valid_length" in loads and query_length == 1
     if vlen_bound:
         vlen_load = next(load for load in program.loads if load.id == "attention:valid_length")
         vlen_zeros = ", ".join("0" for _ in range(len(vlen_load.axes))) or "0"
@@ -945,8 +980,8 @@ def run(
                     score = cutlass.Float32(0.0)
                     for d in cutlass.range_constexpr({head_dim}):
                         score = score + {q_access}.to(cutlass.Float32) * {k_access}.to(cutlass.Float32)
-                    score = score.to(cutlass.BFloat16).to(cutlass.Float32)
-                    score = (score * cutlass.Float32({scale!r})).to(cutlass.BFloat16)
+                    score = score{score_round}
+                    score = (score * cutlass.Float32({scale!r})){mask_round}
                     {mask_code}
                     score = score.to(cutlass.Float32)
                     scratch[base + key] = score
@@ -962,7 +997,7 @@ def run(
                 if total <= cutlass.Float32(0.0):
                     denominator = cutlass.Float32(1.0)
                 for key in cutlass.range(lane, {kv_limit_expr}, 32):
-                    scratch[base + key] = (scratch[base + key] / denominator).to(cutlass.BFloat16).to(cutlass.Float32)
+                    scratch[base + key] = (scratch[base + key] / denominator){probability_round}
                 cute.arch.sync_warp()
                 for d in cutlass.range(lane, {head_dim}, 32):
                     value = cutlass.Float32(0.0)
@@ -1581,11 +1616,14 @@ def _split_decode_attention_body(
     publish_heads: bool = False,
     stateful: bool = True,
     valid_length_offset: int = 0,
+    round_scores: bool = True,
+    round_probabilities: bool = True,
 ) -> GeneratedAttentionBody:
     """One-token decode with each row's visible keys split into chunks that
     run on different CTAs (flash decoding), keeping the captured rounding
-    points: BF16 scores, FP32 softmax statistics, BF16 normalized
-    probabilities, and an FP32 value sum.
+    points: scores and normalized probabilities rounded to BF16 (or kept in
+    FP32 without ``round_scores`` / ``round_probabilities``), FP32 softmax
+    statistics, and an FP32 value sum.
 
     A row is one query head where spreading heads over CTAs pays more than
     sharing their key and value reads; from ``decode_packed_from`` visible
@@ -1633,6 +1671,8 @@ def _split_decode_attention_body(
                 # its smaller thread count are not modeled.
                 attention_staged_enabled() and units == 1 and stamp_base is None,
                 stateful=stateful,
+                round_scores=round_scores,
+                round_probabilities=round_probabilities,
             )
             for heads in dict.fromkeys(reached)
         ]
@@ -1791,6 +1831,8 @@ def _decode_variant(
     publish_heads: bool = False,
     staged_allowed: bool = False,
     stateful: bool = True,
+    round_scores: bool = True,
+    round_probabilities: bool = True,
 ) -> _DecodeVariant:
     """The item loop of split-context decode with ``heads_per_item`` query
     heads of one KV group per row, so each cached key and value row is read
@@ -1999,11 +2041,16 @@ def _decode_variant(
             f"{indent}score = cutlass.Float32({softcap!r}) * cute.math.tanh(score * cutlass.Float32({1.0 / softcap!r}))\n"
         )
 
+    # The captured policy's rounding (HF eager: BF16 scores and probabilities;
+    # PyTorch SDPA: neither).
+    score_round = ".to(cutlass.BFloat16).to(cutlass.Float32)" if round_scores else ""
+    probability_round = ".to(cutlass.BFloat16).to(cutlass.Float32)" if round_probabilities else ""
+
     def scores_for(row: str, key: str, indent: str) -> str:
         return "\n".join(
             f"{indent}score = cutlass.Float32(({query(g)} * {row})"
             ".reduce(cute.ReductionOp.ADD, cutlass.Float32(0.0), 0))\n"
-            f"{indent}score = score.to(cutlass.BFloat16).to(cutlass.Float32)\n"
+            f"{indent}score = score{score_round}\n"
             f"{indent}score = score * cutlass.Float32({scale!r})\n"
             + capped(indent)
             + f"{indent}{score_store(g, key, 'score')}\n"
@@ -2096,7 +2143,7 @@ def _decode_variant(
                 f"{indent}partial = partial + cute.arch.shuffle_sync_bfly(partial, offset={o})\n" for o in shuffles
             )
             + f"{indent}if score_valid:\n"
-            f"{indent}    score = partial.to(cutlass.BFloat16).to(cutlass.Float32)\n"
+            f"{indent}    score = partial{score_round}\n"
             f"{indent}    score = score * cutlass.Float32({scale!r})\n"
             + capped(f"{indent}    ")
             + f"{indent}    {score_store(g, 'score_key', 'score')}\n"
@@ -2230,7 +2277,7 @@ def _decode_variant(
                 f"{body}score_key = score_key0 + {8 * (i // 2)}\n"
                 f"{body}score_head = mma_t * 2 + {i % 2}\n"
                 f"{body}if score_key < cached_stop and score_head < {groups}:\n"
-                f"{body}    score = score_acc[{i}].to(cutlass.BFloat16).to(cutlass.Float32)\n"
+                f"{body}    score = score_acc[{i}]{score_round}\n"
                 f"{body}    score = score * cutlass.Float32({scale!r})\n"
                 + capped(f"{body}    ")
                 + f"{body}    {score_store_dynamic('score_head', 'score_key', 'score')}\n"
@@ -2494,7 +2541,7 @@ def _decode_variant(
         "                if denominator <= cutlass.Float32(0.0):\n"
         "                    denominator = cutlass.Float32(1.0)\n"
         f"                probability = (cute.exp({score_load(g, 'key')} - scratch[{layout.row_stats + 2 * g}]) / denominator)"
-        ".to(cutlass.BFloat16).to(cutlass.Float32)\n"
+        f"{probability_round}\n"
         f"                {score_store(g, 'key', 'probability')}"
         for g in range(groups)
     )
@@ -2630,7 +2677,7 @@ def _decode_variant(
                 f"{npad}partial = cutlass.Float32((query_part_{g} * new_part).reduce(cute.ReductionOp.ADD, cutlass.Float32(0.0), 0)){weight}\n"
                 + "".join(f"{npad}partial = partial + cute.arch.shuffle_sync_bfly(partial, offset={o})\n" for o in shuffles)
                 + f"{npad}if lane == 0:\n"
-                f"{npad}    score = partial.to(cutlass.BFloat16).to(cutlass.Float32)\n"
+                f"{npad}    score = partial{score_round}\n"
                 f"{npad}    score = score * cutlass.Float32({scale!r})\n"
                 + capped(f"{npad}    ")
                 + f"{npad}    {score_store(g, 'current_length', 'score')}\n"

@@ -12,8 +12,10 @@ and elementwise chains.
 
 from .attention import (
     ATTENTION_OP,
+    FLEX_NUMERICS,
     HF_EAGER_NUMERICS,
     KV_ATTENTION_OP,
+    SDPA_NUMERICS,
     Attention,
     CacheEffects,
     HeadGrouping,
@@ -34,6 +36,7 @@ Semantics = Attention | GemmEpilogue | ReductionPrologue | RMSNorm | Rope | Scal
 
 __all__ = [
     "ATTENTION_OP",
+    "FLEX_NUMERICS",
     "HF_EAGER_NUMERICS",
     "KV_ATTENTION_OP",
     "Attention",
@@ -48,6 +51,7 @@ __all__ = [
     "LinearRecurrence",
     "Rope",
     "ReductionPrologue",
+    "SDPA_NUMERICS",
     "ScalarChain",
     "Semantics",
     "ViewPlusGemm",

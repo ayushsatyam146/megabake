@@ -296,6 +296,8 @@ def run(
 
 def emit_reduction_body(program: TensorProgram, config: BodyConfig) -> GeneratedReductionBody:
     _validate_reduction_body(program, config)
+    if _ordered_reduction_operator(program.combine) == "argmax":
+        return _emit_argmax_reduction_body(program, config)
 
     threads = config.participants.participating_threads
     warps = threads // 32
@@ -397,6 +399,117 @@ def run(
             value = {post.code}
             if thread == 0:
                 output[{output_coordinates}] = value
+            cute.arch.sync_threads()
+"""
+    output_count = 1
+    for size in program.store.shape:
+        output_count *= size
+    return GeneratedReductionBody(
+        source=source,
+        threads_per_cta=threads,
+        reduction_tile=threads,
+        tile_count=output_count,
+        scratch_elements=warps,
+    )
+
+
+# Key bits below an argmax value: 0xFFFFFFFF - index, so the lower index of
+# two equal values has the larger key.
+_ARGMAX_INDEX_MASK = 0xFFFFFFFF
+
+
+def _emit_argmax_reduction_body(
+    program: TensorProgram, config: BodyConfig
+) -> GeneratedReductionBody:
+    """One output row per CTA, matching ``torch.argmax``: a NaN beats every
+    number, equal values (+0.0 and -0.0 included) keep the lowest index.
+
+    Each (value, index) packs into one Int64 key whose signed order is that
+    order: the value's Float32 bits made order-preserving above (NaN made
+    the largest, -0.0 made +0.0), ``0xFFFFFFFF - index`` below. Threads, warps
+    and the CTA then reduce with an integer maximum, and the index is
+    unpacked from the winning key."""
+    threads = config.participants.participating_threads
+    warps = threads // 32
+    output_domains = [
+        domain for domain in program.iteration_domains if domain.axis not in program.reduction_axes
+    ]
+    reduction_domain = next(
+        domain for domain in program.iteration_domains if domain.axis in program.reduction_axes
+    )
+    axis_coordinates = {domain.axis: f"o{index}" for index, domain in enumerate(output_domains)}
+    reduction_coordinate = f"r{program.reduction_axes.index(reduction_domain.axis)}"
+    input_value_ids = tuple(dict.fromkeys(load.value_id for load in program.loads))
+    binding_indices = {value_id: index for index, value_id in enumerate(input_value_ids)}
+    load_indices = {load.id: binding_indices[load.value_id] for load in program.loads}
+    # The compared value is combine's non-accumulator operand, so a fused
+    # producer (ops.prologue) is evaluated, not skipped.
+    assert isinstance(program.combine, Binary)
+    compared = (
+        program.combine.rhs
+        if _expression_has_accumulator(program.combine.lhs)
+        else program.combine.lhs
+    )
+    value = _cast_expression(
+        _emit_expression(
+            compared,
+            load_indices,
+            {**axis_coordinates, reduction_domain.axis: reduction_coordinate},
+            program.loads,
+        ),
+        "torch.float32",
+    )
+    coordinate_lines = _coordinate_lines(program.store.shape, program.store.strides, "output_index")
+    output_coordinates = ", ".join(axis_coordinates[domain.axis] for domain in output_domains)
+    binding_type = ", ".join("cute.Tensor" for _ in range(len(input_value_ids) + 1))
+    output_type = _cutlass_type(program.store.dtype)
+    mask = _ARGMAX_INDEX_MASK
+    source = f"""import cutlass
+import cutlass.cute as cute
+from megabake.runtime import f32_to_bits
+
+
+@cute.kernel
+def run(
+    work_iterator: cute.Tensor,
+    tensor_bindings: tuple[{binding_type}],
+    scratch: cute.Tensor,
+    epilogue,
+):
+    block, _, _ = cute.arch.block_idx()
+    thread, _, _ = cute.arch.thread_idx()
+    workers, _, _ = cute.arch.grid_dim()
+    warp = thread // 32
+    lane = thread % 32
+    output = tensor_bindings[{len(input_value_ids)}]
+    output_count = cute.size(output)
+    for tile in cutlass.range(block, cute.size(work_iterator), workers):
+        output_index = work_iterator[tile]
+        if output_index < output_count:
+{coordinate_lines}            best = cutlass.Int64({-(2**63)})
+            for reduction_index in {_strided_range("thread", reduction_domain.size, threads)}:
+                {reduction_coordinate} = reduction_index
+                bits = f32_to_bits({value.code})
+                if (bits & cutlass.Int32(0x7FFFFFFF)) > cutlass.Int32(0x7F800000):
+                    bits = cutlass.Int32(0x7FC00000)
+                if bits == cutlass.Int32({-(2**31)}):
+                    bits = cutlass.Int32(0)
+                if bits < cutlass.Int32(0):
+                    bits = bits ^ cutlass.Int32(0x7FFFFFFF)
+                key = (cutlass.Int64(bits) << 32) | (cutlass.Int64({mask}) - cutlass.Int64(reduction_index))
+                if key > best:
+                    best = key
+            best = cute.arch.warp_reduction_max(best)
+            if lane == 0:
+                scratch[block, warp] = best
+            cute.arch.sync_threads()
+            if thread == 0:
+                best = scratch[block, 0]
+                for warp_index in cutlass.range_constexpr(1, {warps}):
+                    partial = scratch[block, warp_index]
+                    if partial > best:
+                        best = partial
+                output[{output_coordinates}] = (cutlass.Int64({mask}) - (best & cutlass.Int64({mask}))).to({output_type})
             cute.arch.sync_threads()
 """
     output_count = 1
@@ -847,15 +960,23 @@ def _validate_reduction_body(program: TensorProgram, config: BodyConfig) -> None
         raise UnsupportedReductionBody("reduction body generator supports one reduction axis")
     if program.init is None or program.post is None or program.accumulator_dtype is None:
         raise UnsupportedReductionBody("reduction body requires complete reduction state")
-    if _ordered_reduction_operator(program.combine) not in {"add", "maximum"}:
+    operator_kind = _ordered_reduction_operator(program.combine)
+    if operator_kind not in {"add", "maximum", "argmax"}:
         raise UnsupportedReductionBody(
-            "reduction body generator supports ordered addition or maximum"
+            "reduction body generator supports ordered addition, maximum or argmax"
         )
-    if (
-        _ordered_reduction_operator(program.combine) == "maximum"
-        and program.accumulator_dtype != "torch.float32"
-    ):
+    if operator_kind == "maximum" and program.accumulator_dtype != "torch.float32":
         raise UnsupportedReductionBody("maximum reduction requires a float32 accumulator")
+    if operator_kind == "argmax":
+        if program.accumulator_dtype != "torch.int64":
+            raise UnsupportedReductionBody("argmax reduction requires an int64 accumulator")
+        extent = next(
+            domain.size
+            for domain in program.iteration_domains
+            if domain.axis in program.reduction_axes
+        )
+        if extent >= 2**31:
+            raise UnsupportedReductionBody("argmax indices must fit the key's low 32 bits")
     if program.init.dtype != program.accumulator_dtype:
         raise UnsupportedReductionBody("initializer and accumulator dtypes differ")
 

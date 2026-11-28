@@ -173,6 +173,83 @@ def eliminate_common_subexpressions(graph_module: Any) -> None:
     graph.lint()
 
 
+def prune_unread_flex_block_mask(graph_module: Any) -> None:
+    """Detach the sparse block indices from each ``flex_attention`` call's
+    block mask and erase what computed only them: ``create_block_mask``'s
+    ``aten.sort``, ``index_put_`` and friends, which have no lowering.
+
+    MegaBake's lowering (lowering._flex_attention_canonical_program) reads
+    only ``(Q_LEN, KV_LEN, ..., Q_BLOCK_SIZE, KV_BLOCK_SIZE, mask_mod)`` of
+    ``BlockMask.as_tuple()``, and so does flex_attention's math path, which
+    teacher-forced verification evaluates (mask_mod over every key): the
+    block counts and indices (slots 2 to len - 4) serve only the Triton
+    kernel, which never runs. Their construction would otherwise run on
+    every call, and its multi-axis block sums have no generic body."""
+    flex = getattr(getattr(torch.ops, "higher_order", None), "flex_attention", None)
+    if flex is None:
+        return
+    graph = graph_module.graph
+    detached: list[torch.fx.Node] = []
+    for node in graph.nodes:
+        if node.op != "call_function" or node.target is not flex or len(node.args) < 5:
+            continue
+        block_mask = node.args[4]
+        if not isinstance(block_mask, (tuple, list)) or len(block_mask) < 6:
+            continue
+        sparse = range(2, len(block_mask) - 3)
+        detached.extend(block_mask[i] for i in sparse if isinstance(block_mask[i], torch.fx.Node))
+        node.args = (
+            *node.args[:4],
+            tuple(None if i in sparse else entry for i, entry in enumerate(block_mask)),
+            *node.args[5:],
+        )
+    if not detached:
+        return
+    # Only what the detached indices were computed from can have died, with
+    # the in-place writes into those tensors (their readers name the tensor,
+    # not the write, so a write is no argument of what it feeds).
+    candidates: set[torch.fx.Node] = set()
+    pending = list(detached)
+    while pending:
+        node = pending.pop()
+        if node in candidates or node.op in {"placeholder", "output"}:
+            continue
+        candidates.add(node)
+        pending.extend(node.all_input_nodes)
+        pending.extend(user for user in node.users if node in _mutated_arguments(user))
+    # Live: read by a node outside the candidates, or a mutation of a live
+    # tensor or of one the candidates did not create (so not private to them).
+    live: set[torch.fx.Node] = set()
+    changed = True
+    while changed:
+        changed = False
+        for node in candidates - live:
+            outside_reader = any(user not in candidates or user in live for user in node.users)
+            mutated = _mutated_arguments(node)
+            needed_mutation = any(arg not in candidates or arg in live for arg in mutated)
+            if outside_reader or needed_mutation:
+                live.add(node)
+                changed = True
+    order = {node: index for index, node in enumerate(graph.nodes)}
+    for node in sorted(candidates - live, key=order.__getitem__, reverse=True):
+        graph.erase_node(node)
+    graph.lint()
+
+
+def _mutated_arguments(node: torch.fx.Node) -> list[torch.fx.Node]:
+    """The node arguments an in-place op's schema says it writes."""
+    schema = getattr(node.target, "_schema", None)
+    if node.op != "call_function" or schema is None or not schema.is_mutable:
+        return []
+    return [
+        argument
+        for argument, declared in zip(node.args, schema.arguments)
+        if isinstance(argument, torch.fx.Node)
+        and declared.alias_info is not None
+        and declared.alias_info.is_write
+    ]
+
+
 def _is_mutating(target: Any) -> bool:
     schema = getattr(target, "_schema", None)
     return schema is not None and schema.is_mutable
@@ -657,6 +734,7 @@ def _prepare_fx_graph(
         with internals.V.set_fake_mode(fake_mode), internals.cuda_device_context(prepared_graph):
             internals.recursive_post_grad_passes(prepared_graph, is_inference=True)
         split_to_slices(prepared_graph)
+        prune_unread_flex_block_mask(prepared_graph)
         eliminate_common_subexpressions(prepared_graph)
         prepared_graph.recompile()
         final_graphs.append(prepared_graph)

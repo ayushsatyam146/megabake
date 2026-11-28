@@ -635,9 +635,9 @@ def _emit_generic_module(
     )
     launch_smem = "" if has_g0 else f"        smem={shared_memory_bytes},\n"
     runtime_import = (
-        "from megabake.runtime import cooperative_event_worker_loop, publish_event, trap_if, wait_for_event"
+        "from megabake.runtime import cooperative_event_worker_loop, f32_to_bits, publish_event, trap_if, wait_for_event"
         if event_schedule is not None
-        else "from megabake.runtime import cooperative_worker_loop, grid_barrier, trap_if"
+        else "from megabake.runtime import cooperative_worker_loop, f32_to_bits, grid_barrier, trap_if"
     )
     kernel_arguments = [
         "ready: cute.Tensor",
@@ -2066,6 +2066,7 @@ from megabake.runtime import (
     counting_grid_barrier,
     counting_grid_wait,
     cp_async_shared,
+    f32_to_bits,
     ldmatrix_x4,
     mma_bf16_16816,
     pack_bf16x2,

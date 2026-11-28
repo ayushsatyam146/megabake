@@ -62,7 +62,7 @@ def gemv_enabled() -> bool:
 
 
 def gemv_paired_enabled() -> bool:
-    return os.environ.get("MEGABAKE_GEMV_PAIRED", "1") == "1"
+    return os.environ.get("MEGABAKE_GEMV_PAIRED", "0") == "1"
 
 
 @dataclass(frozen=True)

@@ -199,6 +199,20 @@ HF_EAGER_NUMERICS = NumericalPolicy(
     "torch.bfloat16", "torch.float32", "torch.bfloat16", "torch.float32"
 )
 
+# PyTorch's fused SDPA kernels keep Q @ K.T and the softmax in float32: no
+# score is rounded to BF16, before scaling or after, and no normalized
+# probability is (only the MMA operand exp(s - m) is, unnormalized).
+SDPA_NUMERICS = NumericalPolicy(
+    "torch.float32", "torch.float32", "torch.float32", "torch.float32"
+)
+# flex_attention's reference (torch._higher_order_ops.flex_attention's math
+# path, what an uncompiled call and teacher-forced verification evaluate):
+# float32 scores and softmax, normalized probabilities rounded to the query
+# dtype before ``@ value``.
+FLEX_NUMERICS = NumericalPolicy(
+    "torch.float32", "torch.float32", "torch.bfloat16", "torch.float32"
+)
+
 
 @dataclass(frozen=True)
 class Mask:
@@ -819,7 +833,7 @@ def sdpa_candidates(graph: ComputeGraph) -> tuple[RegionCandidate, ...]:
                 tensor_program=program,
                 semantics=Attention(
                     algorithm="stable_softmax",
-                    numerics=HF_EAGER_NUMERICS,
+                    numerics=SDPA_NUMERICS,
                     q=q_load,
                     k=k_load,
                     v=v_load,
@@ -860,6 +874,7 @@ def flex_projection_program(
     kv_heads, kv_len = k.shape[1], k.shape[2]
     if q_heads % kv_heads != 0 or v.shape != k.shape or k.shape[3] != head_dim:
         raise UnsupportedLowering("flex_attention K/V head shapes are incompatible with Q")
+    valid_length = sem.get("valid_length")
     prog = attention_tensor_program(
         result.id,
         q_root,
@@ -871,7 +886,13 @@ def flex_projection_program(
         (1, 1, 1),
         None,
         graph,
+        valid_length_value=valid_length if q_len == 1 else None,
     )
+    if valid_length is not None and not any(
+        load.id == "attention:valid_length" for load in prog.loads
+    ):
+        # The mask is the valid length: without it every key would be seen.
+        raise UnsupportedLowering("flex_attention valid length lacks static metadata")
     if prog is None:
         raise UnsupportedLowering("flex_attention operands lack static layouts")
     batch_stride, head_stride, seq_stride, dim_stride = result.strides
@@ -886,6 +907,25 @@ def flex_projection_program(
             target_shape=result.shape,
         ),
     )
+
+
+def _flex_mod_attributes(flex_op: Op, graph: ComputeGraph) -> tuple[Op, ...]:
+    """The ``get_attr`` ops of a flex call's ``score_mod`` and ``mask_mod``
+    graphs, which only this call reads. They are compile-time subgraphs
+    (lowering._flex_submodule) with no device value, so the region that
+    evaluates the mods owns them."""
+    owned: list[Op] = []
+    for value_id in dict.fromkeys(flex_op.operands):
+        value = graph.values[value_id]
+        producer = producer_of(value_id, graph)
+        if (
+            value.kind == "attribute"
+            and value.shape is None
+            and producer is not None
+            and set(value.users) == {flex_op.id}
+        ):
+            owned.append(producer)
+    return tuple(owned)
 
 
 def flex_candidates(graph: ComputeGraph) -> tuple[RegionCandidate, ...]:
@@ -921,15 +961,29 @@ def flex_candidates(graph: ComputeGraph) -> tuple[RegionCandidate, ...]:
         batch, q_heads, q_len, head_dim = q_load.source_shape
         kv_heads = k_load.source_shape[1]
         scale = sem["scale"] if sem["scale"] is not None else head_dim**-0.5
-        # The lowering admitted only mask_mod ``q_idx >= kv_idx`` on raw
-        # indices (no cache offset), so key k is masked past query s.
-        mask_desc = Mask("typed_where", causal_offset=0, false_value=float("-inf"))
+        if sem.get("valid_length") is None:
+            # mask_mod ``q_idx >= kv_idx`` on raw indices (no cache offset):
+            # key k is masked past query s.
+            mask_desc = Mask("typed_where", causal_offset=0, false_value=float("-inf"))
+        else:
+            # One-token decode over keys [valid - window, valid) of a static
+            # cache (lowering._flex_decode_bounds).
+            window = int(sem.get("window") or 0)
+            mask_desc = Mask(
+                "stateful_causal",
+                window_offsets=(1 - window, 0) if window else None,
+                false_value=float("-inf"),
+                valid_length_offset=int(sem.get("valid_length_offset") or 0),
+            )
         _, q_views = _unwrap_gqa_head_view(sem["q"], graph)
         _, k_views = _unwrap_gqa_head_view(sem["k"], graph)
         _, v_views = _unwrap_gqa_head_view(sem["v"], graph)
         output_id = operation.results[0]
         boundary_output, _ = _boundary_output_path(output_id, graph)
-        ops = ordered_operations((*q_views, *k_views, *v_views, flex_op, operation), graph)
+        ops = ordered_operations(
+            (*q_views, *k_views, *v_views, *_flex_mod_attributes(flex_op, graph), flex_op, operation),
+            graph,
+        )
         found.append(
             RegionCandidate(
                 id=f"region:{operation.id.removeprefix('op:')}:flex_attention",
@@ -939,7 +993,7 @@ def flex_candidates(graph: ComputeGraph) -> tuple[RegionCandidate, ...]:
                 tensor_program=program,
                 semantics=Attention(
                     algorithm="stable_softmax",
-                    numerics=HF_EAGER_NUMERICS,
+                    numerics=FLEX_NUMERICS,
                     q=q_load,
                     k=k_load,
                     v=v_load,

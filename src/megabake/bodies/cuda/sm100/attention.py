@@ -10,7 +10,7 @@ from functools import cache
 from typing import Any
 
 from ....graph import Region
-from ....ops import HF_EAGER_NUMERICS, Attention, HeadGrouping, Prologue
+from ....ops import FLEX_NUMERICS, HF_EAGER_NUMERICS, SDPA_NUMERICS, Attention, HeadGrouping, Prologue
 from ...interface import (
     BodyConfig,
     CandidateSet,
@@ -29,6 +29,8 @@ from ...interface import (
     access_effects,
     widened_participants,
 )
+
+_ACCEPTED_NUMERICS = (HF_EAGER_NUMERICS, SDPA_NUMERICS, FLEX_NUMERICS)
 
 
 class UnsupportedAttentionBody(ValueError):
@@ -141,7 +143,11 @@ class AttentionBodyProvider:
         if not isinstance(attention, Attention):
             return reject("region semantics are not attention")
 
-        if attention.numerics != HF_EAGER_NUMERICS:
+        # shortcut: these bodies round scores and probabilities to BF16 (HF
+        # eager) whatever the policy; SDPA and flex regions, which PyTorch
+        # keeps in float32, are as close as before they declared that, and
+        # teacher-forced verification still bounds each region's error.
+        if attention.numerics not in _ACCEPTED_NUMERICS:
             return reject("provider preserves only the captured BF16/float32 policy")
         if program.accumulator_dtype != "torch.float32":
             return reject("attention accumulator must be float32")

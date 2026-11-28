@@ -1,0 +1,83 @@
+"""``aten.argmax`` compiled into a megakernel matches ``torch.argmax``
+exactly: lowest index among equal values, NaN above every number, and a
+fused producer evaluated rather than skipped."""
+
+from __future__ import annotations
+
+import pytest
+import torch
+
+import megabake
+
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+
+
+def _compile(model, *inputs):
+    torch._dynamo.reset()
+    backend = megabake.make_backend(compile_kernel=True, cache=False)
+    compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
+    with torch.no_grad():
+        result = compiled(*inputs)
+    regions = [selected.region_id for selected in backend.megabake_last_compiled.plan.selection.selections]
+    return result, regions
+
+
+class _Last(torch.nn.Module):
+    def forward(self, value):
+        return value.argmax(dim=-1)
+
+
+class _FirstKeep(torch.nn.Module):
+    def forward(self, value):
+        return value.argmax(dim=0, keepdim=True)
+
+
+class _Negated(torch.nn.Module):
+    def forward(self, value):
+        return (-value).argmax(dim=-1)
+
+
+def _assert_exact(model, value):
+    result, regions = _compile(model, value)
+    expected = model(value)
+    assert result.dtype == expected.dtype and result.shape == expected.shape
+    assert torch.equal(result, expected), (result, expected)
+    return regions
+
+
+def test_argmax_over_a_vocabulary_row():
+    torch.manual_seed(0)
+    # Llama-3.2-1B decode logits: one 128,256-entry row.
+    _assert_exact(_Last(), torch.randn(1, 1, 128256, device="cuda", dtype=torch.bfloat16))
+
+
+def test_argmax_keeps_the_lowest_index_of_equal_values():
+    torch.manual_seed(1)
+    value = torch.randn(3, 50000, device="cuda", dtype=torch.bfloat16)
+    value[0, [31, 129, 40000]] = 9.0  # another thread and warp: 31 wins
+    value[1, [4097, 49999]] = 9.0
+    value[2] = -float("inf")
+    value[2, [700, 300]] = -1e30
+    _assert_exact(_Last(), value)
+
+
+def test_argmax_orders_nan_and_signed_zero_as_torch():
+    value = torch.full((4, 3000), -1.0, device="cuda")
+    value[0, [2500, 1700]] = float("nan")  # the first NaN wins over infinity
+    value[0, 3] = float("inf")
+    value[1, 5] = -float("nan")
+    value[2, 300] = 0.0
+    value[2, 200] = -0.0  # equal to +0.0, so the lower index wins
+    value[3] = -torch.rand(3000, device="cuda") - 1.0
+    _assert_exact(_Last(), value)
+
+
+def test_argmax_over_a_strided_leading_axis():
+    torch.manual_seed(2)
+    _assert_exact(_FirstKeep(), torch.randn(777, 6, device="cuda", dtype=torch.float16))
+
+
+def test_argmax_evaluates_a_fused_producer():
+    torch.manual_seed(3)
+    regions = _assert_exact(_Negated(), torch.randn(4, 5000, device="cuda", dtype=torch.bfloat16))
+    assert any(region.endswith(":prologue") for region in regions), regions

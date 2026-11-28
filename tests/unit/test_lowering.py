@@ -994,3 +994,144 @@ def test_in_place_state_write_lowers_into_the_input():
     assert write.tensor_program is not None
     assert write.tensor_program.store.owns_storage is False
     assert write.operands[0] in graph.inputs
+
+
+def _argmax_operation(model: torch.nn.Module, value: torch.Tensor):
+    graph = lower_semantics(_import(model, value))
+    return next(
+        operation
+        for operation in graph.ops.values()
+        if operation.attributes["target"] == "aten.argmax.default"
+    )
+
+
+def test_argmax_lowers_to_an_index_reduction_comparing_float32_values():
+    class Model(torch.nn.Module):
+        def forward(self, logits):
+            return logits.argmax(dim=-1)
+
+    argmax = _argmax_operation(Model(), torch.randn(2, 1, 50, dtype=torch.bfloat16))
+    program = argmax.tensor_program
+    assert program is not None and program.family == "reduction"
+    assert program.accumulator_dtype == "torch.int64"
+    assert program.store.dtype == "torch.int64" and program.store.shape == (2, 1)
+    assert isinstance(program.combine, Binary) and program.combine.operator == "argmax"
+    assert isinstance(program.combine.lhs, Accumulator)
+    # The compared value is the element in float32, not the int64 index.
+    assert program.combine.rhs.dtype == "torch.float32"
+
+
+@pytest.mark.parametrize("dtype", [torch.float64, torch.int32])
+def test_argmax_rejects_values_float32_cannot_order_exactly(dtype):
+    class Model(torch.nn.Module):
+        def forward(self, logits):
+            return logits.argmax(dim=-1)
+
+    argmax = _argmax_operation(Model(), torch.arange(12).reshape(3, 4).to(dtype))
+    assert argmax.tensor_program is None
+    assert "inexactly in Float32" in argmax.numerical_rules["reason"]
+
+
+def _mask_mod(function) -> torch.fx.GraphModule:
+    return torch.fx.symbolic_trace(function)
+
+
+@pytest.mark.parametrize(
+    ("function", "expected"),
+    [
+        # Hugging Face StaticCache decode: kv_idx + kv_offset <= q_idx + q_offset.
+        (lambda b, h, q, kv, pos: kv + 0 <= q + pos, ("value:pos", 1, 0)),
+        (lambda b, h, q, kv, pos: kv < pos, ("value:pos", 0, 0)),
+        (lambda b, h, q, kv, pos: pos > kv, ("value:pos", 0, 0)),
+        (lambda b, h, q, kv, pos: pos + 2 >= kv, ("value:pos", 3, 0)),
+        (lambda b, h, q, kv, pos: kv - pos <= 0, ("value:pos", 1, 0)),
+        # A bound the static cache implies is dropped.
+        (lambda b, h, q, kv, pos: (kv <= q + pos) & (kv < 600), ("value:pos", 1, 0)),
+        (lambda b, h, q, kv, pos: (kv >= 0) & (kv <= pos), ("value:pos", 1, 0)),
+        # Sliding windows over the same position: the last w keys.
+        (lambda b, h, q, kv, pos: (kv <= q + pos) & (kv > q + pos - 4), ("value:pos", 1, 4)),
+        (lambda b, h, q, kv, pos: (pos - kv < 4) & (kv <= pos), ("value:pos", 1, 4)),
+    ],
+)
+def test_flex_decode_mask_bounds_keys_by_one_position(function, expected):
+    from megabake.lowering import _flex_decode_bounds
+
+    assert _flex_decode_bounds(_mask_mod(function), ["value:pos"], 527) == expected
+
+
+@pytest.mark.parametrize(
+    "function",
+    [
+        lambda b, h, q, kv, pos: kv <= q,  # no position: not a decode cache bound
+        lambda b, h, q, kv, pos: kv < 100,  # a static bound the cache does not imply
+        lambda b, h, q, kv, pos: kv * 2 <= pos,
+        lambda b, h, q, kv, pos: (kv <= pos) | (kv < 3),
+        lambda b, h, q, kv, pos: (kv <= pos) & (kv < pos + 5),  # two upper bounds
+        lambda b, h, q, kv, pos: (kv <= pos) & (kv > pos + 3),  # empty window
+        lambda b, h, q, kv, pos: kv <= b + pos,
+    ],
+)
+def test_flex_decode_mask_rejects_other_masks(function):
+    from megabake.lowering import _flex_decode_bounds
+
+    assert _flex_decode_bounds(_mask_mod(function), ["value:pos"], 527) is None
+
+
+def test_flex_decode_mask_needs_both_bounds_on_one_position():
+    from megabake.lowering import _flex_decode_bounds
+
+    window = _mask_mod(lambda b, h, q, kv, pos, start: (kv <= pos) & (kv >= start))
+    assert _flex_decode_bounds(window, ["value:pos", "value:start"], 527) is None
+    # A buffer that is no one-element integer tensor cannot bound the keys.
+    assert _flex_decode_bounds(_mask_mod(lambda b, h, q, kv, pos: kv <= pos), [None], 527) is None
+
+
+class _FlexDecode(torch.nn.Module):
+    """One-token decode over a static cache, masked as Hugging Face's
+    StaticCache does: keys up to a position tensor the mask reads."""
+
+    def forward(self, query, key, value, position):
+        from torch.nn.attention.flex_attention import create_block_mask, flex_attention
+
+        def mask_mod(batch, head, q_idx, kv_idx):
+            return kv_idx <= q_idx + position
+
+        block_mask = create_block_mask(mask_mod, 1, 1, 1, key.shape[2], device=query.device)
+        return flex_attention(query, key, value, block_mask=block_mask)
+
+
+def test_flex_decode_lowers_with_its_operands_and_valid_length():
+    from megabake import canonicalize_semantics, make_backend
+
+    query = torch.randn(1, 4, 1, 16)
+    key, value = torch.randn(1, 4, 40, 16), torch.randn(1, 4, 40, 16)
+    position = torch.tensor(25)
+    backend = make_backend(mode="decode", compile_kernel=False, cache=False)
+    with torch.no_grad():
+        torch.compile(_FlexDecode(), backend=backend, fullgraph=True)(query, key, value, position)
+    prepared = backend.megabake_last_prepared
+    # The block indices create_block_mask computes (aten.sort, index_put_)
+    # serve only the Triton kernel and are pruned.
+    targets = {str(node.target) for node in prepared.graph.graph.nodes}
+    assert not any("sort" in target or "index_put" in target for target in targets), targets
+    graph = canonicalize_semantics(import_fx(prepared.graph, prepared.context))
+    # Every op lowers, the mods' get_attr subgraphs included: compilation
+    # stops before planning on any op without a program.
+    unresolved = [op.id for op in graph.ops.values() if op.tensor_program is None]
+    assert not unresolved, unresolved
+    flex = next(
+        operation
+        for operation in graph.ops.values()
+        if isinstance(operation.tensor_program, CanonicalProgram)
+        and operation.tensor_program.family == "flex_attention"
+    )
+    semantics = flex.tensor_program.semantics
+    assert [semantics[name] for name in ("q", "k", "v")] == list(flex.operands[:3])
+    # The position the mask reads: the graph's one 0-d integer input.
+    (position_id,) = (
+        value_id
+        for value_id in graph.inputs
+        if graph.values[value_id].shape == () and graph.values[value_id].dtype == "torch.int64"
+    )
+    assert semantics["valid_length"] == position_id
+    assert (semantics["valid_length_offset"], semantics["window"]) == (1, 0)

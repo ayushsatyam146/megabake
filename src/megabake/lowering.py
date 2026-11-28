@@ -683,6 +683,27 @@ def _constant_program(node: torch.fx.Node, op: Op, graph: ComputeGraph) -> Tenso
     )
 
 
+def _attribute_program(
+    node: torch.fx.Node, op: Op, graph: ComputeGraph
+) -> TensorProgram | CanonicalProgram:
+    """A ``get_attr``: a traced subgraph (a flex_attention ``score_mod`` or
+    ``mask_mod``) is a compile-time value with no device data, which the
+    region evaluating it owns (ops.attention._flex_mod_attributes); any
+    other attribute must be a scalar tensor."""
+    module = getattr(graph.runtime_context, "graph", None)
+    for name in str(node.target).split("."):
+        module = getattr(module, name, None)
+    if isinstance(module, torch.fx.GraphModule):
+        return CanonicalProgram(
+            family="graph_attribute",
+            source_target=str(node.target),
+            decomposition="traced subgraph read at compile time",
+            result_roles=("module",),
+            semantics={},
+        )
+    return _attribute_constant_program(node, op, graph)
+
+
 def _attribute_constant_program(node: torch.fx.Node, op: Op, graph: ComputeGraph) -> TensorProgram:
     result = _result_value(op, graph)
     value = node.meta.get("val")
@@ -1288,11 +1309,12 @@ def _flex_attention_canonical_program(
     (ops.attention.flex_candidates).
 
     That region is causal attention with an optional soft cap, so the call
-    lowers only when its mods are exactly that: ``mask_mod`` is ``q_idx >=
-    kv_idx``, ``score_mod`` the identity or ``cap * tanh(score / cap)``, and
-    neither reads tensors. Hugging Face's StaticCache decode mask offsets the
-    query by the cache position (a tensor the mask reads), which the region
-    does not model; such calls stay unlowered rather than mask wrongly."""
+    lowers only when its mods are exactly that: ``score_mod`` is the identity
+    or ``cap * tanh(score / cap)`` and reads no tensors, and ``mask_mod`` is
+    ``q_idx >= kv_idx`` or, for one-token decode, bounds ``kv_idx`` by a
+    one-element integer buffer it reads (Hugging Face's StaticCache mask,
+    ``kv_idx <= q_idx + q_offset``; see _flex_decode_bounds). Other mods stay
+    unlowered rather than mask wrongly."""
     if len(node.args) < 5:
         raise UnsupportedLowering("flex_attention expects q, k, v, score_mod, and block_mask")
     query = _node_value(node.args[0], graph)
@@ -1309,19 +1331,41 @@ def _flex_attention_canonical_program(
     mask_buffers = (
         node.args[8] if len(node.args) > 8 else node.kwargs.get("mask_mod_other_buffers", ())
     )
-    if score_buffers or mask_buffers:
-        raise UnsupportedLowering("flex_attention mods that read tensors are not modeled")
+    if score_buffers:
+        raise UnsupportedLowering("flex_attention score_mods that read tensors are not modeled")
     # BlockMask.as_tuple(): (Q_LEN, KV_LEN, kv_num_blocks, kv_indices, ...,
-    # Q_BLOCK_SIZE, KV_BLOCK_SIZE, mask_mod).
+    # Q_BLOCK_SIZE, KV_BLOCK_SIZE, mask_mod). The block counts and indices
+    # (frontend.prune_unread_flex_block_mask detaches them) only skip blocks
+    # mask_mod masks entirely; the region evaluates the mask itself.
     if (
         not isinstance(block_mask, (tuple, list))
         or len(block_mask) < 6
-        or not isinstance(block_mask[2], torch.fx.Node)
         or not isinstance(block_mask[-2], int)
     ):
         raise UnsupportedLowering("flex_attention block mask has an unknown layout")
-    if not _flex_mask_mod_is_causal(_flex_submodule(block_mask[-1], graph)):
-        raise UnsupportedLowering("flex_attention mask_mod is not causal")
+    mask_mod = _flex_submodule(block_mask[-1], graph)
+    bounds: tuple[str, int, int] | None = None
+    if not mask_buffers:
+        if not _flex_mask_mod_is_causal(mask_mod):
+            raise UnsupportedLowering("flex_attention mask_mod is not causal")
+    else:
+        if query.shape is None or len(query.shape) != 4 or query.shape[2] != 1:
+            raise UnsupportedLowering("flex_attention mask_mods that read tensors lower for one-token decode only")
+        if key.shape is None or len(key.shape) != 4:
+            raise UnsupportedLowering("flex_attention keys need a static [B, H, S, D] shape")
+        positions = []
+        for buffer in mask_buffers:
+            position = _node_value(buffer, graph) if isinstance(buffer, torch.fx.Node) else None
+            usable = (
+                position is not None
+                and position.shape is not None
+                and math.prod(position.shape) == 1
+                and position.dtype in {"torch.int32", "torch.int64"}
+            )
+            positions.append(position.id if usable else None)
+        bounds = _flex_decode_bounds(mask_mod, positions, key.shape[2])
+        if bounds is None:
+            raise UnsupportedLowering("flex_attention decode mask_mod does not bound kv_idx by one buffer")
     softcap = _flex_score_mod_softcap(_flex_submodule(score_mod_node, graph))
     roles = tuple("output" if idx == 0 else f"unused_{idx}" for idx in range(len(op.results)))
     return CanonicalProgram(
@@ -1333,10 +1377,14 @@ def _flex_attention_canonical_program(
             "q": query.id,
             "k": key.id,
             "v": value.id,
-            "kv_num_blocks": f"value:{block_mask[2].name}",
             "kv_block_size": int(block_mask[-2]),
             "scale": None if scale is None else float(scale),
             "softcap": softcap,
+            # Decode masks: keys [valid - window, valid) with valid =
+            # valid_length[0] + valid_length_offset (window 0: from key 0).
+            "valid_length": None if bounds is None else bounds[0],
+            "valid_length_offset": 0 if bounds is None else bounds[1],
+            "window": 0 if bounds is None else bounds[2],
         },
     )
 
@@ -1384,6 +1432,130 @@ def _flex_mask_mod_is_causal(module: torch.fx.GraphModule) -> bool:
     return (name == "ge" and tuple(compare.args) == (q_idx, kv_idx)) or (
         name == "le" and tuple(compare.args) == (kv_idx, q_idx)
     )
+
+
+# A linear form over kv_idx, mask buffers ("buffer id") and a constant ("").
+_LinearForm = dict[str, int]
+_FLEX_KV = "kv_idx"
+_FLEX_PASSTHROUGH = frozenset(
+    {"_to_copy", "convert_element_type", "clone", "view", "reshape", "squeeze", "select", "getitem"}
+)
+
+
+def _flex_decode_bounds(
+    module: torch.fx.GraphModule,
+    positions: Sequence[str | None],
+    kv_length: int,
+) -> tuple[str, int, int] | None:
+    """``(buffer_id, offset, window)`` when a one-token decode ``mask_mod(b, h,
+    q_idx, kv_idx, *buffers)`` keeps exactly the keys ``[valid - window,
+    valid)``, ``valid = buffer[0] + offset`` for one one-element integer
+    buffer (``window`` 0: from key 0); None for any other mask.
+    ``positions`` names each buffer's value, None where a buffer is no
+    one-element integer tensor (a mask that compares with it is unmodeled).
+
+    The mask must be a conjunction of comparisons, each linear in ``kv_idx``,
+    that buffer and constants (``q_idx`` is 0: one query). Hugging Face's
+    StaticCache mask ``kv_idx + 0 <= q_idx + q_offset`` gives ``(q_offset,
+    1, 0)``; a sliding window adds ``kv_idx > q_idx + q_offset - w``. Bounds
+    a static ``KV_LEN``-key cache implies (``kv_idx >= 0``, ``kv_idx <
+    KV_LEN``) are dropped; any other one makes the mask unmodeled."""
+    placeholders, _, result = _flex_mod_parts(module)
+    if len(placeholders) != 4 + len(positions) or not isinstance(result, torch.fx.Node):
+        return None
+    q_idx, kv_idx = placeholders[2], placeholders[3]
+    buffers = {
+        placeholder: value_id
+        for placeholder, value_id in zip(placeholders[4:], positions, strict=True)
+        if value_id is not None
+    }
+
+    def linear(node: Any) -> _LinearForm | None:
+        if isinstance(node, bool):
+            return None
+        if isinstance(node, int):
+            return {"": node}
+        if node is kv_idx:
+            return {_FLEX_KV: 1}
+        if node is q_idx:
+            return {}
+        if node in buffers:
+            return {buffers[node]: 1}
+        if not isinstance(node, torch.fx.Node) or node.op != "call_function" or node.kwargs:
+            return None
+        name = _flex_call_name(node)
+        if name in _FLEX_PASSTHROUGH and node.args:
+            # One-element (or 0-d) operands: views, casts and element 0.
+            return linear(node.args[0])
+        if name in {"add", "sub"} and len(node.args) == 2:
+            left, right = linear(node.args[0]), linear(node.args[1])
+            if left is None or right is None:
+                return None
+            sign = 1 if name == "add" else -1
+            combined = dict(left)
+            for term, coefficient in right.items():
+                combined[term] = combined.get(term, 0) + sign * coefficient
+            return {term: coefficient for term, coefficient in combined.items() if coefficient}
+        return None
+
+    upper: tuple[str, int] | None = None  # keys below buffer + offset
+    lower: tuple[str, int] | None = None  # keys at or above buffer + offset
+    pending: list[Any] = [result]
+    while pending:
+        node = pending.pop()
+        if not isinstance(node, torch.fx.Node) or node.op != "call_function" or node.kwargs:
+            return None
+        name = _flex_call_name(node)
+        if name in {"and_", "bitwise_and", "logical_and"} and len(node.args) == 2:
+            pending.extend(node.args)
+            continue
+        if name not in {"lt", "le", "gt", "ge"} or len(node.args) != 2:
+            return None
+        left, right = linear(node.args[0]), linear(node.args[1])
+        if left is None or right is None:
+            return None
+        # left OP right  <=>  difference OP 0
+        difference = dict(left)
+        for term, coefficient in right.items():
+            difference[term] = difference.get(term, 0) - coefficient
+        kv = difference.pop(_FLEX_KV, 0)
+        if kv not in {1, -1}:
+            return None
+        if kv == -1:  # negate both sides: OP flips
+            difference = {term: -coefficient for term, coefficient in difference.items()}
+            name = {"lt": "gt", "le": "ge", "gt": "lt", "ge": "le"}[name]
+        # kv_idx OP bound, bound = -difference: one buffer with coefficient 1.
+        constant = -difference.pop("", 0)
+        terms = {term: -coefficient for term, coefficient in difference.items() if coefficient}
+        if len(terms) > 1 or any(coefficient != 1 for coefficient in terms.values()):
+            return None
+        buffer = next(iter(terms), None)
+        if name in {"lt", "le"}:
+            stop = constant + (name == "le")
+            if buffer is None:
+                if stop < kv_length:
+                    return None
+                continue
+            if upper is not None:
+                return None
+            upper = (buffer, stop)
+        else:
+            start = constant + (name == "gt")
+            if buffer is None:
+                if start > 0:
+                    return None
+                continue
+            if lower is not None:
+                return None
+            lower = (buffer, start)
+    if upper is None:
+        return None
+    window = 0
+    if lower is not None:
+        window = upper[1] - lower[1]
+        if lower[0] != upper[0] or window <= 0:
+            return None
+    return upper[0], upper[1], window
 
 
 def _flex_score_mod_softcap(module: torch.fx.GraphModule) -> float:
@@ -1548,6 +1720,78 @@ def _reduction_program(
 
 def _amax_program(node: torch.fx.Node, op: Op, graph: ComputeGraph) -> TensorProgram:
     return _reduction_program(node, op, graph, is_mean=False, operator="maximum")
+
+
+# Float32 holds each of these exactly, so comparing in Float32 orders them as
+# torch does; wider and integer types would round.
+_ARGMAX_SOURCE_DTYPES = frozenset({"torch.float16", "torch.bfloat16", "torch.float32"})
+
+
+def _argmax_program(node: torch.fx.Node, op: Op, graph: ComputeGraph) -> TensorProgram:
+    """``aten.argmax.default(self, dim, keepdim)`` over one dimension: a
+    reduction whose ``combine`` is ``argmax(accumulator, value)``, the int64
+    accumulator the winning index and ``value`` the element compared (as
+    Float32). The generic body breaks ties and orders NaN as torch does."""
+    if not node.args:
+        raise UnsupportedLowering("argmax requires an input tensor")
+    source = _node_value(node.args[0], graph)
+    result = _result_value(op, graph)
+    if source.shape is None or result.shape is None:
+        raise UnsupportedLowering("argmax operands need static shapes")
+    if source.dtype not in _ARGMAX_SOURCE_DTYPES:
+        raise UnsupportedLowering(f"argmax compares {source.dtype} values inexactly in Float32")
+    dim = node.args[1] if len(node.args) > 1 else node.kwargs.get("dim")
+    keepdim = bool(node.args[2] if len(node.args) > 2 else node.kwargs.get("keepdim", False))
+    if dim is None:
+        # argmax(dim=None) indexes the flattened tensor.
+        if len(source.shape) != 1:
+            raise UnsupportedLowering("argmax over a flattened multi-axis tensor is not supported")
+        dim = 0
+    (dim,) = _normalized_dims(dim, len(source.shape))
+    if source.shape[dim] <= 0:
+        raise UnsupportedLowering("argmax requires a nonempty reduction extent")
+    if not result.shape:
+        raise UnsupportedLowering("argmax with a zero-dimensional result is not supported")
+    expected_shape = tuple(
+        1 if axis == dim else size
+        for axis, size in enumerate(source.shape)
+        if keepdim or axis != dim
+    )
+    if result.shape != expected_shape or result.dtype != "torch.int64":
+        raise UnsupportedLowering("argmax result metadata does not match its input")
+    axes: list[str | int] = []
+    output_axis = 0
+    for axis in range(len(source.shape)):
+        if axis == dim:
+            axes.append("r0")
+        elif keepdim:
+            axes.append(f"o{axis}")
+        else:
+            axes.append(f"o{output_axis}")
+            output_axis += 1
+    output_domains = _domains("o", result.shape)
+    reduction_domain = IterationDomain("r0", source.shape[dim])
+    load = _load(source, axes, 0)
+    index_dtype = "torch.int64"
+    return TensorProgram(
+        family="reduction",
+        source_target=str(node.target),
+        decomposition="argmax keeping the lowest index of equal values",
+        iteration_domains=(*output_domains, reduction_domain),
+        reduction_axes=("r0",),
+        loads=(load,),
+        init=_zero(index_dtype),
+        combine=Binary(
+            "argmax",
+            Accumulator(index_dtype),
+            _cast_load(Load(load.id, load.dtype), "torch.float32"),
+            index_dtype,
+        ),
+        post=Cast(Accumulator(index_dtype), index_dtype, _cast_rounding(index_dtype, index_dtype)),
+        accumulator_dtype=index_dtype,
+        store=TensorStore(result.id, result.shape, result.dtype, result.strides, True),
+        predicates=_predicates((*output_domains, reduction_domain)),
+    )
 
 
 def _any_program(node: torch.fx.Node, op: Op, graph: ComputeGraph) -> TensorProgram:
@@ -2030,6 +2274,7 @@ LOWERERS: dict[Any, LoweringRule] = {
     torch.ops.aten.sum.default: lambda node, op, graph: _reduction_program(node, op, graph, False),
     torch.ops.aten.mean.default: lambda node, op, graph: _reduction_program(node, op, graph, True),
     torch.ops.aten.amax.default: _amax_program,
+    torch.ops.aten.argmax.default: _argmax_program,
     torch.ops.aten.any.dim: _any_program,
     operator.getitem: _tuple_projection_program,
     torch.ops.aten.cat.default: _concat_program,
@@ -2264,6 +2509,9 @@ def _verify_canonical_program(program: CanonicalProgram, op: Op, graph: ComputeG
         for key in ("q", "k", "v"):
             if program.semantics.get(key) not in operand_ids:
                 raise UnsupportedLowering(f"SDPA semantics missing operand {key}")
+    elif program.family == "graph_attribute":
+        if op.operands:
+            raise UnsupportedLowering("a graph attribute reads no operands")
     elif program.family == "flex_attention":
         operand_ids = set(op.operands)
         for key in ("q", "k", "v"):
@@ -2287,7 +2535,7 @@ def lower_semantics(graph: ComputeGraph) -> ComputeGraph:
         node = graph.source_nodes[source_id]
         target = node.target
         rule = (
-            _attribute_constant_program
+            _attribute_program
             if node.op == "get_attr"
             else LOWERERS.get(target) or LOWERERS.get(str(target))
         )

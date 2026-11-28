@@ -136,9 +136,11 @@ def _paired_program(columns: int, k: int) -> TensorProgram:
     )
 
 
-def test_paired_gemv_streams_both_weights_and_reduces_two_accumulators():
+def test_paired_gemv_streams_both_weights_and_reduces_two_accumulators(monkeypatch):
     from megabake.bodies.cuda.sm90.gemv import GEMV_PAIRED_MAX_ROWS, gemv_with_rows
 
+    # Paired GEMVs are opt-in: the ring-fed WGMMA body takes them by default.
+    monkeypatch.setenv("MEGABAKE_GEMV_PAIRED", "1")
     program = _paired_program(1536, 576)
     config = gemv_config(_region(program), program, 60)
     rows = config.tiles.cta_shape[1]
