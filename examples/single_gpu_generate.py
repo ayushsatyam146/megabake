@@ -1,7 +1,10 @@
-"""Greedy generation with MegaBake's stateful decode on one CUDA GPU.
+"""Greedy generation with MegaBake decode on one CUDA GPU.
 
-This simple example processes the prompt one token at a time, so it exercises
-the same static KV cache as decoding; it is not an optimized prefill path.
+The unmodified Hugging Face model runs over its own ``StaticCache`` under
+``torch.compile(backend=megabake)``: MegaBake compiles the captured FX graph,
+cache writes included. This simple example processes the prompt one token at
+a time, so it exercises the same static KV cache as decoding; it is not an
+optimized prefill path.
 """
 
 from __future__ import annotations
@@ -12,7 +15,6 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from megabake import make_backend
-from megabake.fx_handler.hf_attention import DecodeStep, register_transformers_attention
 
 
 def main() -> None:
@@ -40,33 +42,37 @@ def main() -> None:
     tokens = prompt_ids[0].tolist()
     if not tokens:
         parser.error("the prompt must contain at least one token")
-    capacity = len(tokens) + args.max_new_tokens
-    if capacity > 8192:
-        parser.error("prompt and generated tokens exceed the 8192-token cache limit")
+    from transformers import StaticCache
 
-    register_transformers_attention()
+    capacity = len(tokens) + args.max_new_tokens
     model = (
-        AutoModelForCausalLM.from_pretrained(
-            args.model, attn_implementation="megabake", dtype=torch.bfloat16
-        )
+        AutoModelForCausalLM.from_pretrained(args.model, attn_implementation="sdpa", dtype=torch.bfloat16)
         .to("cuda")
         .eval()
     )
-    step = DecodeStep(model, capacity).eval()
-    state = [
-        torch.zeros(shape, dtype=dtype, device="cuda")
-        for layer in step.state_shapes()
-        for shape, dtype in layer
-    ]
+    model.config.use_cache = False
+    cache = StaticCache(config=model.config, max_cache_len=capacity)
     backend = make_backend(mode="decode", compile_kernel=True, scheduler="phase")
-    compiled_step = torch.compile(step, backend=backend, fullgraph=True, dynamic=False)
+    compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
     eos_ids = model.generation_config.eos_token_id
     eos_ids = set(eos_ids if isinstance(eos_ids, list) else [eos_ids])
 
-    def advance(token: int, position: int) -> torch.Tensor:
+    def advance(token: int, position: int, forward=compiled) -> torch.Tensor:
         token_ids = torch.tensor([[token]], device="cuda", dtype=torch.long)
         position_ids = torch.tensor([[position]], device="cuda", dtype=torch.long)
-        return compiled_step(token_ids, position_ids, *state)
+        return forward(
+            input_ids=token_ids,
+            position_ids=position_ids,
+            cache_position=position_ids.view(-1),
+            past_key_values=cache,
+            use_cache=True,
+        ).logits
+
+    # StaticCache allocates its tensors on first use: one eager step outside
+    # the compiled graph (then the cache restarts from slot 0).
+    with torch.no_grad():
+        advance(tokens[0], 0, forward=model)
+    cache.reset()
 
     with torch.no_grad():
         for position, token in enumerate(tokens):

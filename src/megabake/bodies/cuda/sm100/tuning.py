@@ -30,6 +30,7 @@ def _device_details(device_index: int) -> dict:
         root / "bodies/interface.py",
         root / "bodies/catalog.py",
         Path(__file__).with_name("attention.py"),
+        root / "bodies/cuda/attention_common.py",
         *(
             root / name
             for name in (
@@ -47,7 +48,6 @@ def _device_details(device_index: int) -> dict:
             )
         ),
         repository / "benchmarks/full_model.py",
-        repository / "benchmarks/stateful_models.py",
     )
     digest = hashlib.sha256()
     for path in files:
@@ -70,7 +70,7 @@ def _device_details(device_index: int) -> dict:
 
 
 def device_fingerprint(device_index: int) -> dict:
-    from .attention import DECODE_SECOND_WAVE_KEYS, _prefill_value_block
+    from ..attention_common import DECODE_MAX_CHUNKS, PREFILL_KV_TILE
     from .config import persistent_gemm_settings
 
     token_setting = os.environ.get("MEGABAKE_SM100_TOKEN_TILE", "8")
@@ -84,9 +84,9 @@ def device_fingerprint(device_index: int) -> dict:
         "persistent_cutlass_fork": settings.cutlass_fork,
         "persistent_width": settings.width if settings.enabled else 128,
         "persistent_acc_stages": settings.stages if settings.enabled else 1,
-        "decode_second_wave_keys": DECODE_SECOND_WAVE_KEYS,
+        "decode_max_chunks": DECODE_MAX_CHUNKS,
         "token_tile": int(token_setting) if token_setting in {"8", "16", "32"} else 8,
-        "prefill_value_block": _prefill_value_block(),
+        "prefill_kv_tile": PREFILL_KV_TILE,
     }
 
 

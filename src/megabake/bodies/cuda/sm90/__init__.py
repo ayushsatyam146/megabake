@@ -1,4 +1,4 @@
-"""Hopper (sm90a): TMA/WGMMA GEMMs, softmax attention and linear-attention decode."""
+"""Hopper (sm90a): TMA/WGMMA GEMMs, GEMVs and softmax attention."""
 
 from ...interface import Generation
 from .attention import AttentionBodyProvider

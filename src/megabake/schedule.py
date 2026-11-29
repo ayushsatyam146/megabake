@@ -26,7 +26,6 @@ class InvalidSchedule(ValueError):
 class DependencyKind(StrEnum):
     PRODUCER_TO_CONSUMER = "producer_to_consumer"
     LAYOUT_CONVERSION = "layout_conversion"
-    STATE_ACCESS = "state_access"
     WRITE_AFTER_READ = "write_after_read"
     WRITE_AFTER_WRITE = "write_after_write"
 
@@ -295,7 +294,6 @@ def _derive_dependencies(selection: BodySelectionPlan) -> DependencyPlan:
         )
 
     dependencies.extend(_storage_order_dependencies(selection, tile_maps))
-    dependencies.extend(_state_access_dependencies(selection, tile_maps))
     plan = _dependency_plan(tuple(dependencies), selected_by_region)
     _topological_order(selection.selections, plan)
     return plan
@@ -524,10 +522,7 @@ def _fold_norms(
 
     if not (norm_fold_enabled() and ring and selected_by_region):
         return phases
-    if not any(
-        selected.program.family == "attention" and selected.program.state_accesses
-        for selected in selected_by_region.values()
-    ):
+    if not any(_decode_attention(selected.program) for selected in selected_by_region.values()):
         return phases
     phases = list(phases)
     by_region = {phase.region_id: position for position, phase in enumerate(phases)}
@@ -757,6 +752,12 @@ def counter_block(producer) -> int:
     return producer.program.store.shape[-1]
 
 
+def _decode_attention(program) -> bool:
+    """A decode step's attention: one that writes the new key and value rows
+    into its K/V buffers itself (absorbed scatters)."""
+    return program.family == "attention" and bool(program.absorbed_scatters)
+
+
 def counted_attention_producer(producer) -> bool:
     """Split-context decode attention with a contiguous row-major output,
     which publishes a counter per query head once its row is final."""
@@ -765,12 +766,13 @@ def counted_attention_producer(producer) -> bool:
     store = producer.program.store
     shape = tuple(store.shape)
     loads = {ld.id for ld in producer.program.loads}
-    # Stateful decode, or read-only StaticCache decode with an inferred valid
-    # length (emit_attention_body sends both to the split-context body).
+    # Decode over a bounded slice of its K/V (an inferred valid length),
+    # read-only or with absorbed scatters: emit_attention_body sends both to
+    # the split-context body.
     is_split_decode = (
-        producer.body.name == "attention_stateful_decode_rows"
-        and bool(producer.program.state_accesses)
-    ) or (producer.body.name == "attention_decode_rows" and "attention:valid_length" in loads)
+        producer.body.name in {"attention_stateful_decode_rows", "attention_decode_rows"}
+        and "attention:valid_length" in loads
+    )
     contiguous_rows = (
         len(shape) == 3
         and len(store.strides) == 3
@@ -1525,7 +1527,13 @@ def _storage_order_dependencies(
         writes[selected.region_id] = _storage_ids(graph, selected.outputs)
         for operation_id in selected.source_op_ids:
             operation = graph.ops[operation_id]
-            if operation.effects.get("mutates_inputs") or operation.effects.get(
+            if operation.effects.get("mutates_inputs") and "mutated_operands" in operation.effects:
+                # Only what the op writes: an index_put_'s index and values
+                # (the cache position, the new rows) stay plain reads.
+                mutated = _storage_ids(graph, operation.effects["mutated_operands"])
+                reads[selected.region_id] = reads[selected.region_id] | mutated
+                writes[selected.region_id] = writes[selected.region_id] | mutated
+            elif operation.effects.get("mutates_inputs") or operation.effects.get(
                 "may_mutate_inputs"
             ):
                 operand_storage = _storage_ids(graph, operation.operands)
@@ -1565,39 +1573,6 @@ def _storage_order_dependencies(
                         tile_maps[later.region_id],
                     )
                 )
-    return tuple(dependencies)
-
-
-def _state_access_dependencies(
-    selection: BodySelectionPlan, tile_maps: Mapping[str, TileMap]
-) -> tuple[RegionDependency, ...]:
-    dependencies: list[RegionDependency] = []
-    selections = selection.selections
-    for later_index, later in enumerate(selections[1:], start=1):
-        for earlier in selections[:later_index]:
-            earlier_states = earlier.program.state_accesses
-            later_states = later.program.state_accesses
-            shared = {
-                access.storage_identity
-                for access in earlier_states
-                if any(access.storage_identity == other.storage_identity for other in later_states)
-            }
-            if not shared:
-                continue
-            dependencies.append(
-                RegionDependency(
-                    producer_region_id=earlier.region_id,
-                    consumer_region_id=later.region_id,
-                    value_id=",".join(
-                        sorted(value_id for identity in shared for value_id in identity)
-                    ),
-                    kind=DependencyKind.STATE_ACCESS,
-                    producer_tiles=_output_tiles(tile_maps[earlier.region_id]),
-                    consumer_tiles=_output_tiles(tile_maps[later.region_id]),
-                    conservative=True,
-                    reason="regions read and write the same bounded KV state",
-                )
-            )
     return tuple(dependencies)
 
 
@@ -1800,7 +1775,7 @@ def _fold_small_intervals(
         if (
             selected.body.provider != "generic"
             or program.family not in _FOLD_FAMILIES
-            or program.state_accesses
+            or program.absorbed_scatters
             or region_id in converted
             # Folded into its GEMMs instead (_fold_norms), which drops the
             # norm's work too.
@@ -1818,18 +1793,12 @@ def _fold_small_intervals(
             if not writes:
                 values.extend(selected.inputs)
             else:
-                # Stateful bodies write their caches and valid lengths (KV
-                # appends), not their other inputs: counting every input
-                # kept a decode attention's q/k-norm statistics in an
-                # interval of their own.
-                for access in selected.program.state_accesses:
-                    values.extend(
-                        (
-                            access.key_cache_value_id,
-                            access.value_cache_value_id,
-                            access.valid_length_value_id,
-                        )
-                    )
+                # Bodies with absorbed scatters write their targets (KV rows),
+                # not their other inputs: counting every input kept a decode
+                # attention's q/k-norm statistics in an interval of their own.
+                values.extend(
+                    scatter.target_value_id for scatter in selected.program.absorbed_scatters
+                )
         return _storage_ids(graph, tuple(values)) if graph is not None else frozenset()
 
     intervals: list[list[str]] = [[]]
@@ -1897,8 +1866,7 @@ def _norms_between_gemms(selection: BodySelectionPlan, selected_by_region) -> fr
     candidates of _fold_norms, which checks the rest on the schedule)."""
     norms = norm_semantics(selection.graph)
     if not norm_fold_enabled() or not norms or not any(
-        selected.program.family == "attention" and selected.program.state_accesses
-        for selected in selected_by_region.values()
+        _decode_attention(selected.program) for selected in selected_by_region.values()
     ):
         return frozenset()
 

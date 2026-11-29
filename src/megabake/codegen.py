@@ -858,28 +858,6 @@ def _emit_table_module(
     # GEMM phases: n slot columns from GEMM_PHASE_SLOT_COLUMN resolve
     # (columns 0 and 1 are the GEMM row index and the epilogue kind).
     gemm_resolved_columns: dict[int, int] = {}
-    # Stateful attention phase -> address slot of its KV valid length.
-    length_publishes: dict[int, int] = {}
-    # Stateful attention phases whose interval ends in a grid barrier that no
-    # other length publish uses.
-    deferred_publishes: set[int] = set()
-    closing_barriers: set[int] = set()
-    for phase in plan.phases:
-        if not selected[phase.region_id].program.state_accesses:
-            continue
-        if selected[phase.region_id].program.source_target != "megabake.kv_attention":
-            continue
-        closing = next(
-            (
-                position
-                for position in range(phase.index, len(plan.phases))
-                if plan.phases[position].barrier is not None
-            ),
-            None,
-        )
-        if closing is not None and closing not in closing_barriers:
-            closing_barriers.add(closing)
-            deferred_publishes.add(phase.index)
     representative_phases: list[Any] = []
     scratch_elements: dict[int, int] = {}
     # Widening to the launch's CTA grows some bodies' scratch (see the ring).
@@ -1161,9 +1139,6 @@ def _emit_table_module(
                 if rows is not None and rows > selection.body.tiles.cta_shape[1]:
                     selection = replace(selection, body=gemv_with_rows(selection.body, rows))
                     selected[phase.region_id] = selection
-        # The table kernel publishes KV valid lengths after the barrier that
-        # ends the attention's interval (see the phase loop below); without
-        # such a barrier the body publishes from a single CTA itself.
         counting: dict[str, Any] = {}
         if phase.index in wait_blocks:
             counting["wait_block"] = wait_blocks[phase.index]
@@ -1173,7 +1148,6 @@ def _emit_table_module(
             counting["publish_heads"] = True
         generated = _generate_device_body(
             selection,
-            defer_length_publish=phase.index in deferred_publishes,
             workers=plan.launch.grid_size,
             **counting,
         )
@@ -1215,13 +1189,6 @@ def _emit_table_module(
                 _tensor_name(tensor_arguments, selection.outputs[0], phase.region_id, "output"),
             )
         )
-        if phase.index in deferred_publishes:
-            length_value = next(
-                load.value_id
-                for load in selection.program.loads
-                if load.id == "attention:valid_length"
-            )
-            length_publishes[phase.index] = slots[program_input_ids.index(length_value)]
         calls: list[tuple[str, tuple[int, ...], Any, int]] = [
             (body_symbol, tuple(slots), generated, step)
         ]
@@ -1731,21 +1698,6 @@ def _emit_table_module(
             ],
         )
 
-    for index, length_slot in length_publishes.items():
-        closing = next(
-            (
-                position
-                for position in range(index, len(plan.phases))
-                if plan.phases[position].barrier is not None
-            ),
-            None,
-        )
-        if closing is None or phase_rows[closing][3] != 0:
-            raise UnsupportedCodegen(
-                f"KV length of phase {index} has no grid barrier of its own to follow"
-            )
-        row = phase_rows[closing]
-        phase_rows[closing] = (*row[:3], length_slot + 1, *row[4:])
     width = max(len(row) for row in phase_rows)
     # Barriers of one call get dense ordinals: the address barrier, the GEMM
     # descriptor barrier, then each phase barrier in order. Column 1 of a
@@ -2176,21 +2128,7 @@ def megabake_kernel(
             # Later TMA reads in this interval see the generic-proxy writes.
             cute.arch.fence_proxy("async.global")
 {_descriptor_prefetch(runner_variants, paired_variants, len(plan.phases))}{_cta_timer_stamp("1 + 2 * phase", "        ", synchronize=True)}        if phase_table[phase, 1] != 0:
-{phase_barrier}{_phase_timer_stamp("phase", "            ")}            # Every reader of this interval's KV valid length has finished.
-            if phase_table[phase, 3] != 0:
-                if _block == 0:
-                    if _thread == 0:
-                        _length = cute.make_tensor(
-                            cute.make_ptr(
-                                cutlass.Int32,
-                                addresses[phase_table[phase, 3] - 1],
-                                cute.AddressSpace.gmem,
-                                assumed_align=4,
-                            ),
-                            cute.make_layout(1),
-                        )
-                        _length[0] = _length[0] + cutlass.Int32(1)
-        else:
+{phase_barrier}{_phase_timer_stamp("phase", "            ")}        else:
             # Independent phases share a barrier interval; the CTA still
             # synchronizes before the next body reuses its shared scratch.
             cute.arch.sync_threads()
@@ -2814,7 +2752,6 @@ def _widened_selection(selection: SelectedBody, threads: int) -> SelectedBody:
 def _generate_device_body(
     selection: SelectedBody,
     *,
-    defer_length_publish: bool = False,
     workers: int | None = None,
     **counting: Any,
 ):
@@ -2824,7 +2761,6 @@ def _generate_device_body(
     return provider(selection.body.provider).emit(
         selection.program,
         selection.body,
-        defer_length_publish=defer_length_publish,
         workers=workers,
         **counting,
     )

@@ -28,7 +28,7 @@ from .codegen import GEMM_SECOND_A_COLUMN, GeneratedCuTeModule, emit_cute
 from .diagnostics import CompilerDiagnostic, CompilerError
 from .frontend import CaptureContext, PreparedFX
 from .graph import ComputeGraph, import_fx
-from .ir import DataIndex, TensorProgram
+from .ir import DataIndex
 from .lowering import canonicalize_semantics, semantic_coverage
 from .memory import distinct_workspace, verify_plan
 from .plan import (
@@ -1240,18 +1240,9 @@ class _StateSnapshot:
 
     @classmethod
     def create(cls, graph: ComputeGraph, example_inputs: Sequence[Any]) -> _StateSnapshot:
+        # Every input the graph writes in place: in-place scatters into a KV
+        # cache, copy_ of a counter or of recurrent state alike.
         state_ids = {
-            value_id
-            for operation in graph.ops.values()
-            if isinstance(operation.tensor_program, TensorProgram)
-            for access in operation.tensor_program.state_accesses
-            for value_id in (
-                access.key_cache_value_id,
-                access.value_cache_value_id,
-                access.valid_length_value_id,
-            )
-        } | {
-            # Inputs written by in-place copies (recurrent and convolution state).
             value_id
             for operation in graph.ops.values()
             if operation.effects.get("mutates_inputs")
@@ -2013,7 +2004,6 @@ class _RuntimeState:
                     requirement="source graph",
                 )
             )
-        _validate_state_capacities(plan, input_tensors)
         device = next(iter(input_tensors.values())).device
         if ready is None:
             ready = make_ready(plan.launch.grid_size, device)
@@ -2850,24 +2840,6 @@ def _tensor_identity(tensor: torch.Tensor) -> tuple[Any, ...]:
     return (tensor.data_ptr(), tuple(tensor.shape), tuple(tensor.stride()), tensor.dtype)
 
 
-def _validate_state_capacities(plan: KernelPlan, input_tensors: Mapping[str, torch.Tensor]) -> None:
-    for state in plan.storage.state:
-        valid_length = input_tensors[state.valid_length_value_id]
-        length = int(valid_length.item())
-        if length < 0 or length + state.query_length > state.capacity:
-            raise CompilerError(
-                CompilerDiagnostic(
-                    "state-capacity",
-                    (
-                        f"KV valid length {length} plus {state.query_length} exceeds "
-                        f"capacity {state.capacity}"
-                    ),
-                    (state.valid_length_value_id,),
-                    requirement="bounded KV state",
-                )
-            )
-
-
 def _workspace_view(base: torch.Tensor, assignment: Any) -> torch.Tensor:
     dtype = getattr(torch, assignment.layout.dtype.removeprefix("torch."))
     element_size = dtype.itemsize
@@ -2934,6 +2906,27 @@ def _alias_storage_offset(
     return base.storage_offset() + value_offset - base_offset
 
 
+def _bound_alias_of(
+    value_id: str, graph: ComputeGraph, values: Mapping[str, torch.Tensor]
+) -> torch.Tensor | None:
+    """A bound tensor of a value that aliases ``value_id`` with its whole
+    storage (same shape and strides, no offset): ``getitem`` of a tuple op."""
+    target = graph.values.get(value_id)
+    if target is None:
+        return None
+    for candidate_id, tensor in values.items():
+        candidate = graph.values.get(candidate_id)
+        if (
+            candidate is not None
+            and value_id in candidate.storage_relation.aliases
+            and candidate.shape == target.shape
+            and candidate.strides == target.strides
+            and candidate.storage_offset == target.storage_offset
+        ):
+            return tensor
+    return None
+
+
 def _internal_alias(
     value_id: str,
     graph: ComputeGraph,
@@ -2948,6 +2941,9 @@ def _internal_alias(
         seen.add(candidate)
         if candidate != value_id and candidate in values:
             return candidate, values[candidate]
+        holder = _bound_alias_of(candidate, graph, values) if candidate != value_id else None
+        if holder is not None:
+            return candidate, holder
         value = graph.values.get(candidate)
         if value is None:
             continue
@@ -3082,6 +3078,11 @@ def _g0_value_source_tensor(
     storage_id = value.storage_relation.storage_id
     if storage_id in value_tensors:
         return value_tensors[storage_id].detach()
+    # A tuple op's element (SDPA's ``.0``) that a region stores through its
+    # ``getitem``: the bound value whose own aliases reach it holds it.
+    holder = _bound_alias_of(value_id, graph, value_tensors)
+    if holder is not None:
+        return holder.detach()
     raise CompilerError(
         CompilerDiagnostic(
             "runtime-binding",
@@ -3093,15 +3094,23 @@ def _g0_value_source_tensor(
 
 
 def _cute_view(tensor: torch.Tensor) -> Any:
-    if tensor.data_ptr() % 16:
+    # A view at an element offset (``x[:, 1:]`` of int64 positions, say) is
+    # aligned to its address, not to 16 bytes: bind it with the alignment it
+    # has (whole elements at least). TMA GEMM operands check their 16 bytes
+    # themselves (_TableRebind).
+    address = tensor.data_ptr()
+    alignment = 16
+    while alignment > tensor.element_size() and address % alignment:
+        alignment //= 2
+    if address % alignment:
         raise CompilerError(
             CompilerDiagnostic(
                 "runtime-binding",
-                f"tensor at {tensor.data_ptr():#x} is not 16-byte aligned",
-                requirement="16-byte tensor alignment",
+                f"tensor at {address:#x} is not aligned to its {tensor.element_size()}-byte elements",
+                requirement="element-aligned tensor",
             )
         )
-    result = from_dlpack(tensor.detach(), assumed_align=16)
+    result = from_dlpack(tensor.detach(), assumed_align=alignment)
     leading_dimension = next(
         (index for index, stride in enumerate(tensor.stride()) if stride == 1),
         None,

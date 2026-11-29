@@ -63,9 +63,10 @@ def _decode_inputs():
     query_sine = torch.randn_like(query_cosine)
     key_cosine = torch.randn(2, 1, 1, 8, dtype=torch.bfloat16)
     key_sine = torch.randn_like(key_cosine)
-    key_cache = torch.randn(2, 4, 1, 8, dtype=torch.bfloat16)
+    # [batch, kv_heads, capacity, head_dim], written at cache_position.
+    key_cache = torch.randn(2, 1, 4, 8, dtype=torch.bfloat16)
     value_cache = torch.randn_like(key_cache)
-    valid_length = torch.tensor([1], dtype=torch.int32)
+    cache_position = torch.tensor([1])
     return (
         source,
         residual,
@@ -75,7 +76,7 @@ def _decode_inputs():
         key_sine,
         key_cache,
         value_cache,
-        valid_length,
+        cache_position,
     )
 
 
@@ -100,11 +101,17 @@ def test_task29_forms_a_complete_block_plan(model, inputs, mode):
             for candidate in region.fusion_candidates
         )
     else:
-        assert "megabake.kv_attention" in source_targets
+        # Plain SDPA over the cache: one attention region, reading at most
+        # the 4 slots its mask leaves visible.
+        attentions = [s.program for s in plan.selection.selections if s.program.family == "attention"]
+        assert len(attentions) == 1
+        assert {read.capacity for read in attentions[0].bounded_reads} == {4}
     assert all(phase.work_items for phase in plan.phases)
     assert all(phase.workers for phase in plan.phases)
     assert any(phase.barrier is not None for phase in plan.phases)
 
     if mode == "decode":
-        assert plan.storage.state[0].capacity == 4
-        assert plan.storage.state[0].lifetime == "boundary_state"
+        # The caches are boundary state the step writes in place.
+        states = [b for b in plan.storage.bindings if b.kind == "state"]
+        assert len(states) == 2
+        assert all(plan.selection.graph.values[b.value_id].shape == (2, 1, 4, 8) for b in states)

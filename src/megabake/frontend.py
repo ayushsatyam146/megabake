@@ -521,9 +521,10 @@ def _infer_graph_mode(
         if node.op != "call_function":
             continue
         target = str(node.target)
-        if "kv_attention" in target or "linear_attention" in target:
-            return "decode"
-        if "index_put" in target or target.endswith("copy_.default"):
+        # In-place writes into inputs: a decode step updating its cache.
+        if any(name in target for name in ("index_put", "index_copy", "scatter")) or target.endswith(
+            "copy_.default"
+        ):
             return "decode"
     shapes = [tuple(v.shape) for v in example_inputs if isinstance(v, torch.Tensor)]
     has_single_token = any(len(s) == 2 and s[1] == 1 for s in shapes)
@@ -552,11 +553,10 @@ def _wrap_cudagraph_trees(
     returned unchanged when the plan has no capturable table launch.
     """
     from .compiler import is_capturable_table_launch
+    from .cudagraphs import cudagraph_tree_runner
 
     if not is_capturable_table_launch(compiled_kernel):
         return forward
-    from torch._inductor.cudagraph_trees import cudagraphify_impl
-    from torch._inductor.cudagraph_utils import get_placeholder_info
     from torch._inductor.utils import BoxedBool
 
     input_count = len(original_context.input_order)
@@ -576,25 +576,9 @@ def _wrap_cudagraph_trees(
         for index, value_id in enumerate(graph_inputs[:input_count])
         if value_id in state_value_ids
     }
-    static_input_idxs = sorted(parameter_positions | state_positions)
-    placeholders = tuple(get_placeholder_info(dynamo_graph.graph))
-    # One stack trace per output, as Inductor records them; cudagraph_trees
-    # uses them in its diagnostics and requires them for every node.
-    output_node = next(node for node in dynamo_graph.graph.nodes if node.op == "output")
-    stack_traces = output_node.meta.get("output_stack_traces") or [
-        arg.stack_trace if isinstance(arg, torch.fx.Node) else None
-        for arg in pytree.tree_flatten(output_node.args[0])[0]
-    ]
+    placeholders = [node for node in dynamo_graph.graph.nodes if node.op == "placeholder"]
     if len(placeholders) != input_count or len(original_inputs) != input_count:
         return forward
-    device_index = next(
-        (
-            value.device.index or 0
-            for value in original_inputs
-            if isinstance(value, torch.Tensor) and value.device.type == "cuda"
-        ),
-        0,
-    )
 
     def boxed_forward(inputs: list[Any]) -> Any:
         # cudagraph_trees calls this only to run the model (warm-up, recording
@@ -607,17 +591,12 @@ def _wrap_cudagraph_trees(
         inner_compiled.megabake_release_call_tensors()
         return outputs
 
-    cg_runner = cudagraphify_impl(
+    cg_runner = cudagraph_tree_runner(
         boxed_forward,
-        list(original_inputs),
-        static_input_idxs,
-        device_index=device_index,
-        stack_traces=list(stack_traces),
-        is_backward=False,
-        is_inference=True,
-        constants=(),
-        placeholders=placeholders,
-        mutated_input_idxs=tuple(sorted(state_positions)),
+        original_inputs,
+        dynamo_graph,
+        static_input_idxs=parameter_positions | state_positions,
+        mutated_input_idxs=state_positions,
     )
     do_cudagraphs = BoxedBool(True)
 

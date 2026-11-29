@@ -7,7 +7,7 @@ import torch
 from torch.autograd import DeviceType
 
 from megabake import make_backend
-from megabake.bodies.cuda.sm90.attention import attention_scratch_rows
+from megabake.bodies.cuda.sm90.attention import row_scratch_bytes
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability(0) != (9, 0),
@@ -121,19 +121,17 @@ def test_task26_compiles_attention_with_partial_rows(tmp_path):
         (selection.program.source_target, selection.body.name)
         for selection in backend.megabake_last_compiled.plan.selection.selections
     ][0] in {
-        ("megabake.attention", "attention_prefill_rows"),
-        ("megabake.attention", "attention_decode_rows"),
+        ("softmax_attention", "attention_prefill_rows"),
+        ("softmax_attention", "attention_decode_rows"),
     }
     assert backend.megabake_contexts[-1].requirements["execution"] == "megakernel"
     selection = backend.megabake_last_compiled.plan.selection.selections[0]
     assert selection.body.pipeline.stage_count == 3
     assert "score-maximum" in selection.body.pipeline.drain_rule
     # One FP32 score row per warp-owned query row.
-    key_length = selection.body.tiles.reduction_tile[0]
     assert selection.body.scratch.owner == "cta"
-    assert selection.body.scratch.size_bytes == (
-        attention_scratch_rows(key_length) * key_length * 4
-    )
+    # Per warp one tile of key scores and the query row, whatever the keys.
+    assert selection.body.scratch.size_bytes == row_scratch_bytes(8, 7)
     resources = backend.megabake_last_compiled.resources
     assert resources.registers_per_thread > 0
     assert resources.active_blocks_per_sm >= 1

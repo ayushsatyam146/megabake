@@ -23,6 +23,7 @@ from .ir import (
     Cast,
     Constant,
     DataIndex,
+    ExprIndex,
     IndexedLoad,
     IterationDomain,
     Load,
@@ -32,19 +33,6 @@ from .ir import (
     Unary,
     UnsupportedLowering,
     Where,
-)
-from .ops.attention import (
-    ATTENTION_OP,
-    KV_ATTENTION_OP,
-    attention_program,
-    kv_attention_program,
-)
-from .ops.linear_attention import (
-    LINEAR_ATTENTION_OP,
-    TENSOR_ARGUMENTS as LINEAR_ATTENTION_TENSORS,
-    arguments_of as linear_attention_arguments,
-    linear_attention_program,
-    static_attributes as linear_attention_attributes,
 )
 
 LoweringRule = Callable[[torch.fx.Node, Op, ComputeGraph], TensorProgram | CanonicalProgram]
@@ -99,7 +87,26 @@ def axis_references(axis: AxisExpression) -> tuple[str, ...]:
         return ()
     if isinstance(axis, DataIndex):
         return ()
+    if isinstance(axis, ExprIndex):
+        return expression_axes(axis.expr)
     return tuple(dict.fromkeys(term.axis for term in axis.terms))
+
+
+def expression_axes(expression: ScalarExpression) -> tuple[str, ...]:
+    """The iteration axes a scalar expression reads, as ``AxisIndex`` terms."""
+    found: dict[str, None] = {}
+    pending = [expression]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, AxisIndex):
+            found[current.axis] = None
+        elif isinstance(current, Binary):
+            pending.extend((current.rhs, current.lhs))
+        elif isinstance(current, (Unary, Cast)):
+            pending.append(current.operand)
+        elif isinstance(current, Where):
+            pending.extend((current.false_value, current.true_value, current.condition))
+    return tuple(found)
 
 
 def axis_coordinate(axis: AxisExpression, coordinates: Mapping[str, int]) -> int:
@@ -292,7 +299,10 @@ def _value_load(load: IndexedLoad) -> Load:
 
 
 def _slice_scatter_program(node: torch.fx.Node, op: Op, graph: ComputeGraph) -> TensorProgram:
-    """``out = base`` with ``src`` written into ``base[..., start:end, ...]``."""
+    """``out = base`` with ``src`` written into ``base[..., start:end, ...]``.
+
+    In place (``copy_(base, slice_scatter(base, src, ...))`` on a graph
+    input) only ``src``'s elements are written, at ``start + step * i``."""
     result = _result_value(op, graph)
     base, source = (_node_value(argument, graph) for argument in node.args[:2])
     rank = len(result.shape)
@@ -305,6 +315,22 @@ def _slice_scatter_program(node: torch.fx.Node, op: Op, graph: ComputeGraph) -> 
     end = size if end is None else min(end + size if end < 0 else end, size)
     if not isinstance(step, int) or step < 1:
         raise UnsupportedLowering("slice_scatter needs a positive integer step")
+    if op.effects.get("inplace_scatter"):
+        if source.shape is None:
+            raise UnsupportedLowering("slice_scatter source needs a static shape")
+        domains = _domains("o", source.shape)
+        iter_axes = tuple(domain.axis for domain in domains)
+        source_load = IndexedLoad(
+            "scatter:src", source.id, iter_axes, source.strides or (), source.dtype or "", source.shape
+        )
+        store_axes = tuple(
+            _affine(AxisTerm(iter_axes[dim], scale=step), offset=start) if position == dim else axis
+            for position, axis in enumerate(iter_axes)
+        )
+        return _inplace_scatter_program(
+            node, op, graph, domains, (source_load,), source_load, store_axes,
+            "in-place slice scatter into graph input storage",
+        )
     axes = [f"o{index}" for index in range(rank)]
     base_load = _load(base, axes, 0)
     source_axes = list(axes)
@@ -402,7 +428,9 @@ def _state_write_program(node: torch.fx.Node, op: Op, graph: ComputeGraph) -> Te
     storage-order dependencies run the write after every read of the old state.
     """
     destination = _node_value(node.args[0], graph)
-    if destination.id not in graph.inputs:
+    # Into a graph input, or a view of one (``base[:, 3:5] = rows`` after
+    # reinplacing): its elements of the input's storage.
+    if destination.storage_relation.storage_id not in graph.inputs and destination.id not in graph.inputs:
         raise UnsupportedLowering("in-place copies are lowered into graph inputs only")
     program = _functional_copy_program(node, op, graph)
     result = _result_value(op, graph)
@@ -460,62 +488,7 @@ def _index_put_program(node: torch.fx.Node, op: Op, graph: ComputeGraph) -> Tens
     index_len = index_val.shape[0]
 
     if op.effects.get("inplace_scatter"):
-        # Iteration domain is strictly the slice being written: [d0, ..., index_len, ..., d_{R-1}].
-        iter_shape = tuple(
-            index_len if dim == scatter_dim else base.shape[dim] for dim in range(rank)
-        )
-        domains = _domains("o", iter_shape)
-        iter_axes = tuple(d.axis for d in domains)
-        index_load = IndexedLoad(
-            id="scatter:index:0",
-            value_id=index_val.id,
-            axes=(iter_axes[scatter_dim],),
-            strides=index_val.strides or (1,),
-            dtype=index_val.dtype,
-            source_shape=index_val.shape,
-        )
-        source_axes = _broadcast_axes(source, iter_shape)
-        source_load = IndexedLoad(
-            id="scatter:src",
-            value_id=source.id,
-            axes=source_axes,
-            strides=source.strides or (),
-            dtype=source.dtype or "",
-            source_shape=source.shape,
-        )
-        store_axes = tuple(
-            DataIndex(index_load.id) if dim == scatter_dim else iter_axes[dim]
-            for dim in range(rank)
-        )
-        expression: ScalarExpression = Load(source_load.id, source_load.dtype)
-        if source.dtype != result.dtype:
-            expression = Cast(
-                expression,
-                result.dtype or "",
-                _cast_rounding(source.dtype or "", result.dtype or ""),
-            )
-        return TensorProgram(
-            family="scatter",
-            source_target=str(node.target),
-            decomposition="in-place slice scatter into graph input storage",
-            iteration_domains=domains,
-            reduction_axes=(),
-            loads=(index_load, source_load),
-            init=None,
-            combine=expression,
-            post=None,
-            accumulator_dtype=None,
-            store=TensorStore(
-                result.id,
-                iter_shape,
-                result.dtype or "",
-                result.strides or (),
-                owns_storage=False,
-                axes=store_axes,
-                target_shape=result.shape,
-            ),
-            predicates=_predicates(domains),
-        )
+        return _row_scatter_program(node, op, graph, base, scatter_dim, index_val, source)
 
     # Functional fallback when index_put is not mutating a graph input in place:
     # supported when index_len == 1 (single-position functional update).
@@ -554,6 +527,152 @@ def _index_put_program(node: torch.fx.Node, op: Op, graph: ComputeGraph) -> Tens
         (base_load, idx_load, src_load),
         Where(cond, src_expr, _value_load(base_load), result.dtype or ""),
         "functional single-slot index_put",
+    )
+
+
+def _inplace_scatter_program(
+    node: torch.fx.Node,
+    op: Op,
+    graph: ComputeGraph,
+    domains: tuple[IterationDomain, ...],
+    loads: tuple[IndexedLoad, ...],
+    source_load: IndexedLoad,
+    store_axes: tuple[AxisExpression, ...],
+    decomposition: str,
+) -> TensorProgram:
+    """A ``scatter`` program over ``domains`` (the source elements) writing
+    ``source_load``, cast to the result dtype, at ``store_axes`` of the
+    mutated input's storage: no element of the base is read or copied."""
+    result = _result_value(op, graph)
+    expression: ScalarExpression = Load(source_load.id, source_load.dtype)
+    if source_load.dtype != result.dtype:
+        expression = Cast(
+            expression,
+            result.dtype or "",
+            _cast_rounding(source_load.dtype or "", result.dtype or ""),
+        )
+    return TensorProgram(
+        family="scatter",
+        source_target=str(node.target),
+        decomposition=decomposition,
+        iteration_domains=domains,
+        reduction_axes=(),
+        loads=loads,
+        init=None,
+        combine=expression,
+        post=None,
+        accumulator_dtype=None,
+        store=TensorStore(
+            result.id,
+            tuple(domain.size for domain in domains),
+            result.dtype or "",
+            result.strides or (),
+            owns_storage=False,
+            axes=store_axes,
+            target_shape=result.shape,
+        ),
+        predicates=_predicates(domains),
+    )
+
+
+def _row_scatter_program(
+    node: torch.fx.Node,
+    op: Op,
+    graph: ComputeGraph,
+    base: Value,
+    scatter_dim: int,
+    index: Value,
+    source: Value,
+) -> TensorProgram:
+    """``base[..., index[i], ...] = source[..., i, ...]`` in place along
+    ``scatter_dim`` for a 1-D index (``index_put`` with one index tensor,
+    ``index_copy``): the iteration domain is the rows written."""
+    rank = len(base.shape)
+    index_len = index.shape[0]
+    iter_shape = tuple(index_len if dim == scatter_dim else base.shape[dim] for dim in range(rank))
+    domains = _domains("o", iter_shape)
+    iter_axes = tuple(domain.axis for domain in domains)
+    index_load = IndexedLoad(
+        id="scatter:index:0",
+        value_id=index.id,
+        axes=(iter_axes[scatter_dim],),
+        strides=index.strides or (1,),
+        dtype=index.dtype or "",
+        source_shape=index.shape,
+    )
+    source_load = IndexedLoad(
+        id="scatter:src",
+        value_id=source.id,
+        axes=_broadcast_axes(source, iter_shape),
+        strides=source.strides or (),
+        dtype=source.dtype or "",
+        source_shape=source.shape,
+    )
+    store_axes = tuple(
+        DataIndex(index_load.id) if dim == scatter_dim else iter_axes[dim] for dim in range(rank)
+    )
+    return _inplace_scatter_program(
+        node, op, graph, domains, (index_load, source_load), source_load, store_axes,
+        "in-place row scatter into graph input storage",
+    )
+
+
+def _index_copy_program(node: torch.fx.Node, op: Op, graph: ComputeGraph) -> TensorProgram:
+    """``index_copy(base, dim, index, source)`` / ``index_copy_``: rows
+    ``source[.., i, ..]`` go to ``base[.., index[i], ..]``, in place into a
+    graph input."""
+    if len(node.args) < 4:
+        raise UnsupportedLowering("index_copy requires base, dim, index and source")
+    if not op.effects.get("inplace_scatter"):
+        raise UnsupportedLowering("index_copy lowers in place into graph inputs only")
+    base = _node_value(node.args[0], graph)
+    index = _node_value(node.args[2], graph)
+    source = _node_value(node.args[3], graph)
+    if base.shape is None or index.shape is None or source.shape is None:
+        raise UnsupportedLowering("index_copy operands need static shapes")
+    if len(index.shape) != 1 or index.dtype not in {"torch.int32", "torch.int64"}:
+        raise UnsupportedLowering("index_copy index must be a 1-D integer tensor")
+    dim = node.args[1] % len(base.shape)
+    return _row_scatter_program(node, op, graph, base, dim, index, source)
+
+
+def _scatter_src_program(node: torch.fx.Node, op: Op, graph: ComputeGraph) -> TensorProgram:
+    """``scatter(base, dim, index, src)`` / ``scatter_.src`` without a reduction:
+    ``base[i0, .., index[i0, .., in], .., in] = src[i0, .., in]`` over
+    ``index``'s elements, in place into a graph input."""
+    if len(node.args) < 4:
+        raise UnsupportedLowering("scatter requires base, dim, index and src")
+    if not op.effects.get("inplace_scatter"):
+        raise UnsupportedLowering("scatter lowers in place into graph inputs only")
+    base = _node_value(node.args[0], graph)
+    index = _node_value(node.args[2], graph)
+    source = _node_value(node.args[3], graph)
+    if base.shape is None or index.shape is None or source.shape is None:
+        raise UnsupportedLowering("scatter operands need static shapes")
+    rank = len(base.shape)
+    if (
+        len(index.shape) != rank
+        or len(source.shape) != rank
+        or index.dtype not in {"torch.int32", "torch.int64"}
+        or any(index.shape[dim] > source.shape[dim] for dim in range(rank))
+    ):
+        raise UnsupportedLowering("scatter index must be an integer tensor no larger than src")
+    dim = node.args[1] % rank
+    domains = _domains("o", index.shape)
+    iter_axes = tuple(domain.axis for domain in domains)
+    index_load = IndexedLoad(
+        "scatter:index:0", index.id, iter_axes, index.strides or (), index.dtype or "", index.shape
+    )
+    source_load = IndexedLoad(
+        "scatter:src", source.id, iter_axes, source.strides or (), source.dtype or "", source.shape
+    )
+    store_axes = tuple(
+        DataIndex(index_load.id) if position == dim else axis
+        for position, axis in enumerate(iter_axes)
+    )
+    return _inplace_scatter_program(
+        node, op, graph, domains, (index_load, source_load), source_load, store_axes,
+        "in-place element scatter into graph input storage",
     )
 
 
@@ -1267,10 +1386,13 @@ def _sdpa_canonical_program(
         is_causal = bool(node.args[6]) if len(node.args) > 6 else bool(node.kwargs.get("is_causal", False))
         scale = node.kwargs.get("scale")
     elif "flash_attention" in target_name:
-        # (query, key, value, dropout_p=0.0, is_causal=False, return_debug_mask=False, *, scale=None)
+        # (query, key, value, dropout_p=0.0, is_causal=False, return_debug_mask=False, *, scale=None);
+        # the CPU kernel takes ``attn_mask`` as a keyword.
         dropout_p = float(node.args[3]) if len(node.args) > 3 else float(node.kwargs.get("dropout_p", 0.0))
         is_causal = bool(node.args[4]) if len(node.args) > 4 else bool(node.kwargs.get("is_causal", False))
         scale = node.kwargs.get("scale")
+        if isinstance(node.kwargs.get("attn_mask"), torch.fx.Node):
+            mask = _node_value(node.kwargs["attn_mask"], graph)
     else:
         # cudnn: (query, key, value, attn_bias, compute_log_sumexp, dropout_p, is_causal, return_debug_mask, *, scale=None)
         if len(node.args) > 3 and isinstance(node.args[3], torch.fx.Node):
@@ -1308,13 +1430,18 @@ def _flex_attention_canonical_program(
     whose ``getitem(..., 0)`` projection becomes an ``Attention`` region
     (ops.attention.flex_candidates).
 
-    That region is causal attention with an optional soft cap, so the call
-    lowers only when its mods are exactly that: ``score_mod`` is the identity
-    or ``cap * tanh(score / cap)`` and reads no tensors, and ``mask_mod`` is
-    ``q_idx >= kv_idx`` or, for one-token decode, bounds ``kv_idx`` by a
-    one-element integer buffer it reads (Hugging Face's StaticCache mask,
-    ``kv_idx <= q_idx + q_offset``; see _flex_decode_bounds). Other mods stay
-    unlowered rather than mask wrongly."""
+    Both mods become scalar expressions the region evaluates per score
+    (ops.flex_mod.translate_flex_mod_subgraph), their buffer reads loads of
+    it, for prefill and decode alike. Key bounds the mask implies are kept
+    as an optimization, not a gate (``ops.flex_mod.flex_key_bounds``): a
+    one-token decode's ``kv_idx <= q_idx + buffer`` (Hugging Face's
+    StaticCache mask) bounds the keys a decode body reads by that buffer, a
+    prefill's ``kv_idx <= q_idx + c`` its causal key loop; the conjuncts the
+    bounds express leave the mask expression, every other one stays in it.
+    A mod that does not translate keeps the call unlowered rather than mask
+    wrongly."""
+    from .ops.flex_mod import flex_key_bounds, translate_flex_mod_subgraph
+
     if len(node.args) < 5:
         raise UnsupportedLowering("flex_attention expects q, k, v, score_mod, and block_mask")
     query = _node_value(node.args[0], graph)
@@ -1325,48 +1452,56 @@ def _flex_attention_canonical_program(
     scale = node.args[5] if len(node.args) > 5 else node.kwargs.get("scale")
     if scale is not None and not isinstance(scale, (int, float)):
         raise UnsupportedLowering("flex_attention scale must be static")
-    score_buffers = (
+    score_buffers = tuple(
         node.args[7] if len(node.args) > 7 else node.kwargs.get("score_mod_other_buffers", ())
     )
-    mask_buffers = (
+    mask_buffers = tuple(
         node.args[8] if len(node.args) > 8 else node.kwargs.get("mask_mod_other_buffers", ())
     )
-    if score_buffers:
-        raise UnsupportedLowering("flex_attention score_mods that read tensors are not modeled")
     # BlockMask.as_tuple(): (Q_LEN, KV_LEN, kv_num_blocks, kv_indices, ...,
     # Q_BLOCK_SIZE, KV_BLOCK_SIZE, mask_mod). The block counts and indices
-    # (frontend.prune_unread_flex_block_mask detaches them) only skip blocks
-    # mask_mod masks entirely; the region evaluates the mask itself.
+    # only skip blocks mask_mod masks entirely; the region evaluates the mask
+    # itself. (MegaBake's private graph copy detaches them,
+    # frontend.prune_unread_flex_block_mask; Inductor's keeps them.)
     if (
         not isinstance(block_mask, (tuple, list))
         or len(block_mask) < 6
         or not isinstance(block_mask[-2], int)
     ):
         raise UnsupportedLowering("flex_attention block mask has an unknown layout")
+    if query.shape is None or len(query.shape) != 4 or key.shape is None or len(key.shape) != 4:
+        raise UnsupportedLowering("flex_attention needs static [B, H, S, D] query and keys")
+    query_length, kv_length = query.shape[2], key.shape[2]
+
+    def buffer_values(buffers: Sequence[Any]) -> list[Any]:
+        return [
+            _node_value(buffer, graph) if isinstance(buffer, torch.fx.Node) else buffer
+            for buffer in buffers
+        ]
+
     mask_mod = _flex_submodule(block_mask[-1], graph)
-    bounds: tuple[str, int, int] | None = None
-    if not mask_buffers:
-        if not _flex_mask_mod_is_causal(mask_mod):
-            raise UnsupportedLowering("flex_attention mask_mod is not causal")
-    else:
-        if query.shape is None or len(query.shape) != 4 or query.shape[2] != 1:
-            raise UnsupportedLowering("flex_attention mask_mods that read tensors lower for one-token decode only")
-        if key.shape is None or len(key.shape) != 4:
-            raise UnsupportedLowering("flex_attention keys need a static [B, H, S, D] shape")
-        positions = []
-        for buffer in mask_buffers:
-            position = _node_value(buffer, graph) if isinstance(buffer, torch.fx.Node) else None
-            usable = (
-                position is not None
-                and position.shape is not None
-                and math.prod(position.shape) == 1
-                and position.dtype in {"torch.int32", "torch.int64"}
-            )
-            positions.append(position.id if usable else None)
-        bounds = _flex_decode_bounds(mask_mod, positions, key.shape[2])
-        if bounds is None:
-            raise UnsupportedLowering("flex_attention decode mask_mod does not bound kv_idx by one buffer")
-    softcap = _flex_score_mod_softcap(_flex_submodule(score_mod_node, graph))
+    mask_values = buffer_values(mask_buffers)
+    positions = [
+        value.id
+        if isinstance(value, Value)
+        and value.shape is not None
+        and math.prod(value.shape) == 1
+        and value.dtype in {"torch.int32", "torch.int64"}
+        else None
+        for value in mask_values
+    ]
+    bounds = flex_key_bounds(mask_mod, positions, kv_length, query_length)
+    replaced = {conjunct: Constant(True, "torch.bool") for conjunct in bounds.consumed}
+    mask_expr, mask_loads = translate_flex_mod_subgraph(
+        mask_mod, "mask", mask_values, load_prefix="attention:mask_mod", replaced=replaced
+    )
+    score_expr, score_loads = translate_flex_mod_subgraph(
+        _flex_submodule(score_mod_node, graph),
+        "score",
+        buffer_values(score_buffers),
+        load_prefix="attention:score_mod",
+    )
+    upper = bounds.upper if query_length == 1 else None
     roles = tuple("output" if idx == 0 else f"unused_{idx}" for idx in range(len(op.results)))
     return CanonicalProgram(
         family="flex_attention",
@@ -1379,12 +1514,17 @@ def _flex_attention_canonical_program(
             "v": value.id,
             "kv_block_size": int(block_mask[-2]),
             "scale": None if scale is None else float(scale),
-            "softcap": softcap,
+            "score_mod_expr": score_expr,
+            "score_mod_loads": score_loads,
+            "mask_mod_expr": mask_expr,
+            "mask_mod_loads": mask_loads,
             # Decode masks: keys [valid - window, valid) with valid =
             # valid_length[0] + valid_length_offset (window 0: from key 0).
-            "valid_length": None if bounds is None else bounds[0],
-            "valid_length_offset": 0 if bounds is None else bounds[1],
-            "window": 0 if bounds is None else bounds[2],
+            "valid_length": None if upper is None else upper[0],
+            "valid_length_offset": 0 if upper is None else upper[1],
+            "window": 0 if upper is None else bounds.window,
+            # Prefill: keys up to q_idx + causal_offset (None: no such bound).
+            "causal_offset": bounds.causal,
         },
     )
 
@@ -1402,189 +1542,21 @@ def _flex_submodule(node: Any, graph: ComputeGraph) -> torch.fx.GraphModule:
     return module
 
 
-def _flex_call_name(node: torch.fx.Node) -> str:
-    """``ge`` for ``aten.ge.Tensor`` and ``operator.ge`` alike."""
-    return getattr(node.target, "__name__", str(node.target)).split(".")[0]
-
-
-def _flex_mod_parts(
-    module: torch.fx.GraphModule,
-) -> tuple[list[torch.fx.Node], list[torch.fx.Node], Any]:
-    """A mod graph's placeholders, computing nodes and returned value."""
-    nodes = list(module.graph.nodes)
-    placeholders = [item for item in nodes if item.op == "placeholder"]
-    body = [item for item in nodes if item.op not in {"placeholder", "output"}]
-    output = next((item for item in nodes if item.op == "output"), None)
-    result = output.args[0] if output is not None and output.args else None
-    if isinstance(result, (tuple, list)):
-        result = result[0] if len(result) == 1 else None
-    return placeholders, body, result
-
-
-def _flex_mask_mod_is_causal(module: torch.fx.GraphModule) -> bool:
-    """Whether ``mask_mod(b, h, q_idx, kv_idx)`` is ``q_idx >= kv_idx``."""
-    placeholders, body, result = _flex_mod_parts(module)
-    if len(placeholders) != 4 or len(body) != 1 or result is not body[0]:
-        return False
-    (compare,) = body
-    q_idx, kv_idx = placeholders[2], placeholders[3]
-    name = _flex_call_name(compare)
-    return (name == "ge" and tuple(compare.args) == (q_idx, kv_idx)) or (
-        name == "le" and tuple(compare.args) == (kv_idx, q_idx)
-    )
-
-
-# A linear form over kv_idx, mask buffers ("buffer id") and a constant ("").
-_LinearForm = dict[str, int]
-_FLEX_KV = "kv_idx"
-_FLEX_PASSTHROUGH = frozenset(
-    {"_to_copy", "convert_element_type", "clone", "view", "reshape", "squeeze", "select", "getitem"}
-)
-
-
 def _flex_decode_bounds(
     module: torch.fx.GraphModule,
     positions: Sequence[str | None],
     kv_length: int,
 ) -> tuple[str, int, int] | None:
-    """``(buffer_id, offset, window)`` when a one-token decode ``mask_mod(b, h,
-    q_idx, kv_idx, *buffers)`` keeps exactly the keys ``[valid - window,
-    valid)``, ``valid = buffer[0] + offset`` for one one-element integer
-    buffer (``window`` 0: from key 0); None for any other mask.
-    ``positions`` names each buffer's value, None where a buffer is no
-    one-element integer tensor (a mask that compares with it is unmodeled).
+    """``(buffer_id, offset, window)`` when a one-token decode ``mask_mod``
+    is exactly the keys ``[valid - window, valid)``, ``valid = buffer[0] +
+    offset`` (``ops.flex_mod.flex_key_bounds`` with every conjunct consumed);
+    None for any mask with more to test."""
+    from .ops.flex_mod import flex_key_bounds
 
-    The mask must be a conjunction of comparisons, each linear in ``kv_idx``,
-    that buffer and constants (``q_idx`` is 0: one query). Hugging Face's
-    StaticCache mask ``kv_idx + 0 <= q_idx + q_offset`` gives ``(q_offset,
-    1, 0)``; a sliding window adds ``kv_idx > q_idx + q_offset - w``. Bounds
-    a static ``KV_LEN``-key cache implies (``kv_idx >= 0``, ``kv_idx <
-    KV_LEN``) are dropped; any other one makes the mask unmodeled."""
-    placeholders, _, result = _flex_mod_parts(module)
-    if len(placeholders) != 4 + len(positions) or not isinstance(result, torch.fx.Node):
+    bounds = flex_key_bounds(module, positions, kv_length, 1)
+    if bounds.upper is None or not bounds.exact:
         return None
-    q_idx, kv_idx = placeholders[2], placeholders[3]
-    buffers = {
-        placeholder: value_id
-        for placeholder, value_id in zip(placeholders[4:], positions, strict=True)
-        if value_id is not None
-    }
-
-    def linear(node: Any) -> _LinearForm | None:
-        if isinstance(node, bool):
-            return None
-        if isinstance(node, int):
-            return {"": node}
-        if node is kv_idx:
-            return {_FLEX_KV: 1}
-        if node is q_idx:
-            return {}
-        if node in buffers:
-            return {buffers[node]: 1}
-        if not isinstance(node, torch.fx.Node) or node.op != "call_function" or node.kwargs:
-            return None
-        name = _flex_call_name(node)
-        if name in _FLEX_PASSTHROUGH and node.args:
-            # One-element (or 0-d) operands: views, casts and element 0.
-            return linear(node.args[0])
-        if name in {"add", "sub"} and len(node.args) == 2:
-            left, right = linear(node.args[0]), linear(node.args[1])
-            if left is None or right is None:
-                return None
-            sign = 1 if name == "add" else -1
-            combined = dict(left)
-            for term, coefficient in right.items():
-                combined[term] = combined.get(term, 0) + sign * coefficient
-            return {term: coefficient for term, coefficient in combined.items() if coefficient}
-        return None
-
-    upper: tuple[str, int] | None = None  # keys below buffer + offset
-    lower: tuple[str, int] | None = None  # keys at or above buffer + offset
-    pending: list[Any] = [result]
-    while pending:
-        node = pending.pop()
-        if not isinstance(node, torch.fx.Node) or node.op != "call_function" or node.kwargs:
-            return None
-        name = _flex_call_name(node)
-        if name in {"and_", "bitwise_and", "logical_and"} and len(node.args) == 2:
-            pending.extend(node.args)
-            continue
-        if name not in {"lt", "le", "gt", "ge"} or len(node.args) != 2:
-            return None
-        left, right = linear(node.args[0]), linear(node.args[1])
-        if left is None or right is None:
-            return None
-        # left OP right  <=>  difference OP 0
-        difference = dict(left)
-        for term, coefficient in right.items():
-            difference[term] = difference.get(term, 0) - coefficient
-        kv = difference.pop(_FLEX_KV, 0)
-        if kv not in {1, -1}:
-            return None
-        if kv == -1:  # negate both sides: OP flips
-            difference = {term: -coefficient for term, coefficient in difference.items()}
-            name = {"lt": "gt", "le": "ge", "gt": "lt", "ge": "le"}[name]
-        # kv_idx OP bound, bound = -difference: one buffer with coefficient 1.
-        constant = -difference.pop("", 0)
-        terms = {term: -coefficient for term, coefficient in difference.items() if coefficient}
-        if len(terms) > 1 or any(coefficient != 1 for coefficient in terms.values()):
-            return None
-        buffer = next(iter(terms), None)
-        if name in {"lt", "le"}:
-            stop = constant + (name == "le")
-            if buffer is None:
-                if stop < kv_length:
-                    return None
-                continue
-            if upper is not None:
-                return None
-            upper = (buffer, stop)
-        else:
-            start = constant + (name == "gt")
-            if buffer is None:
-                if start > 0:
-                    return None
-                continue
-            if lower is not None:
-                return None
-            lower = (buffer, start)
-    if upper is None:
-        return None
-    window = 0
-    if lower is not None:
-        window = upper[1] - lower[1]
-        if lower[0] != upper[0] or window <= 0:
-            return None
-    return upper[0], upper[1], window
-
-
-def _flex_score_mod_softcap(module: torch.fx.GraphModule) -> float:
-    """0.0 for an identity ``score_mod(score, b, h, q_idx, kv_idx)``, ``cap``
-    for ``cap * tanh(score / cap)``; any other score_mod is not modeled."""
-    placeholders, body, result = _flex_mod_parts(module)
-    if not placeholders:
-        raise UnsupportedLowering("flex_attention score_mod takes no score")
-    score = placeholders[0]
-    if not body and result is score:
-        return 0.0
-    if len(body) == 3 and result is body[2]:
-        divide, tanh, multiply = body
-        cap = divide.args[1] if len(divide.args) == 2 else None
-        others = [arg for arg in multiply.args if arg is not tanh]
-        if (
-            _flex_call_name(divide) in {"div", "truediv"}
-            and divide.args[0] is score
-            and isinstance(cap, (int, float))
-            and not isinstance(cap, bool)
-            and cap > 0
-            and _flex_call_name(tanh) == "tanh"
-            and tuple(tanh.args) == (divide,)
-            and _flex_call_name(multiply) == "mul"
-            and len(multiply.args) == 2
-            and others == [cap]
-        ):
-            return float(cap)
-    raise UnsupportedLowering("flex_attention score_mod is neither the identity nor a soft cap")
+    return bounds.upper[0], bounds.upper[1], bounds.window
 
 
 _SDPA_TARGETS = frozenset(
@@ -1592,6 +1564,7 @@ _SDPA_TARGETS = frozenset(
     for name in (
         "_scaled_dot_product_efficient_attention",
         "_scaled_dot_product_flash_attention",
+        "_scaled_dot_product_flash_attention_for_cpu",
         "_scaled_dot_product_cudnn_attention",
     )
     if hasattr(torch.ops.aten, name)
@@ -1715,6 +1688,48 @@ def _reduction_program(
         accumulator_dtype=accumulator_dtype,
         store=TensorStore(result.id, result.shape, result.dtype or "", result.strides, True),
         predicates=_predicates((*output_domains, *reduction_domains)),
+    )
+
+
+def _cumsum_program(node: torch.fx.Node, op: Op, graph: ComputeGraph) -> TensorProgram:
+    """``cumsum(x, dim)``: ``out[.., i, ..] = sum(x[.., j, ..] for j <= i)``, one
+    ordered add reduction per output element over the elements up to it
+    (Hugging Face's packed-sequence detection takes it of the positions)."""
+    if len(node.args) < 2:
+        raise UnsupportedLowering("cumsum requires an input and a dimension")
+    source = _node_value(node.args[0], graph)
+    result = _result_value(op, graph)
+    if source.shape is None or result.shape is None or source.shape != result.shape:
+        raise UnsupportedLowering("cumsum operands need one static shape")
+    rank = len(source.shape)
+    if rank == 0:
+        raise UnsupportedLowering("cumsum of a 0-d tensor is a copy")
+    dim = node.args[1] % rank
+    output_domains = _domains("o", result.shape)
+    reduction = IterationDomain("r0", source.shape[dim])
+    axes = [f"o{index}" if index != dim else "r0" for index in range(rank)]
+    load = _load(source, axes, 0)
+    accumulator_dtype = result.dtype or ""
+    inside = Binary("le", AxisIndex("r0", "torch.int64"), AxisIndex(f"o{dim}", "torch.int64"), "torch.bool")
+    combine = Binary(
+        "add",
+        Accumulator(accumulator_dtype),
+        Where(inside, _cast_load(Load(load.id, load.dtype), accumulator_dtype), _zero(accumulator_dtype), accumulator_dtype),
+        accumulator_dtype,
+    )
+    return TensorProgram(
+        family="reduction",
+        source_target=str(node.target),
+        decomposition="ordered add reduction over the elements up to each one",
+        iteration_domains=(*output_domains, reduction),
+        reduction_axes=(reduction.axis,),
+        loads=(load,),
+        init=_zero(accumulator_dtype),
+        combine=combine,
+        post=Cast(Accumulator(accumulator_dtype), accumulator_dtype, "exact"),
+        accumulator_dtype=accumulator_dtype,
+        store=TensorStore(result.id, result.shape, result.dtype or "", result.strides, True),
+        predicates=_predicates((*output_domains, reduction)),
     )
 
 
@@ -2109,49 +2124,7 @@ def _gather_program(node: torch.fx.Node, op: Op, graph: ComputeGraph) -> TensorP
     )
 
 
-def _kv_attention_program(node: torch.fx.Node, op: Op, graph: ComputeGraph) -> TensorProgram:
-    del node
-    if len(op.operands) != 6:
-        raise UnsupportedLowering("KV attention expects source, K, V, two caches, and length")
-    return kv_attention_program(
-        *(graph.values[value_id] for value_id in op.operands), _result_value(op, graph)
-    )
-
-
-def _linear_attention_program(node: torch.fx.Node, op: Op, graph: ComputeGraph) -> TensorProgram:
-    arguments = linear_attention_arguments(node.args, dict(node.kwargs))
-    operands = {}
-    for name in LINEAR_ATTENTION_TENSORS:
-        argument = arguments[name]
-        if argument is None:
-            continue
-        if not isinstance(argument, torch.fx.Node):
-            raise UnsupportedLowering(f"linear attention {name} must be a tensor or None")
-        operands[name] = _node_value(argument, graph)
-    return linear_attention_program(
-        operands, linear_attention_attributes(node.args, dict(node.kwargs)), _result_value(op, graph)
-    )
-
-
-def _attention_program(node: torch.fx.Node, op: Op, graph: ComputeGraph) -> TensorProgram:
-    query, key, value = (_node_value(argument, graph) for argument in node.args[:3])
-    mask = node.args[3]
-    if mask is not None and not isinstance(mask, torch.fx.Node):
-        raise UnsupportedLowering("attention mask must be a tensor or None")
-    return attention_program(
-        query,
-        key,
-        value,
-        None if mask is None else _node_value(mask, graph),
-        _result_value(op, graph),
-        graph,
-    )
-
-
 LOWERERS: dict[Any, LoweringRule] = {
-    KV_ATTENTION_OP: _kv_attention_program,
-    LINEAR_ATTENTION_OP: _linear_attention_program,
-    ATTENTION_OP: _attention_program,
     torch.ops.aten.add.Tensor: lambda node, op, graph: _binary_program(node, op, graph, "add"),
     torch.ops.aten.add.Scalar: lambda node, op, graph: _binary_program(node, op, graph, "add"),
     torch.ops.aten.sub.Tensor: lambda node, op, graph: _binary_program(node, op, graph, "sub"),
@@ -2241,6 +2214,11 @@ LOWERERS: dict[Any, LoweringRule] = {
     torch.ops.aten.index_put.default: _index_put_program,
     torch.ops.aten.index_put_.default: _index_put_program,
     torch.ops.aten._unsafe_index_put: _index_put_program,
+    torch.ops.aten.cumsum.default: _cumsum_program,
+    torch.ops.aten.index_copy.default: _index_copy_program,
+    torch.ops.aten.index_copy_.default: _index_copy_program,
+    torch.ops.aten.scatter.src: _scatter_src_program,
+    torch.ops.aten.scatter_.src: _scatter_src_program,
     torch.ops.aten.squeeze.dim: _view_program,
     torch.ops.aten.squeeze.dims: _view_program,
     torch.ops.aten.squeeze.default: _view_program,
@@ -2380,7 +2358,7 @@ def _verify_tensor_program(program: TensorProgram, op: Op, graph: ComputeGraph) 
                 if axis.load_id not in load_ids:
                     raise UnsupportedLowering(f"load {load.id} uses an unknown data index")
                 continue
-            if isinstance(axis, AxisAffine):
+            if isinstance(axis, (AxisAffine, ExprIndex)):
                 if set(axis_references(axis)) - set(axes):
                     raise UnsupportedLowering(f"load {load.id} uses an unbound affine axis")
                 continue
@@ -2422,60 +2400,29 @@ def _verify_tensor_program(program: TensorProgram, op: Op, graph: ComputeGraph) 
                     for axis in loads_by_id[load_id].axes
                 ):
                     raise UnsupportedLowering("post expression depends on a reduction coordinate")
-    elif program.family == "attention" and program.source_target == "megabake.linear_attention":
-        if program.init is None:
-            raise UnsupportedLowering("linear attention lacks its accumulator")
     elif program.family == "attention":
         if program.reduction_axes != ("k",) or program.init is None:
             raise UnsupportedLowering("attention lacks its reduction state")
-        _verify_state_accesses(program, op, graph, load_ids)
     elif program.reduction_axes or program.init is not None or program.post is not None:
         raise UnsupportedLowering("elementwise program unexpectedly has reduction state")
     if program.family not in {"reduction", "contraction"} and _expression_has_accumulator(
         program.combine
     ):
         raise UnsupportedLowering("elementwise combine expression uses the accumulator")
+    _verify_absorbed_effects(program, load_ids)
 
 
-def _verify_state_accesses(
-    program: TensorProgram, op: Op, graph: ComputeGraph, load_ids: set[str]
-) -> None:
-    if len(program.state_accesses) > 1:
-        raise UnsupportedLowering("an attention program may own at most one KV cache")
-    loads_by_id = {load.id: load for load in program.loads}
-    for access in program.state_accesses:
-        required_load_ids = {
-            access.key_cache_load_id,
-            access.value_cache_load_id,
-            access.new_key_load_id,
-            access.new_value_load_id,
-            access.valid_length_load_id,
-        }
-        if not required_load_ids <= load_ids:
-            raise UnsupportedLowering("KV state access names an unknown load")
-        value_ids = {
-            access.key_cache_value_id,
-            access.value_cache_value_id,
-            access.valid_length_value_id,
-        }
-        if not value_ids <= set(op.operands):
-            raise UnsupportedLowering("KV state access names a non-operand value")
-        key = graph.values[access.key_cache_value_id]
-        value = graph.values[access.value_cache_value_id]
-        if (
-            access.capacity <= 0
-            or access.query_length <= 0
-            or access.capacity < access.query_length
-            or key.shape != access.key_layout.shape
-            or key.strides != access.key_layout.strides
-            or value.shape != access.value_layout.shape
-            or value.strides != access.value_layout.strides
-            or access.storage_class != "bounded_contiguous"
-            or access.valid_length_specialized
-        ):
-            raise UnsupportedLowering("KV state access has an invalid ownership contract")
-        if loads_by_id[access.valid_length_load_id].value_id != access.valid_length_value_id:
-            raise UnsupportedLowering("KV valid-length load is bound to the wrong value")
+def _verify_absorbed_effects(program: TensorProgram, load_ids: set[str]) -> None:
+    """Absorbed scatters and bounded reads name loads of their program; a
+    scatter writes a value the program does not store."""
+    for scatter in program.absorbed_scatters:
+        if not {scatter.source_load_id, scatter.index_load_id} <= load_ids:
+            raise UnsupportedLowering("absorbed scatter names an unknown load")
+        if scatter.target_value_id == program.store.value_id:
+            raise UnsupportedLowering("absorbed scatter writes the program's own output")
+    for read in program.bounded_reads:
+        if not {read.load_id, read.bound_load_id} <= load_ids or read.capacity < 0:
+            raise UnsupportedLowering("bounded read names an unknown load")
 
 
 def _verify_canonical_program(program: CanonicalProgram, op: Op, graph: ComputeGraph) -> None:
@@ -2517,6 +2464,9 @@ def _verify_canonical_program(program: CanonicalProgram, op: Op, graph: ComputeG
         for key in ("q", "k", "v"):
             if program.semantics.get(key) not in operand_ids:
                 raise UnsupportedLowering(f"flex_attention semantics missing operand {key}")
+        for key in ("score_mod_loads", "mask_mod_loads"):
+            if any(load.value_id not in operand_ids for load in program.semantics.get(key, ())):
+                raise UnsupportedLowering(f"flex_attention {key} read a non-operand buffer")
     else:
         raise UnsupportedLowering(f"unknown canonical family {program.family}")
 
@@ -2540,7 +2490,7 @@ def lower_semantics(graph: ComputeGraph) -> ComputeGraph:
             else LOWERERS.get(target) or LOWERERS.get(str(target))
         )
         declared_effects = (
-            target in (KV_ATTENTION_OP, LINEAR_ATTENTION_OP, torch.ops.aten.copy_.default)
+            target is torch.ops.aten.copy_.default
             or bool(operation.effects.get("inplace_scatter"))
         )
         unsupported_effects = not declared_effects and bool(

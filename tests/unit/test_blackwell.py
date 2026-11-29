@@ -9,11 +9,22 @@ from benchmarks.isolated import _graph_ordered_inputs
 from megabake.bodies import SelectionPolicy, validate_body_config
 from megabake.bodies.catalog import get_candidates
 from megabake.bodies.cuda.sm100.gemm import BlackwellGemmProvider, BlackwellLaunchOptions
-from megabake.fx_handler.transformers import StatefulAttention
+from megabake.fx_handler.export import capture_exported_program
+from megabake.graph import import_fx
 from megabake.ir import Constant
+from megabake.lowering import canonicalize_semantics
 from megabake.planner import select_bodies
+from megabake.regions import form_regions
+from tests.fixtures import CachedDecodeAttention, cached_decode_inputs
 from tests.unit.test_bodies import _regions, _target
-from tests.unit.test_task28_kv_state import _graph, _inputs
+
+
+def _decode_graph():
+    """A plain-PyTorch decode step: index_copy_ into static caches, then SDPA."""
+    model = CachedDecodeAttention()
+    inputs = cached_decode_inputs()
+    capture = capture_exported_program(torch.export.export(model, inputs), args=inputs, model=model)
+    return form_regions(canonicalize_semantics(import_fx(capture.graph, capture.context)))
 
 
 class Gemm(torch.nn.Module):
@@ -336,18 +347,16 @@ def test_sm100_tuning_fingerprint_tracks_experimental_settings(monkeypatch):
     monkeypatch.setattr(tuning, "_device_details", lambda index: {"name": "test device"})
     monkeypatch.setenv("MEGABAKE_SM100_EPILOGUE", "1")
     monkeypatch.setenv("MEGABAKE_SM100_TOKEN_TILE", "32")
-    monkeypatch.setenv("MEGABAKE_PREFILL_VALUE_BLOCK", "8")
     fingerprint = tuning.device_fingerprint(0)
     assert fingerprint["fused_epilogues"] is True
     assert fingerprint["token_tile"] == 32
-    assert fingerprint["prefill_value_block"] == 8
+    # The attention bodies are the shared ones (attention_common).
+    assert fingerprint["prefill_kv_tile"] == 128
     monkeypatch.setenv("MEGABAKE_SM100_EPILOGUE", "0")
     monkeypatch.setenv("MEGABAKE_SM100_TOKEN_TILE", "8")
-    monkeypatch.setenv("MEGABAKE_PREFILL_VALUE_BLOCK", "0")
     changed = tuning.device_fingerprint(0)
     assert changed["fused_epilogues"] is False
     assert changed["token_tile"] == 8
-    assert changed["prefill_value_block"] == 0
 
 
 def test_sm100_tuning_fingerprint_separates_persistent_variants(monkeypatch):
@@ -508,17 +517,22 @@ def test_sm100_tcgen_prefill_accepts_multiple_token_tiles(monkeypatch, rows):
 
 
 def test_sm100_selects_stateful_attention_without_hopper_wgmma():
-    graph = _graph(StatefulAttention(), _inputs())
+    graph = _decode_graph()
     target = _target(architecture="sm100", supports_wgmma=False)
-    selection = select_bodies(graph, target, SelectionPolicy(mode="decode"))
+    selection = select_bodies(graph, target, SelectionPolicy(mode="decode", table_launch=True))
 
     assert selection.selections
     assert selection.report.complete
-    attention = next(s.body for s in selection.selections if s.body.provider == "sm100_attention")
-    assert attention.name == "attention_stateful_decode_rows"
-    assert not attention.evidence.measured
-    assert not attention.evidence.measurements
-    assert "active_blocks_per_sm" not in attention.evidence.resources
+    attention = next(s for s in selection.selections if s.body.provider == "sm100_attention")
+    # The shared split-context body, with the cache scatters absorbed.
+    assert attention.body.name == "attention_stateful_decode_rows"
+    assert {scatter.source_load_id for scatter in attention.program.absorbed_scatters} == {
+        "attention:new_k",
+        "attention:new_v",
+    }
+    assert not attention.body.evidence.measured
+    assert not attention.body.evidence.measurements
+    assert "active_blocks_per_sm" not in attention.body.evidence.resources
 
 
 @pytest.mark.parametrize(
@@ -526,7 +540,7 @@ def test_sm100_selects_stateful_attention_without_hopper_wgmma():
     [("sm103", False, 32), ("sm90a", False, 32), ("sm100", False, 64)],
 )
 def test_attention_rejects_unvalidated_targets(architecture, supports_wgmma, threads_per_warp):
-    graph = _graph(StatefulAttention(), _inputs())
+    graph = _decode_graph()
     target = _target(
         architecture=architecture,
         supports_wgmma=supports_wgmma,
@@ -534,7 +548,7 @@ def test_attention_rejects_unvalidated_targets(architecture, supports_wgmma, thr
     )
     selection = select_bodies(graph, target, SelectionPolicy(mode="decode"))
 
-    assert not selection.selections
+    assert not any(s.program.family == "attention" for s in selection.selections)
     expected_provider = "attention" if architecture == "sm90a" else "sm100_attention"
     assert any(rejection.provider == expected_provider for rejection in selection.rejections)
 

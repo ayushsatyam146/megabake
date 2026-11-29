@@ -1,38 +1,28 @@
 from __future__ import annotations
 
-from types import SimpleNamespace
-
 import torch
 
-from megabake import prepare_fx_graph
 from megabake.main import main
 
 
 def test_transformers_cli_dumps_all_graphs(tmp_path, monkeypatch):
-    class Model(torch.nn.Module):
-        def forward(self, value, weight, bias):
-            return torch.nn.functional.linear(value, weight, bias)
+    from transformers import LlamaConfig, LlamaForCausalLM
 
-    model = Model().eval()
-    weight = torch.randn(3, 4)
-    bias = torch.randn(3)
-    input_ids = torch.randn(2, 4)
-    exported = torch.export.export(model, (input_ids, weight, bias))
-    prepared = prepare_fx_graph(
-        exported.graph_module,
-        (input_ids, weight, bias),
-        output_tree_spec=exported.call_spec.out_spec,
+    config = LlamaConfig(
+        vocab_size=32,
+        hidden_size=8,
+        intermediate_size=16,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        max_position_embeddings=16,
     )
-    capture = SimpleNamespace(
-        graph=prepared.graph,
-        context=prepared.context,
-        run=lambda value: model(value.float(), weight, bias),
-    )
-    monkeypatch.setattr("megabake.main.make_backend", lambda **kwargs: SimpleNamespace())
-    monkeypatch.setattr(
-        "megabake.main.capture_transformer",
-        lambda *args, **kwargs: capture,
-    )
+    model = LlamaForCausalLM(config).eval()
+    model.config.use_cache = False
+    # The CLI compiles the unmodified model with torch.compile; only loading
+    # the checkpoint is replaced.
+    monkeypatch.setattr("megabake.main._load_causal_lm", lambda *args, **kwargs: model)
+    torch._dynamo.reset()
 
     exit_code = main(
         [

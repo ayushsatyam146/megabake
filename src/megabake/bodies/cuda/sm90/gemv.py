@@ -516,12 +516,11 @@ class GemvBodyProvider:
         program: TensorProgram,
         config: BodyConfig,
         *,
-        defer_length_publish: bool = False,
         workers: int | None = None,
         wait_block: int = 0,
         publish_tile: bool = False,
     ) -> GeneratedGemvBody:
-        del defer_length_publish, workers
+        del workers
         return emit_gemv_body(program, config, wait_block, publish_tile)
 
     def widen(self, program: TensorProgram, config: BodyConfig, threads: int) -> BodyConfig:

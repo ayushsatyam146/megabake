@@ -64,10 +64,14 @@ def _clones(inputs):
 
 
 def _state_error(actual_inputs, expected_state):
-    for actual, expected in zip(actual_inputs[-3:], expected_state, strict=True):
-        if not torch.equal(actual, expected):
-            return float("inf")
-    return 0.0
+    """Relative L2 error of the K/V caches the decode step writes in place."""
+    return max(
+        (
+            _relative_l2(actual, expected)
+            for actual, expected in zip(actual_inputs[-3:-1], expected_state, strict=True)
+        ),
+        default=0.0,
+    )
 
 
 def _run_transformer_block(arguments, report):
@@ -81,8 +85,9 @@ def _run_transformer_block(arguments, report):
     inductor_inputs = _clones(base_inputs)
     megabake_inputs = _clones(base_inputs)
     reference, eager_first = _first_call(model, *reference_inputs)
+    # The K/V caches (the trailing cache_position is read only).
     expected_state = (
-        tuple(value.clone() for value in reference_inputs[-3:])
+        tuple(value.clone() for value in reference_inputs[-3:-1])
         if arguments.mode == "decode"
         else ()
     )

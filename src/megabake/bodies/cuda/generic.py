@@ -16,6 +16,7 @@ from ...ir import (
     Cast,
     Constant,
     DataIndex,
+    ExprIndex,
     IndexedLoad,
     Load,
     ScalarExpression,
@@ -1406,16 +1407,28 @@ def _load_access(
     return _TypedExpression(access, load.dtype)
 
 
+def binding_indices(loads: Sequence[Any]) -> dict[str, int]:
+    """Each load's ``tensor_bindings`` index: loads of one value share the
+    binding, in first-load order (``codegen`` binds a program's distinct
+    input values in that order)."""
+    values = tuple(dict.fromkeys(load.value_id for load in loads))
+    return {load.id: values.index(load.value_id) for load in loads}
+
+
 def _axis_code(axis: Any, axis_coordinates: Mapping[str, str], loads: tuple) -> str:
     if isinstance(axis, str):
         return axis_coordinates[axis]
     if isinstance(axis, int):
         return str(axis)
     if isinstance(axis, DataIndex):
-        for index, candidate in enumerate(loads):
+        indices = binding_indices(loads)
+        for candidate in loads:
             if candidate.id == axis.load_id:
-                return _load_access(candidate, index, loads, axis_coordinates).code
+                return _load_access(candidate, indices[candidate.id], loads, axis_coordinates).code
         raise UnsupportedMapBody(f"unknown data index {axis.load_id}")
+    if isinstance(axis, ExprIndex):
+        value = _emit_expression(axis.expr, binding_indices(loads), axis_coordinates, loads)
+        return _cast_expression(value, "torch.int64").code
     if not isinstance(axis, AxisAffine):
         raise UnsupportedMapBody(f"unsupported indexed axis {axis!r}")
     code = str(axis.offset)
@@ -1612,10 +1625,8 @@ class GenericBodyProvider:
         program: TensorProgram,
         config: BodyConfig,
         *,
-        defer_length_publish: bool = False,
         workers: int | None = None,
     ) -> GeneratedMapBody | GeneratedReductionBody | GeneratedContractionBody:
-        del defer_length_publish
         if program.family in {"elementwise", "copy", "gather", "concat", "scatter"}:
             return emit_map_body(program, config)
         if program.family == "reduction":

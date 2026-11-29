@@ -1,8 +1,13 @@
+"""Test models in plain PyTorch: no MegaBake op appears in any of them.
+
+Decode fixtures keep a static KV cache the way Hugging Face's ``StaticCache``
+does: ``[batch, kv_heads, capacity, head_dim]`` tensors the step writes its
+new key and value into with ``index_copy_`` at ``cache_position``, then
+``scaled_dot_product_attention`` over the slots up to it."""
+
 from __future__ import annotations
 
 import torch
-
-from megabake.ops.attention import kv_attention
 
 
 class CompleteMLP(torch.nn.Module):
@@ -178,7 +183,76 @@ class TransformerBlock(torch.nn.Module):
         return mlp_output + attention_hidden, gate, activated, fused
 
 
+def repeat_kv(states: torch.Tensor, groups: int) -> torch.Tensor:
+    """``[B, KVH, S, D]`` as ``[B, KVH * groups, S, D]`` through views, as
+    Hugging Face expands grouped keys and values."""
+    if groups == 1:
+        return states
+    batch, heads, length, dim = states.shape
+    return states[:, :, None].expand(batch, heads, groups, length, dim).reshape(
+        batch, heads * groups, length, dim
+    )
+
+
+def cached_attention(query, key_cache, value_cache, cache_position):
+    """SDPA of ``[B, H, 1, D]`` queries over slots ``0 .. cache_position`` of
+    ``[B, KVH, capacity, D]`` caches: one decode step over a static cache."""
+    capacity = key_cache.shape[2]
+    visible = (torch.arange(capacity, device=query.device) <= cache_position).view(
+        1, 1, 1, capacity
+    )
+    groups = query.shape[1] // key_cache.shape[1]
+    return torch.nn.functional.scaled_dot_product_attention(
+        query,
+        repeat_kv(key_cache, groups),
+        repeat_kv(value_cache, groups),
+        attn_mask=visible,
+    )
+
+
+def write_cache(cache, cache_position, states):
+    """Store ``[B, S, KVH, D]`` states at slots ``cache_position`` of a
+    ``[B, KVH, capacity, D]`` cache, in place (StaticCache's ``index_copy_``)."""
+    cache.index_copy_(2, cache_position, states.transpose(1, 2))
+
+
+class CachedDecodeAttention(torch.nn.Module):
+    """One decode step of attention over a static KV cache: the new key and
+    value (``[B, KVH, 1, D]``) go to slot ``cache_position`` of the
+    ``[B, KVH, capacity, D]`` caches in place, then ``[B, H, 1, D]`` queries
+    attend over the slots up to it."""
+
+    def forward(self, query, key, value, key_cache, value_cache, cache_position):
+        key_cache.index_copy_(2, cache_position, key)
+        value_cache.index_copy_(2, cache_position, value)
+        return cached_attention(query, key_cache, value_cache, cache_position)
+
+
+def cached_decode_inputs(
+    batch: int = 1,
+    heads: int = 4,
+    kv_heads: int = 2,
+    head_dim: int = 64,
+    capacity: int = 8,
+    position: int = 3,
+    *,
+    device: str | torch.device = "cpu",
+    dtype: torch.dtype = torch.bfloat16,
+):
+    """Inputs of ``CachedDecodeAttention``: random query, key, value and caches."""
+    return (
+        torch.randn(batch, heads, 1, head_dim, device=device, dtype=dtype),
+        torch.randn(batch, kv_heads, 1, head_dim, device=device, dtype=dtype),
+        torch.randn(batch, kv_heads, 1, head_dim, device=device, dtype=dtype),
+        torch.randn(batch, kv_heads, capacity, head_dim, device=device, dtype=dtype),
+        torch.randn(batch, kv_heads, capacity, head_dim, device=device, dtype=dtype),
+        torch.tensor([position], device=device),
+    )
+
+
 class StatefulTransformerBlock(TransformerBlock):
+    """One decode step of ``TransformerBlock`` over a static KV cache."""
+
     def forward(
         self,
         source,
@@ -189,7 +263,7 @@ class StatefulTransformerBlock(TransformerBlock):
         key_sine,
         key_cache,
         value_cache,
-        valid_length,
+        cache_position,
     ):
         batch = source.shape[0]
         normalized = rms_norm(source, self.input_norm_weight, residual)
@@ -204,8 +278,10 @@ class StatefulTransformerBlock(TransformerBlock):
         value = torch.nn.functional.linear(normalized, self.value_weight).view(
             batch, 1, self.key_value_heads, self.head_dim
         )
-        attention = kv_attention(query, key, value, key_cache, value_cache, valid_length)
-        attention_flat = attention.reshape(batch, 1, -1)
+        write_cache(key_cache, cache_position, key)
+        write_cache(value_cache, cache_position, value)
+        attention = cached_attention(query.transpose(1, 2), key_cache, value_cache, cache_position)
+        attention_flat = attention.transpose(1, 2).reshape(batch, 1, -1)
         projected = torch.nn.functional.linear(attention_flat, self.output_weight)
         attention_hidden = projected + source
         normalized_hidden = rms_norm(attention_hidden, self.post_norm_weight, attention_hidden)
@@ -218,6 +294,10 @@ SMOLLM_REVISION = "1d461723eec654e65efdc40cf49301c89c0c92f4"
 
 
 class StatefulSmolLM(torch.nn.Module):
+    """SmolLM decode over static KV caches: ``forward(input_ids,
+    position_ids, *key_caches, *value_caches)`` writes each layer's new key
+    and value at ``position_ids`` and attends over the slots up to it."""
+
     def __init__(self, model: torch.nn.Module):
         super().__init__()
         self.model = model.model
@@ -226,23 +306,25 @@ class StatefulSmolLM(torch.nn.Module):
         self.key_value_heads = model.config.num_key_value_heads
         self.head_dim = model.config.hidden_size // self.query_heads
 
+    def cache_shape(self, capacity: int, batch: int = 1) -> tuple[int, int, int, int]:
+        return (batch, self.key_value_heads, capacity, self.head_dim)
+
     def forward(
         self,
         input_ids: torch.Tensor,
         position_ids: torch.Tensor,
-        *state: torch.Tensor,
+        *caches: torch.Tensor,
     ):
         layer_count = len(self.model.layers)
-        key_caches = state[:layer_count]
-        value_caches = state[layer_count : 2 * layer_count]
-        valid_lengths = state[2 * layer_count :]
+        key_caches = caches[:layer_count]
+        value_caches = caches[layer_count : 2 * layer_count]
         hidden = self.model.embed_tokens(input_ids)
         position_ids = position_ids.to(torch.int64)
-        for layer, key_cache, value_cache, valid_length in zip(
+        cache_position = position_ids.view(-1)
+        for layer, key_cache, value_cache in zip(
             self.model.layers,
             key_caches,
             value_caches,
-            valid_lengths,
             strict=True,
         ):
             residual = hidden
@@ -273,9 +355,13 @@ class StatefulSmolLM(torch.nn.Module):
             )
             query = rotate_half(query, query_cosine, query_sine)
             key = rotate_half(key, key_cosine, key_sine)
-            attended = kv_attention(query, key, value, key_cache, value_cache, valid_length)
+            write_cache(key_cache, cache_position, key)
+            write_cache(value_cache, cache_position, value)
+            attended = cached_attention(
+                query.transpose(1, 2), key_cache, value_cache, cache_position
+            )
             projected = torch.nn.functional.linear(
-                attended.reshape(batch, sequence, -1), attention.o_proj.weight
+                attended.transpose(1, 2).reshape(batch, sequence, -1), attention.o_proj.weight
             )
             hidden = residual + projected
             residual = hidden

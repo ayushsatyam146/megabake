@@ -269,7 +269,6 @@ class G0RangeBodyProvider:
         program: TensorProgram,
         config: BodyConfig,
         *,
-        defer_length_publish: bool = False,
         workers: int | None = None,
     ):
         # The persistent TMA/WGMMA kernel is instantiated once per tile shape

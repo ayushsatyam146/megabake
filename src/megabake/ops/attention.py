@@ -1,12 +1,13 @@
-"""Softmax attention: the ops a model declares (``megabake::attention`` and
-``megabake::kv_attention``), their programs, and the ``Attention`` region
-descriptor that device bodies implement.
+"""Softmax attention: the ``Attention`` region descriptor that device bodies
+implement, and how regions recognize it in the captured post-grad graph.
 
-A region is attention in one of three ways: the model declares it with one
-of the two ops (Hugging Face models do, through ``fx_handler``), or the
-lowered graph spells it out as ``bmm -> softmax -> bmm`` (eager attention).
-Stateful decode attention can also absorb the elementwise producers of its
-query and new key (RoPE) as prologues.
+A region is attention in one of three ways, all plain PyTorch: ATen's SDPA
+kernels (``sdpa_candidates``), ``flex_attention`` with its score and mask
+mods (``flex_candidates``), or the lowered graph spelling it out as ``bmm ->
+softmax -> bmm`` (eager attention, ``pattern_candidates``). A one-token
+decode over buffers the graph scatters its new key and value into in place
+(a Hugging Face ``StaticCache``) can absorb those scatters, and then the
+elementwise producers of its query and new key (RoPE) as prologues.
 """
 
 from __future__ import annotations
@@ -16,21 +17,19 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
-import torch
-
 from ..graph import ComputeGraph, Op, RegionCandidate, Value
 from ..ir import (
+    AbsorbedScatter,
     AxisAffine,
     AxisExpression,
     AxisPredicate,
     AxisTerm,
+    BoundedSliceRead,
     CanonicalProgram,
     Constant,
     IndexedLoad,
     DataIndex,
     IterationDomain,
-    KVCacheAccess,
-    KVCacheLayout,
     Load,
     ScalarExpression,
     TensorProgram,
@@ -49,126 +48,6 @@ from .matching import (
     scalar_operand,
     value_bytes,
 )
-
-
-@torch.library.custom_op(
-    "megabake::kv_attention",
-    mutates_args=("key_cache", "value_cache", "valid_length"),
-)
-def kv_attention(
-    source: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    key_cache: torch.Tensor,
-    value_cache: torch.Tensor,
-    valid_length: torch.Tensor,
-    scale: float = 0.0,
-    window: int = 0,
-    softcap: float = 0.0,
-) -> torch.Tensor:
-    """One-token decode attention that appends to bounded KV caches.
-
-    Scores are the BF16 q·k products scaled in FP32 by ``scale`` (0 means
-    head_dim**-0.5), then mapped to softcap * tanh(s / softcap) when
-    ``softcap`` is set. With ``window`` set the query sees only the last
-    ``window`` keys (its own included): sliding-window attention over a
-    linear cache."""
-    if source.shape[1] != 1:
-        raise RuntimeError("megabake kv_attention supports one-token decode only")
-    start = int(valid_length.item())
-    end = start + source.shape[1]
-    if start < 0 or end > key_cache.shape[1]:
-        raise RuntimeError(
-            f"KV cache length {start} plus {source.shape[1]} exceeds capacity {key_cache.shape[1]}"
-        )
-    key_cache[:, start:end].copy_(key)
-    value_cache[:, start:end].copy_(value)
-    valid_length.fill_(end)
-    query = source.permute(0, 2, 1, 3)
-    keys = key_cache[:, :end].permute(0, 2, 1, 3)
-    values = value_cache[:, :end].permute(0, 2, 1, 3)
-    if query.shape[1] != keys.shape[1]:
-        group_size = query.shape[1] // keys.shape[1]
-        keys = keys.repeat_interleave(group_size, dim=1)
-        values = values.repeat_interleave(group_size, dim=1)
-    scores = (query @ keys.transpose(-2, -1)).float() * (scale or source.shape[-1] ** -0.5)
-    if softcap:
-        scores = softcap * torch.tanh(scores / softcap)
-    if window and end > window:
-        scores[..., : end - window] = float("-inf")
-    probabilities = torch.softmax(scores, dim=-1).to(source.dtype)
-    output = probabilities @ values
-    return output.permute(0, 2, 1, 3).reshape(
-        source.shape[0] * source.shape[2], source.shape[1], source.shape[3]
-    )
-
-
-@kv_attention.register_fake
-def _kv_attention_fake(
-    source: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    key_cache: torch.Tensor,
-    value_cache: torch.Tensor,
-    valid_length: torch.Tensor,
-    scale: float = 0.0,
-    window: int = 0,
-    softcap: float = 0.0,
-) -> torch.Tensor:
-    return torch.empty(
-        (
-            source.shape[0] * source.shape[2],
-            source.shape[1],
-            source.shape[3],
-        ),
-        dtype=source.dtype,
-        device=source.device,
-    )
-
-
-KV_ATTENTION_OP = torch.ops.megabake.kv_attention.default
-
-
-@torch.library.custom_op("megabake::attention", mutates_args=())
-def attention(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    mask: torch.Tensor | None,
-    scale: float,
-) -> torch.Tensor:
-    """Softmax attention with Hugging Face eager numerics.
-
-    ``query`` is ``[batch, query, heads, dim]``; ``key`` and ``value`` are
-    ``[batch, key, kv_heads, dim]`` with ``heads`` a multiple of ``kv_heads``;
-    ``mask`` is additive and broadcasts to ``[batch, heads, query, key]``.
-    Returns ``[batch * heads, query, dim]``, the layout of ``kv_attention``.
-    """
-    query = query.transpose(1, 2)
-    key = key.transpose(1, 2)
-    value = value.transpose(1, 2)
-    if query.shape[1] != key.shape[1]:
-        group_size = query.shape[1] // key.shape[1]
-        key = key.repeat_interleave(group_size, dim=1)
-        value = value.repeat_interleave(group_size, dim=1)
-    scores = torch.matmul(query, key.transpose(2, 3)) * scale
-    if mask is not None:
-        scores = scores + mask
-    probabilities = torch.softmax(scores, dim=-1, dtype=torch.float32).to(query.dtype)
-    output = torch.matmul(probabilities, value)
-    return output.reshape(-1, output.shape[2], output.shape[3])
-
-
-@attention.register_fake
-def _attention_fake(query, key, value, mask, scale):
-    return torch.empty(
-        (query.shape[0] * query.shape[2], query.shape[1], query.shape[3]),
-        dtype=query.dtype,
-        device=query.device,
-    )
-
-
-ATTENTION_OP = torch.ops.megabake.attention.default
 
 
 @dataclass(frozen=True)
@@ -278,66 +157,19 @@ class Prologue:
 
 
 @dataclass(frozen=True)
-class LinearRecurrence:
-    """Linear attention (``algorithm="linear"``): one decode token of a
-    recurrence over a per-value-head state ``S`` of ``head_k_dim x
-    head_v_dim`` FP32 elements (``megabake::linear_attention``).
-
-    One form covers Gated DeltaNet (Qwen3.5, Qwen3-Next), Kimi Delta
-    Attention, Mamba2 and plain gated linear attention:
-
-    1. ``x`` = causal conv(qkv), through SiLU when ``conv_silu``, when
-       ``conv_kernel`` is set, else qkv;
-       q, k and v are channel ranges of ``x`` from their offsets;
-    2. q and k L2-normalized when ``qk_l2norm``; q scaled by ``Attention.scale``;
-    3. log decay ``g``: ``-exp(A_log) * softplus(a + dt_bias)`` (``decay=
-       "softplus_gate"``) or the input itself (``"log"``), one per head or,
-       with ``decay_per_key``, one per key dimension;
-    4. ``S <- exp(g) * S``, then ``S <- S + k u^T`` with ``u = sigmoid(b)
-       (v - k^T S)`` (``update="delta"``) or ``u = v``, times
-       ``softplus(a + dt_bias)`` when ``dt_update`` (``"additive"``, Mamba2);
-    5. ``o = q^T S``, plus ``D * v`` when ``skip``; then, when ``norm``, each
-       head's RMSNorm with the ``output_gate`` activation of the gate input.
-
-    ``Attention.grouping`` reads value heads as query heads, key heads as KV
-    heads and head_k_dim as head_dim. ``state_layout`` is ``"kv"`` for a
-    ``[k, v]`` state (Hugging Face GDN/KDA) or ``"vk"`` (Mamba2). The
-    convolution window is read, not shifted: the declaring model shifts it.
-    """
-
-    state_value_id: str
-    state_layout: Literal["kv", "vk"]
-    head_v_dim: int
-    conv_kernel: int
-    q_offset: int
-    k_offset: int
-    v_offset: int
-    decay: Literal["softplus_gate", "log"]
-    decay_per_key: bool
-    update: Literal["delta", "additive"]
-    dt_update: bool
-    qk_l2norm: bool
-    skip: bool
-    output_gate: Literal["none", "silu", "sigmoid"]
-    norm: bool
-    norm_eps: float = 1e-6
-    # Round the normalized head to the input dtype before the weight product
-    # (Qwen3.5's gated norm); Kimi keeps it in FP32.
-    norm_rounds: bool = True
-    # SiLU after the causal convolution (every model here but the ComplexKDA
-    # checkpoints trained with ``drop_silu``).
-    conv_silu: bool = True
-    # The window is a ring of ``conv_kernel`` slots indexed by the token
-    # position, which the op writes (else ``conv_kernel - 1`` slots, read only).
-    conv_ring: bool = False
-
-
-@dataclass(frozen=True)
 class Attention:
-    """Softmax attention over the query, key and value accesses, or, with
-    ``algorithm="linear"``, a ``LinearRecurrence`` over a per-head state."""
+    """Softmax attention over the query, key and value accesses.
 
-    algorithm: Literal["stable_softmax", "online_softmax", "linear"]
+    A ``flex_attention`` region carries its ``score_mod`` and ``mask_mod`` as
+    scalar expressions (ops.flex_mod): ``score_mod_expr`` (FP32) over the
+    scaled score ``Load(RAW_SCORE)`` and the axes ``b``, ``h`` (query head),
+    ``s`` (query index) and ``k`` (key index), and ``mask_mod_expr`` (bool)
+    over the same axes; their buffer reads are loads of the program. Keys the
+    mask leaves out score ``-inf``. ``mask`` still describes what was
+    recognized structurally (a decode's valid length, a causal offset), which
+    bodies use to bound their key loops."""
+
+    algorithm: Literal["stable_softmax", "online_softmax"]
     numerics: NumericalPolicy
     q: IndexedLoad
     k: IndexedLoad
@@ -350,164 +182,16 @@ class Attention:
     outputs: tuple[str, ...]
     boundary_output: str | None
     cache: CacheEffects
-    kv_state: KVCacheAccess | None = None
     # Keyed by the operand load they replace: attention:q or attention:new_k.
     prologues: Mapping[str, Prologue] = field(default_factory=dict)
-    # Scaled scores s become softcap * tanh(s / softcap) when set.
-    softcap: float = 0.0
-    recurrent: LinearRecurrence | None = None
-    # Absorbed StaticCache scatters (_try_absorb_static_cache_kv_scatter):
-    # the new key and value go to cache slot write_pos[0] + kv_write_offset,
-    # write_pos being the kv_state's valid_length_load_id.
-    kv_write_offset: int = 0
+    score_mod_expr: ScalarExpression | None = None
+    mask_mod_expr: ScalarExpression | None = None
 
 
-def _declared_grouping(query: IndexedLoad, key: IndexedLoad) -> HeadGrouping:
-    """Grouping of the declared ops' [batch, sequence, heads, dim] operands."""
-    batch, _, query_heads, head_dim = query.source_shape
-    return HeadGrouping(batch, query_heads, key.source_shape[2], head_dim)
-
-
-def kv_attention_program(
-    source: Value,
-    new_key: Value,
-    new_value: Value,
-    key_cache: Value,
-    value_cache: Value,
-    valid_length: Value,
-    output: Value,
-) -> TensorProgram:
-    """The program of ``megabake::kv_attention`` over its operand values."""
-    if any(
-        value.shape is None or value.strides is None or value.dtype is None
-        for value in (source, new_key, new_value, key_cache, value_cache, valid_length)
-    ):
-        raise UnsupportedLowering("KV attention operands lack static tensor metadata")
-
-    batch, query_length, query_heads, head_dim = source.shape
-    _, new_length, kv_heads, _ = new_key.shape
-    _, capacity, cache_kv_heads, _ = key_cache.shape
-    group_size = query_heads // kv_heads
-    contiguous_cache = (
-        capacity * kv_heads * head_dim,
-        kv_heads * head_dim,
-        head_dim,
-        1,
-    )
-    if (
-        query_length != 1
-        or new_length != query_length
-        or new_key.shape != new_value.shape
-        or key_cache.shape != value_cache.shape
-        or cache_kv_heads != kv_heads
-        or query_heads % kv_heads
-        or group_size <= 0
-        or key_cache.strides != contiguous_cache
-        or value_cache.strides != contiguous_cache
-        or valid_length.shape != (1,)
-        or valid_length.dtype != "torch.int32"
-        or output.shape != (batch * query_heads, query_length, head_dim)
-        or source.dtype != "torch.bfloat16"
-        or new_key.dtype != "torch.bfloat16"
-        or key_cache.dtype != "torch.bfloat16"
-    ):
-        raise UnsupportedLowering(
-            "KV attention supports one-token decode over two contiguous BF16 caches"
-        )
-
-    batch_head = AxisAffine((AxisTerm("bh", divisor=query_heads),))
-    query_head = AxisAffine((AxisTerm("bh", modulus=query_heads),))
-    kv_head = AxisAffine((AxisTerm("bh", divisor=query_heads, modulus=group_size),))
-    loads = (
-        IndexedLoad(
-            "attention:q",
-            source.id,
-            (batch_head, "s", query_head, "d"),
-            source.strides,
-            source.dtype,
-            source.shape,
-        ),
-        IndexedLoad(
-            "attention:new_k",
-            new_key.id,
-            (batch_head, 0, kv_head, "d"),
-            new_key.strides,
-            new_key.dtype,
-            new_key.shape,
-        ),
-        IndexedLoad(
-            "attention:new_v",
-            new_value.id,
-            (batch_head, 0, kv_head, "d"),
-            new_value.strides,
-            new_value.dtype,
-            new_value.shape,
-        ),
-        IndexedLoad(
-            "attention:k",
-            key_cache.id,
-            (batch_head, "k", kv_head, "d"),
-            key_cache.strides,
-            key_cache.dtype,
-            key_cache.shape,
-        ),
-        IndexedLoad(
-            "attention:v",
-            value_cache.id,
-            (batch_head, "k", kv_head, "d"),
-            value_cache.strides,
-            value_cache.dtype,
-            value_cache.shape,
-        ),
-        IndexedLoad(
-            "attention:valid_length",
-            valid_length.id,
-            (0,),
-            valid_length.strides,
-            valid_length.dtype,
-            valid_length.shape,
-        ),
-    )
-    zero = Constant(0.0, "torch.float32")
-    state_access = KVCacheAccess(
-        key_cache_value_id=key_cache.id,
-        value_cache_value_id=value_cache.id,
-        valid_length_value_id=valid_length.id,
-        key_cache_load_id="attention:k",
-        value_cache_load_id="attention:v",
-        new_key_load_id="attention:new_k",
-        new_value_load_id="attention:new_v",
-        valid_length_load_id="attention:valid_length",
-        capacity=capacity,
-        query_length=query_length,
-        key_layout=KVCacheLayout(key_cache.shape, key_cache.strides, key_cache.dtype),
-        value_layout=KVCacheLayout(value_cache.shape, value_cache.strides, value_cache.dtype),
-        storage_identity=(key_cache.id, value_cache.id),
-    )
-    return TensorProgram(
-        family="attention",
-        source_target="megabake.kv_attention",
-        decomposition="stateful decode attention with bounded contiguous KV cache",
-        iteration_domains=(
-            IterationDomain("bh", batch * query_heads),
-            IterationDomain("s", query_length),
-            IterationDomain("d", head_dim),
-            IterationDomain("k", capacity),
-        ),
-        reduction_axes=("k",),
-        loads=loads,
-        init=zero,
-        combine=zero,
-        post=zero,
-        accumulator_dtype="torch.float32",
-        store=TensorStore(output.id, output.shape, output.dtype, output.strides, True),
-        predicates=(
-            AxisPredicate("bh", batch * query_heads),
-            AxisPredicate("s", query_length),
-            AxisPredicate("d", head_dim),
-        ),
-        state_accesses=(state_access,),
-    )
+def absorbed_kv_scatters(program: TensorProgram) -> dict[str, AbsorbedScatter]:
+    """An attention program's absorbed cache scatters by the load of the rows
+    they write (``attention:new_k``, ``attention:new_v``)."""
+    return {scatter.source_load_id: scatter for scatter in program.absorbed_scatters}
 
 
 def attention_access_axes(
@@ -530,7 +214,13 @@ def attention_tensor_program(
     mask_value: str | None,
     graph: ComputeGraph,
     valid_length_value: str | None = None,
+    valid_length_offset: int = 0,
 ) -> TensorProgram | None:
+    """The attention program over q, k and v (``axes`` are their head axes).
+
+    With ``valid_length_value`` (one-token decode over a static cache whose
+    mask shows keys ``[0, valid_length[0] + valid_length_offset)``) K and V
+    are bounded slice reads along their sequence axis."""
     output = graph.values[output_id]
     if output.shape is None or output.dtype is None or output.strides is None:
         return None
@@ -590,6 +280,7 @@ def attention_tensor_program(
                 mask.shape,
             ),
         )
+    bounded_reads: tuple[BoundedSliceRead, ...] = ()
     if valid_length_value is not None:
         vlen = graph.values[valid_length_value]
         if vlen.shape is not None and vlen.strides is not None and vlen.dtype is not None:
@@ -604,10 +295,20 @@ def attention_tensor_program(
                     vlen.shape,
                 ),
             )
+            bounded_reads = tuple(
+                BoundedSliceRead(
+                    load_id,
+                    3 - head_axis,
+                    "attention:valid_length",
+                    valid_length_offset,
+                    kv_length,
+                )
+                for load_id, head_axis in (("attention:k", k_head_axis), ("attention:v", v_head_axis))
+            )
     zero = Constant(0.0, "torch.float32")
     return TensorProgram(
         family="attention",
-        source_target="megabake.attention",
+        source_target="softmax_attention",
         decomposition="stable softmax attention with grouped heads and typed masks",
         iteration_domains=(
             IterationDomain("bh", batch * query_heads),
@@ -633,52 +334,24 @@ def attention_tensor_program(
             AxisPredicate("s", query_length),
             AxisPredicate("d", head_dim),
         ),
+        bounded_reads=bounded_reads,
     )
-
-
-def attention_program(
-    query: Value,
-    key: Value,
-    value: Value,
-    mask: Value | None,
-    output: Value,
-    graph: ComputeGraph,
-) -> TensorProgram:
-    """The program of ``megabake::attention`` over its operand values."""
-    if any(
-        operand.shape is None or len(operand.shape) != 4 or operand.dtype != "torch.bfloat16"
-        for operand in (query, key, value)
-    ):
-        raise UnsupportedLowering("attention supports four-dimensional BF16 operands")
-    if query.shape[2] % key.shape[2] or key.shape != value.shape:
-        raise UnsupportedLowering("attention needs whole KV-head groups and matching K and V")
-    # Operands are [batch, sequence, heads, dim] by the op contract, so the
-    # head axis is known and no stride heuristic is needed.
-    program = attention_tensor_program(
-        output.id,
-        query.id,
-        key.id,
-        value.id,
-        query,
-        key,
-        value,
-        (2, 2, 2),
-        None if mask is None else mask.id,
-        graph,
-    )
-    if program is None:
-        raise UnsupportedLowering("attention operands lack static layouts")
-    return program
 
 
 def _unwrap_gqa_head_view(value_id: str, graph: ComputeGraph) -> tuple[str, tuple[Op, ...]]:
     """Unwrap GQA ``unsqueeze -> expand -> reshape`` views on K or V back to
-    their ``[batch, kv_heads, seq, dim]`` (or ``[batch, seq, kv_heads, dim]``)
-    4-D root tensor so MegaBake's grouped-head attention reads K/V without
-    materializing expanded copies."""
+    their ``[batch, kv_heads, seq, dim]`` root so MegaBake's grouped-head
+    attention reads K/V without materializing expanded copies.
+
+    The root is the deepest producer along the view chain that keeps batch,
+    sequence and head dim on their axes (only the head count may shrink by a
+    whole group), so it is read with the operand's [B, H, S, D] access map; a
+    transpose back to [B, S, H, D] stops the walk below it."""
+    original = graph.values[value_id].shape
+    best: tuple[str, tuple[Op, ...]] = (value_id, ())
     ops: list[Op] = []
     current = value_id
-    while True:
+    while original is not None and len(original) == 4:
         prod_op = producer_of(current, graph)
         if prod_op is None or len(prod_op.operands) != 1:
             break
@@ -691,46 +364,54 @@ def _unwrap_gqa_head_view(value_id: str, graph: ComputeGraph) -> tuple[str, tupl
             break
         ops.append(prod_op)
         current = parent_id
-    val = graph.values[current]
-    if val.shape is not None and len(val.shape) == 4:
-        return current, tuple(ops)
-    return value_id, ()
+        shape = parent.shape
+        if (
+            len(shape) == 4
+            and (shape[0], shape[2], shape[3]) == (original[0], original[2], original[3])
+            and shape[1] > 0
+            and original[1] % shape[1] == 0
+        ):
+            best = (current, tuple(ops))
+    return best
 
 
 def _absorbed_kv_scatter(
     candidate: RegionCandidate, k_root: str, v_root: str, graph: ComputeGraph
 ) -> tuple[RegionCandidate, ...]:
-    """The StaticCache-absorbing variant of ``candidate``, if any. Callers
-    keep ``candidate`` too: the planner prefers the variant, which covers more
-    ops, and falls back to the read-only attention when a provider rejects it."""
-    absorbed = _try_absorb_static_cache_kv_scatter(candidate, k_root, v_root, graph)
+    """The scatter-absorbing variant of ``candidate``, if any. Callers keep
+    ``candidate`` too: the planner prefers the variant, which covers more ops,
+    and falls back to the read-only attention when a provider rejects it."""
+    absorbed = _try_absorb_kv_scatter(candidate, k_root, v_root, graph)
     return () if absorbed is candidate else (absorbed,)
 
 
-def _try_absorb_static_cache_kv_scatter(
+def _try_absorb_kv_scatter(
     candidate: RegionCandidate, k_root: str, v_root: str, graph: ComputeGraph
 ) -> RegionCandidate:
-    """Fold the ``index_put_`` scatters that write a one-token decode's new key
-    and value into a ``StaticCache`` (``k_root`` and ``v_root``) into the
-    read-only decode attention that reads that cache (SDPA, flex or eager).
+    """Fold the in-place scatters that write a one-token decode's new key and
+    value into the K and V buffers ``k_root`` and ``v_root`` (graph inputs the
+    graph mutates: a Hugging Face ``StaticCache``'s ``index_copy_``, or any
+    ``index_put_`` / ``index_copy_`` / ``scatter_`` of one row) into the
+    read-only decode attention that reads those buffers (SDPA, flex or eager).
 
-    The result keeps the read-only attention's semantics unchanged: its
-    visible keys still come from its own valid length (``attention:valid_length``
-    and the mask's ``valid_length_offset``, whatever Hugging Face's mask makes
-    of them). It adds the scatter as the body's first step: ``new_k`` and
-    ``new_v`` are written at ``write_pos`` (the scatter index), then every
-    visible key, the new one included, is read from the cache. Nothing ties
-    ``write_pos`` to the valid length: each layer of a StaticCache scatters
-    at its own counter while the mask reads layer 0's, and flex's mask sees one
-    key past the written one. ``StaticCache``'s own op still advances
-    ``cumulative_length``.
+    Nothing here knows about caches: the result records two
+    ``AbsorbedScatter``s, ``target[.., index[0] + offset, ..] = new rows``
+    along the buffers' sequence axis, and keeps the read-only attention's
+    semantics unchanged: its visible keys still come from its own bound
+    (``attention:valid_length``, the program's ``BoundedSliceRead``s, whatever
+    the mask makes of it). The body performs the scatter first: ``new_k`` and
+    ``new_v`` are written at the scatter index, then every visible key, the
+    new one included, is read from the buffer. Nothing ties the scatter index
+    to the bound: each layer of a StaticCache scatters at its own counter
+    while the mask reads layer 0's, and flex's mask sees one key past the
+    written one. The graph's own ops still update any counters.
 
-    The write position binds as ``attention:write_pos`` (or reuses the valid
-    length's tensor when it is the same one) with ``Attention.kv_write_offset``.
-    Exposing ``new_k`` lets ``prologue_candidates`` fuse its RoPE and norms."""
+    The index binds as ``attention:write_pos`` (or reuses the bound's load
+    when it is the same tensor). Exposing ``new_k`` lets
+    ``prologue_candidates`` fuse its RoPE and norms."""
     program = candidate.tensor_program
     sem = candidate.semantics
-    if program is None or not isinstance(sem, Attention) or sem.kv_state is not None:
+    if program is None or not isinstance(sem, Attention) or program.absorbed_scatters:
         return candidate
     loads_by_id = {load.id: load for load in program.loads}
     vlen_load = loads_by_id.get("attention:valid_length")
@@ -783,7 +464,7 @@ def _try_absorb_static_cache_kv_scatter(
     new_k = graph.values[k_src_load.value_id]
     new_v = graph.values[v_src_load.value_id]
     if (
-        # The position is boundary state the plan binds (memory._verify_state_storage).
+        # The index is a boundary tensor the plan binds, like the bound.
         pos_root not in graph.inputs
         or pos_val.shape is None
         or pos_val.strides is None
@@ -821,8 +502,8 @@ def _try_absorb_static_cache_kv_scatter(
         or new_v.strides[-1] != 1
     ):
         return candidate
-    # Every load binds its own value (phase slots are per value): the write
-    # position reuses the valid length's tensor when it is that tensor.
+    # The index reuses the bound's load when it is that tensor; any other
+    # load of it would bind the same value twice with another access map.
     if pos_root == vlen_load.value_id:
         write_load_id = "attention:valid_length"
         write_loads: tuple[IndexedLoad, ...] = ()
@@ -858,24 +539,13 @@ def _try_absorb_static_cache_kv_scatter(
             *write_loads,
         )
     )
-    if len({ld.value_id for ld in new_loads}) != len(new_loads):
+    if any(load.value_id in {new_k.id, new_v.id, k_cache_id, v_cache_id} for load in program.loads if load.id not in {"attention:k", "attention:v"}):
         return candidate
-    state_access = KVCacheAccess(
-        key_cache_value_id=k_cache_id,
-        value_cache_value_id=v_cache_id,
-        valid_length_value_id=pos_root,
-        key_cache_load_id="attention:k",
-        value_cache_load_id="attention:v",
-        new_key_load_id="attention:new_k",
-        new_value_load_id="attention:new_v",
-        valid_length_load_id=write_load_id,
-        capacity=k_cache.shape[seq_dim],
-        query_length=1,
-        key_layout=KVCacheLayout(k_cache.shape, k_cache.strides, k_cache.dtype or ""),
-        value_layout=KVCacheLayout(v_cache.shape, v_cache.strides, v_cache.dtype or ""),
-        storage_identity=(k_cache_id, v_cache_id),
+    scatters = (
+        AbsorbedScatter(k_cache_id, "attention:new_k", write_load_id, seq_dim, write_offset),
+        AbsorbedScatter(v_cache_id, "attention:new_v", write_load_id, seq_dim, write_offset),
     )
-    new_prog = replace(program, loads=tuple(new_loads), state_accesses=(state_access,))
+    new_prog = replace(program, loads=tuple(new_loads), absorbed_scatters=scatters)
     new_sem = replace(
         sem,
         k=next(ld for ld in new_loads if ld.id == "attention:k"),
@@ -886,8 +556,6 @@ def _try_absorb_static_cache_kv_scatter(
             appends=(new_k.id, new_v.id),
             updates=(k_cache_id, v_cache_id),
         ),
-        kv_state=state_access,
-        kv_write_offset=write_offset,
     )
     merged_ops = ordered_operations(
         tuple(graph.ops[oid] for oid in (*candidate.source_op_ids, k_op.id, v_op.id)),
@@ -1104,6 +772,7 @@ def flex_projection_program(
         None,
         graph,
         valid_length_value=valid_length if q_len == 1 else None,
+        valid_length_offset=int(sem.get("valid_length_offset") or 0),
     )
     if valid_length is not None and not any(
         load.id == "attention:valid_length" for load in prog.loads
@@ -1115,8 +784,20 @@ def flex_projection_program(
     batch_stride, head_stride, seq_stride, dim_stride = result.strides
     if batch > 1 and batch_stride != q_heads * head_stride:
         raise UnsupportedLowering("flex_attention output does not merge batch and heads")
+    # The mods' buffer reads (ops.flex_mod) index by b and h; the program
+    # iterates their product bh.
+    coordinates = {
+        "b": AxisAffine((AxisTerm("bh", divisor=q_heads),)),
+        "h": AxisAffine((AxisTerm("bh", modulus=q_heads),)),
+    }
+    mod_loads = tuple(
+        replace(load, axes=tuple(coordinates.get(axis, axis) if isinstance(axis, str) else axis for axis in load.axes))
+        for key in ("score_mod_loads", "mask_mod_loads")
+        for load in sem.get(key, ())
+    )
     return replace(
         prog,
+        loads=(*prog.loads, *mod_loads),
         store=replace(
             prog.store,
             shape=(batch * q_heads, q_len, head_dim),
@@ -1178,13 +859,10 @@ def flex_candidates(graph: ComputeGraph) -> tuple[RegionCandidate, ...]:
         batch, q_heads, q_len, head_dim = q_load.source_shape
         kv_heads = k_load.source_shape[1]
         scale = sem["scale"] if sem["scale"] is not None else head_dim**-0.5
-        if sem.get("valid_length") is None:
-            # mask_mod ``q_idx >= kv_idx`` on raw indices (no cache offset):
-            # key k is masked past query s.
-            mask_desc = Mask("typed_where", causal_offset=0, false_value=float("-inf"))
-        else:
-            # One-token decode over keys [valid - window, valid) of a static
-            # cache (lowering._flex_decode_bounds).
+        # The key bounds the mask implies (lowering, ops.flex_mod.flex_key_bounds)
+        # bound the bodies' key loops; mask_mod_expr tests the rest.
+        if sem.get("valid_length") is not None:
+            # One-token decode over keys [valid - window, valid).
             window = int(sem.get("window") or 0)
             mask_desc = Mask(
                 "stateful_causal",
@@ -1192,6 +870,13 @@ def flex_candidates(graph: ComputeGraph) -> tuple[RegionCandidate, ...]:
                 false_value=float("-inf"),
                 valid_length_offset=int(sem.get("valid_length_offset") or 0),
             )
+        elif sem.get("causal_offset") is not None:
+            # Key k is masked past query s + causal_offset.
+            mask_desc = Mask(
+                "typed_where", causal_offset=int(sem["causal_offset"]), false_value=float("-inf")
+            )
+        else:
+            mask_desc = Mask("none")
         _, q_views = _unwrap_gqa_head_view(sem["q"], graph)
         _, k_views = _unwrap_gqa_head_view(sem["k"], graph)
         _, v_views = _unwrap_gqa_head_view(sem["v"], graph)
@@ -1220,7 +905,8 @@ def flex_candidates(graph: ComputeGraph) -> tuple[RegionCandidate, ...]:
                     outputs=(output_id,),
                     boundary_output=boundary_output if boundary_output in graph.outputs else None,
                     cache=CacheEffects("read_only"),
-                    softcap=float(sem.get("softcap", 0.0)),
+                    score_mod_expr=sem.get("score_mod_expr"),
+                    mask_mod_expr=sem.get("mask_mod_expr"),
                 ),
                 cost_bytes=0,
             )
@@ -1232,119 +918,6 @@ def flex_candidates(graph: ComputeGraph) -> tuple[RegionCandidate, ...]:
             )
         found.append(cand)
     return tuple(found)
-
-
-def declared_candidate(operation: Op, graph: ComputeGraph) -> RegionCandidate | None:
-    """``megabake::attention``: the model declares its attention, so the
-    region needs no pattern matching and no layout inference."""
-    if not matches_target(operation, "megabake.attention.default"):
-        return None
-    program = operation.tensor_program
-    if not isinstance(program, TensorProgram) or program.family != "attention":
-        return None
-    loads = {load.id: load for load in program.loads}
-    query, key = loads["attention:q"], loads["attention:k"]
-    output_id = operation.results[0]
-    return RegionCandidate(
-        id=f"region:{operation.id.removeprefix('op:')}:attention",
-        source_op_ids=(operation.id,),
-        external_inputs=operation.operands,
-        live_outputs=(output_id,),
-        tensor_program=program,
-        semantics=Attention(
-            algorithm="stable_softmax",
-            numerics=HF_EAGER_NUMERICS,
-            q=query,
-            k=key,
-            v=loads["attention:v"],
-            grouping=_declared_grouping(query, key),
-            scale=scalar_operand(operation, 4),
-            mask=Mask("additive_tensor" if "attention:mask" in loads else "none"),
-            outputs=(output_id,),
-            boundary_output=output_id if output_id in graph.outputs else None,
-            cache=CacheEffects("read_only"),
-        ),
-        cost_bytes=0,
-    )
-
-
-def stateful_candidate(operation: Op, graph: ComputeGraph) -> RegionCandidate | None:
-    """``megabake::kv_attention``: one-token decode over a bounded KV cache it
-    appends to."""
-    if not matches_target(operation, "megabake.kv_attention.default"):
-        return None
-    program = operation.tensor_program
-    if (
-        not isinstance(program, TensorProgram)
-        or program.family != "attention"
-        or not program.state_accesses
-    ):
-        return None
-    state = program.state_accesses[0]
-    loads = {load.id: load for load in program.loads}
-    output_id = operation.results[0]
-    scale, window, softcap = _kv_attention_options(operation)
-    head_dim = loads["attention:q"].source_shape[3]
-    return RegionCandidate(
-        id=f"region:{operation.id.removeprefix('op:')}:kv_attention",
-        source_op_ids=(operation.id,),
-        external_inputs=operation.operands,
-        live_outputs=(output_id,),
-        tensor_program=program,
-        semantics=Attention(
-            algorithm="stable_softmax",
-            numerics=HF_EAGER_NUMERICS,
-            q=loads["attention:q"],
-            k=loads["attention:k"],
-            v=loads["attention:v"],
-            grouping=_declared_grouping(loads["attention:q"], loads["attention:k"]),
-            scale=scale or head_dim**-0.5,
-            mask=Mask(
-                "stateful_causal",
-                causal_offset=0,
-                window_offsets=(1 - window, 0) if window else None,
-            ),
-            outputs=(output_id,),
-            boundary_output=output_id if output_id in graph.outputs else None,
-            cache=CacheEffects(
-                "stateful",
-                reads=(state.key_cache_value_id, state.value_cache_value_id),
-                appends=(
-                    loads["attention:new_k"].value_id,
-                    loads["attention:new_v"].value_id,
-                ),
-                updates=(
-                    state.key_cache_value_id,
-                    state.value_cache_value_id,
-                    state.valid_length_value_id,
-                ),
-            ),
-            kv_state=state,
-            softcap=softcap,
-        ),
-        cost_bytes=(
-            2
-            * loads["attention:q"].source_shape[0]
-            * state.query_length
-            * loads["attention:k"].source_shape[2]
-            * loads["attention:q"].source_shape[3]
-            * 2
-        ),
-    )
-
-
-def _kv_attention_options(operation: Op) -> tuple[float, int, float]:
-    """``scale``, ``window`` and ``softcap`` of a ``megabake::kv_attention``
-    call, positional or keyword, with the op's defaults."""
-    arguments = tuple(operation.attributes.get("fx_args", ()))[6:]
-    keywords = dict(operation.attributes.get("fx_kwargs", {}) or {})
-    names = ("scale", "window", "softcap")
-    values = dict(zip(names, arguments))
-    values.update({name: keywords[name] for name in names if name in keywords})
-    scale, window, softcap = (values.get(name, 0) for name in names)
-    if not all(isinstance(value, (int, float)) for value in (scale, window, softcap)):
-        raise UnsupportedLowering("KV attention scale, window and soft cap must be static")
-    return float(scale), int(window), float(softcap)
 
 
 # Prologue limits: stages per operand, and the elements a reduction stage's
@@ -1670,9 +1243,10 @@ def prologue_candidates(
     producers: tuple[RegionCandidate, ...],
     attention_bases: tuple[RegionCandidate, ...] = (),
 ) -> tuple[RegionCandidate, ...]:
-    """Stateful decode attention that computes its query and new key from
-    their producers instead of reading them: RoPE, and before it q/k norms
-    (Qwen3, OLMo-2, Gemma-3), their weight scales and casts.
+    """One-token decode attention (over a bounded slice of its K/V) that
+    computes its query and new key from their producers instead of reading
+    them: RoPE, and before it q/k norms (Qwen3, OLMo-2, Gemma-3), their
+    weight scales and casts.
 
     From each operand the walk follows storage (so views between producer
     and attention are transparent) back through absorbable producers. A
@@ -1690,11 +1264,7 @@ def prologue_candidates(
         owner = _storage(value.id, graph)
         if owner is not None and owner != value.id:
             views_of.setdefault(owner, []).append(value.id)
-    base_list: list[RegionCandidate] = [
-        cand
-        for operation in graph.ops.values()
-        if (cand := stateful_candidate(operation, graph)) is not None
-    ]
+    base_list: list[RegionCandidate] = []
     for cand in attention_bases:
         prog = cand.tensor_program
         if (

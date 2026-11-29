@@ -6,7 +6,6 @@ import pytest
 import torch
 
 from megabake import make_backend
-from megabake.fx_handler.transformers import StatefulAttention
 from tests.fixtures import SmolLMArchitecture
 from tests.gpu.test_task26_attention import Attention, compile_and_compare
 
@@ -86,84 +85,8 @@ def test_sm100_prefill_value_loads_preserve_results(
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
-def test_sm100_repeated_row_decode_preserves_cache(tmp_path, precise_bf16_reference):
-    torch.manual_seed(28)
-    query = torch.randn(1, 1, 2, 8, device="cuda", dtype=torch.bfloat16)
-    key = torch.randn_like(query)
-    value = torch.randn_like(query)
-    keys = torch.randn(1, 3, 2, 8, device="cuda", dtype=torch.bfloat16)
-    values = torch.randn_like(keys)
-    length = torch.tensor([1], device="cuda", dtype=torch.int32)
-    expected_keys, expected_values, expected_length = keys.clone(), values.clone(), length.clone()
-    model = StatefulAttention().eval()
-    backend = make_backend(mode="decode", compile_kernel=True, cache=False, dump_dir=tmp_path)
-    optimized = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
-
-    for scale in (1.0, 0.5):
-        with torch.no_grad():
-            actual = optimized(query, key * scale, value * scale, keys, values, length)
-            expected = model(
-                query, key * scale, value * scale, expected_keys, expected_values, expected_length
-            )
-        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-        torch.testing.assert_close(keys, expected_keys, rtol=0, atol=0)
-        torch.testing.assert_close(values, expected_values, rtol=0, atol=0)
-        torch.testing.assert_close(length, expected_length, rtol=0, atol=0)
-
-    assert length.item() == 3
-    assert any(
-        p.body.name == "attention_stateful_decode_rows"
-        for p in backend.megabake_last_compiled.plan.phases
-    )
 
 
-@pytest.mark.parametrize(
-    "capacity,lengths",
-    [
-        (130, (0, 63, 64, 129)),
-        (2050, (511, 512, 1023, 2048)),
-    ],
-)
-def test_sm100_split_decode_preserves_cache(
-    tmp_path, monkeypatch, precise_bf16_reference, capacity, lengths
-):
-    from megabake import compiler
-
-    monkeypatch.setattr(compiler, "_TABLE_LAUNCH_OPS", 0)
-    torch.manual_seed(28)
-    query = torch.randn(1, 1, 4, 64, device="cuda", dtype=torch.bfloat16)
-    key = torch.randn(1, 1, 2, 64, device="cuda", dtype=torch.bfloat16)
-    value = torch.randn_like(key)
-    original_keys = torch.randn(1, capacity, 2, 64, device="cuda", dtype=torch.bfloat16)
-    original_values = torch.randn_like(original_keys)
-    model = StatefulAttention().eval()
-    backend = make_backend(
-        mode="decode", compile_kernel=True, cache=False, dump_dir=tmp_path, scheduler="phase"
-    )
-    optimized = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
-
-    for length in lengths:
-        keys, values = original_keys.clone(), original_values.clone()
-        expected_keys, expected_values = original_keys.clone(), original_values.clone()
-        valid_length = torch.tensor([length], device="cuda", dtype=torch.int32)
-        expected_length = valid_length.clone()
-        with torch.no_grad():
-            actual = optimized(query, key, value, keys, values, valid_length)
-            expected = model(query, key, value, expected_keys, expected_values, expected_length)
-        torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.02)
-        torch.testing.assert_close(keys, expected_keys, rtol=0, atol=0)
-        torch.testing.assert_close(values, expected_values, rtol=0, atol=0)
-        torch.testing.assert_close(valid_length, expected_length, rtol=0, atol=0)
-        assert valid_length.item() == length + 1
-
-    assert (
-        backend.megabake_last_compiled.generated.launch.launch_policy
-        == "megabake_cooperative_table"
-    )
-    assert any(
-        p.body.provider == "sm100_attention" for p in backend.megabake_last_compiled.plan.phases
-    )
-    assert backend.megabake_contexts[-1].requirements["execution"] == "megakernel"
 
 
 def test_sm100_compiles_small_causal_model(tmp_path, precise_bf16_reference):

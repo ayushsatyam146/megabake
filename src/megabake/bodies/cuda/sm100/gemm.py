@@ -274,7 +274,6 @@ class BlackwellGemmProvider:
         program: TensorProgram,
         config: BodyConfig,
         *,
-        defer_length_publish: bool = False,
         workers: int | None = None,
     ) -> GeneratedContractionBody:
         generated = emit_blackwell_gemm(program, config)

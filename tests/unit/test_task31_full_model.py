@@ -101,19 +101,20 @@ def test_task31_builds_and_emits_complete_smollm_architecture_plan(tmp_path):
     assert generated.source_map_path.exists()
 
 
+def _decode_args(model, layers: int, capacity: int = 4, factory=torch.empty):
+    """A decode step's inputs: one token, its position, every layer's K/V caches."""
+    shape = model.cache_shape(capacity)
+    return (
+        factory(1, 1, dtype=torch.int64),
+        factory(1, 1, dtype=torch.int64),
+        *(factory(*shape, dtype=torch.bfloat16) for _ in range(2 * layers)),
+    )
+
+
 def test_task31_builds_and_emits_stateful_smollm_decode_plan(tmp_path):
     torch.manual_seed(31)
     model = StatefulSmolLMArchitecture(layers=2, device="cpu", dtype=torch.bfloat16)
-    input_ids = torch.empty(1, 1, dtype=torch.int64, device="cpu")
-    position_ids = torch.empty(1, 1, dtype=torch.int64, device="cpu")
-    key_caches = tuple(
-        torch.empty(1, 4, 3, 64, dtype=torch.bfloat16, device="cpu") for _ in range(2)
-    )
-    value_caches = tuple(
-        torch.empty(1, 4, 3, 64, dtype=torch.bfloat16, device="cpu") for _ in range(2)
-    )
-    valid_lengths = tuple(torch.empty(1, dtype=torch.int32, device="cpu") for _ in range(2))
-    args = (input_ids, position_ids, *key_caches, *value_caches, *valid_lengths)
+    args = _decode_args(model, 2)
     exported = torch.export.export(model, args)
     capture = capture_exported_program(
         exported,
@@ -123,13 +124,25 @@ def test_task31_builds_and_emits_stateful_smollm_decode_plan(tmp_path):
     )
 
     graph = form_regions(canonicalize_semantics(import_fx(capture.graph, capture.context)))
+    # Every op lowers: the caches' index_copy_ scatters and plain SDPA alike.
+    assert all(operation.tensor_program is not None for operation in graph.ops.values())
 
     selection = select_bodies(graph, _target(), SelectionPolicy(mode="decode"))
     assert selection.unsupported_regions == ()
     plan = assign_storage(make_phase_schedule(selection, derive_dependencies(selection)))
     verify_plan(plan)
-    assert len(plan.storage.state) == 2
-    assert all(state.capacity == 4 for state in plan.storage.state)
+    # Each layer's two caches are boundary state, written in place; the
+    # parameters and the position stay read-only inputs.
+    states = [binding for binding in plan.storage.bindings if binding.kind == "state"]
+    assert len(states) == 4
+    assert all(graph.values[b.value_id].shape == model.cache_shape(4) for b in states)
+    # Each attention reads at most the keys its mask shows: a bounded slice
+    # of its 4-slot cache.
+    attentions = [s.program for s in selection.selections if s.program.family == "attention"]
+    assert len(attentions) == 2
+    assert all(
+        read.capacity == 4 for program in attentions for read in program.bounded_reads
+    )
 
     generated = emit_cute(plan, tmp_path)
     ast.parse(generated.source)
@@ -180,19 +193,14 @@ def test_task31_plan_search_restores_state_between_runs():
     from megabake.compiler import _StateSnapshot
 
     model = StatefulSmolLMArchitecture(layers=1, device="cpu", dtype=torch.bfloat16)
-    args = (
-        torch.zeros(1, 1, dtype=torch.int64),
-        torch.zeros(1, 1, dtype=torch.int64),
-        torch.zeros(1, 4, 3, 64, dtype=torch.bfloat16),
-        torch.zeros(1, 4, 3, 64, dtype=torch.bfloat16),
-        torch.zeros(1, dtype=torch.int32),
-    )
+    args = _decode_args(model, 1, factory=torch.zeros)
     capture = capture_exported_program(torch.export.export(model, args), args=args, model=model)
     graph = canonicalize_semantics(import_fx(capture.graph, capture.context))
     graph_inputs = capture.binding_values(args)
     snapshot = _StateSnapshot.create(graph, graph_inputs)
 
-    assert len(snapshot.pairs) == 3
+    # The two caches the step writes in place; the position stays an input.
+    assert len(snapshot.pairs) == 2
     for private, _ in snapshot.pairs:
         assert not any(private is value for value in graph_inputs)
         private.add_(1)
@@ -208,12 +216,7 @@ def _table_decode_plan(monkeypatch, counted: str):
     monkeypatch.setenv("MEGABAKE_COUNTED_GEMM", counted)
     torch.manual_seed(31)
     model = StatefulSmolLMArchitecture(layers=2, device="cpu", dtype=torch.bfloat16)
-    args = (
-        torch.empty(1, 1, dtype=torch.int64),
-        torch.empty(1, 1, dtype=torch.int64),
-        *(torch.empty(1, 4, 3, 64, dtype=torch.bfloat16) for _ in range(4)),
-        *(torch.empty(1, dtype=torch.int32) for _ in range(2)),
-    )
+    args = _decode_args(model, 2)
     capture = capture_exported_program(
         torch.export.export(model, args), args=args, model=model, model_name=SMOLLM_MODEL_NAME
     )

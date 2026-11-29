@@ -24,7 +24,7 @@ from itertools import combinations
 from math import ceil, log, prod
 
 from .graph import DTYPE_BYTES
-from .ir import Accumulator, AxisAffine, DataIndex, TensorProgram
+from .ir import Accumulator, AxisAffine, DataIndex, ExprIndex, TensorProgram
 
 
 @dataclass(frozen=True)
@@ -117,7 +117,7 @@ def einsum_view(program: TensorProgram) -> EinsumView:
     tensors: dict[tuple[str, frozenset[str]], EinsumTensor] = {}
     opaque = False
     for load in program.loads:
-        if any(isinstance(axis, DataIndex) for axis in load.axes):
+        if any(isinstance(axis, (DataIndex, ExprIndex)) for axis in load.axes):
             opaque = True
         indexed = _ranks_of(load.axes)
         dense = prod(ranks[rank] for rank in indexed)

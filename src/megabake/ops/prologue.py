@@ -127,7 +127,7 @@ def _prologue_candidate(reduction: Op, graph: ComputeGraph) -> RegionCandidate |
     program = reduction.tensor_program
     if not isinstance(program, TensorProgram) or program.family != "reduction":
         return None
-    if program.state_accesses or has_illegal_effects(reduction):
+    if program.absorbed_scatters or has_illegal_effects(reduction):
         return None
     loads = list(program.loads)
     replacements: dict[str, ScalarExpression] = {}

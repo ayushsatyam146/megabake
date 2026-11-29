@@ -1,5 +1,4 @@
 from .bodies import BodyConfig, SelectionPolicy, TargetFacts, get_candidates
-from .buckets import DEFAULT_BUCKETS, PaddingDependence, bucketed
 from .cache import PlanCache, PlanCacheEntry, PlanCacheResult, make_plan_key
 from .codegen import emit_cute
 from .compiler import (
@@ -23,7 +22,6 @@ from .frontend import (
     register_dynamo_backend,
 )
 from .graph import ComputeGraph, import_fx
-from .ir import KVCacheAccess
 from .lowering import (
     canonicalize_semantics,
     dump_lowering_graph,
@@ -31,7 +29,6 @@ from .lowering import (
     semantic_coverage,
 )
 from .memory import assign_storage, verify_plan
-from .ops.attention import kv_attention
 from .plan import (
     BodySelectionPlan,
     KernelPlan,
@@ -61,7 +58,6 @@ from .schedule import (
 )
 
 __all__ = [
-    "DEFAULT_BUCKETS",
     "BodyConfig",
     "BodySelectionPlan",
     "CallableTrace",
@@ -75,9 +71,7 @@ __all__ = [
     "EventSchedule",
     "EventScheduleSimulation",
     "GraphedCall",
-    "KVCacheAccess",
     "KernelPlan",
-    "PaddingDependence",
     "PlanCache",
     "PlanCacheEntry",
     "PlanCacheResult",
@@ -92,7 +86,6 @@ __all__ = [
     "admit_runtime",
     "assign_storage",
     "bind_callable",
-    "bucketed",
     "canonicalize_semantics",
     "compile_plan",
     "compile_post_grad",
@@ -107,7 +100,6 @@ __all__ = [
     "get_candidates",
     "graphed",
     "import_fx",
-    "kv_attention",
     "lower_semantics",
     "make_backend",
     "make_event_schedule",

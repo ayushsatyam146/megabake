@@ -7,8 +7,9 @@ plan only, so the same numbers can rank plans (X2.3) before anything runs.
 Rules:
 
 - Every distinct input value is read once, every output written once.
-- A KV cache (``TensorProgram.state_accesses``) is read only up to the valid
-  length and written for ``query_length`` rows, not at its capacity.
+- A bounded slice read (``TensorProgram.bounded_reads``, a decode's K/V) is
+  read only up to its bound, not at its capacity, and an absorbed scatter
+  (``TensorProgram.absorbed_scatters``) writes only the rows of its source.
 - A gather (embedding lookup) reads as many table bytes as it writes.
 - A contraction costs two FLOPs per iteration point of its einsum and
   accumulator (``2·M·N·K`` for a GEMM, twice that for a paired one);
@@ -84,18 +85,27 @@ def phase_traffic(
     read = written = weights = kv = flops = 0
 
     kv_reads: dict[str, int] = {}
-    for access in getattr(program, "state_accesses", ()) or ():
-        valid = access.capacity if kv_valid_length is None else min(kv_valid_length, access.capacity)
-        for cache_id, layout in (
-            (access.key_cache_value_id, access.key_layout),
-            (access.value_cache_value_id, access.value_layout),
-        ):
-            total = _value_bytes(plan, cache_id)
-            per_row = total // access.capacity
-            kv_reads[cache_id] = per_row * valid
-            kv_written = per_row * access.query_length
-            written += kv_written
-            kv += kv_written
+    loads = {load.id: load for load in getattr(program, "loads", ())}
+    for bounded in getattr(program, "bounded_reads", ()) or ():
+        load = loads.get(bounded.load_id)
+        if load is None or not bounded.capacity:
+            continue
+        valid = (
+            bounded.capacity
+            if kv_valid_length is None
+            else min(kv_valid_length, bounded.capacity)
+        )
+        kv_reads[load.value_id] = _value_bytes(plan, load.value_id) // bounded.capacity * valid
+    for scatter in getattr(program, "absorbed_scatters", ()) or ():
+        source = loads.get(scatter.source_load_id)
+        target = plan.graph.values[scatter.target_value_id]
+        if source is None or target.shape is None:
+            continue
+        # The rows written: the source's extent along the scatter axis.
+        rows = source.source_shape[scatter.axis] if source.source_shape else 1
+        kv_written = _value_bytes(plan, scatter.target_value_id) // target.shape[scatter.axis] * rows
+        written += kv_written
+        kv += kv_written
 
     gather = phase.body.name.startswith("generic_gather") or getattr(program, "family", "") == "gather"
     output_bytes = sum(_value_bytes(plan, value_id) for value_id in outputs)

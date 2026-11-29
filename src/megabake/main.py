@@ -14,7 +14,6 @@ import torch
 from .doctor import format_checks, run_checks
 from .frontend import make_backend
 from .fx_handler.export import capture_exported_program
-from .fx_handler.transformers import capture_transformer
 from .graph import dump_compute_graph, import_fx
 from .lowering import canonicalize_semantics, dump_lowering_graph
 from .regions import dump_region_graph, form_regions
@@ -60,18 +59,25 @@ def _run_demo(args: argparse.Namespace) -> int:
     return 0
 
 
+def _load_causal_lm(model_name: str, revision: str | None, device: str) -> torch.nn.Module:
+    """The unmodified Hugging Face causal LM, cache-free, in inference mode."""
+    from transformers import AutoModelForCausalLM
+
+    model = AutoModelForCausalLM.from_pretrained(model_name, revision=revision)
+    model.config.use_cache = False
+    return model.to(device).eval()
+
+
 def _run_transformers(args: argparse.Namespace) -> int:
     device = args.device
     input_ids = torch.tensor([args.input_ids], device=device)
     backend = _backend(args)
-    capture = capture_transformer(
-        args.model_name,
-        input_ids,
-        revision=args.revision,
-        device=device,
-        backend=backend,
-    )
-    output = capture.run(input_ids)
+    model = _load_causal_lm(args.model_name, args.revision, device)
+    # The model itself goes through Dynamo: no wrapper, no declared ops.
+    compiled = torch.compile(model, backend=backend, fullgraph=True)
+    with torch.no_grad():
+        output = compiled(input_ids, use_cache=False, return_dict=False)
+    capture = backend.megabake_last_prepared
     compute_graph_path = None
     lowering_graph_path = None
     region_graph_path = None

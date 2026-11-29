@@ -17,8 +17,8 @@ MegaBake:
   (try ``--complex-rope`` to see that diagnostic).
 * No KV cache: this is a prefill forward over ``seq_len`` tokens with a causal
   mask. hkproj's model is decode-only (``seq_len == 1``) and writes its cache
-  in place. MegaBake's decode path declares that state through
-  ``megabake.kv_attention`` (see ``tests/fixtures.py:StatefulTransformerBlock``).
+  in place. MegaBake's decode path compiles such in-place cache writes as
+  plain FX mutations (see ``tests/fixtures.py:StatefulTransformerBlock``).
 
 Run on an SM90 GPU:
 

@@ -35,7 +35,7 @@ _argv, sys.argv = sys.argv, [*sys.argv, "--cta"]
 import tools.phase_profile as pp  # noqa: E402
 sys.argv = _argv
 from megabake import make_backend  # noqa: E402
-from megabake.bodies.cuda.sm90 import attention as attention_module  # noqa: E402
+from megabake.bodies.cuda import attention_common as attention_module  # noqa: E402
 from benchmarks.full_model import _load, decode_module  # noqa: E402
 
 STAGES = ("stage_qk", "scores_max", "chunk_max", "exp_sum", "exchange", "probabilities",

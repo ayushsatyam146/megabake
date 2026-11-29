@@ -429,11 +429,11 @@ def plan_intervals(
                     bound_bytes=bound / items,
                 )
             )
-        elif program.family == "attention" and program.state_accesses:
+        elif program.family == "attention" and program.absorbed_scatters and program.bounded_reads:
             from .bodies.cuda.sm90.attention import decode_row_split
 
-            access = program.state_accesses[0]
-            keys = access.capacity if kv_valid_length is None else min(kv_valid_length, access.capacity)
+            capacity = program.bounded_reads[0].capacity
+            keys = capacity if kv_valid_length is None else min(kv_valid_length, capacity)
             split = decode_row_split(phase.body, workers, keys)
             work.append(
                 attention_work(

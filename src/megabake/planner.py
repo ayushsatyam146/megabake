@@ -9,7 +9,7 @@ from typing import Any
 from .bodies.catalog import get_candidates
 from .bodies.interface import BodyConfig, SelectionPolicy, TargetFacts
 from .graph import DTYPE_BYTES, ComputeGraph, Region
-from .ir import AxisAffine, DataIndex, TensorProgram
+from .ir import AxisAffine, DataIndex, ExprIndex, TensorProgram
 from .ops import Attention
 from .plan import (
     BodySelectionPlan,
@@ -399,7 +399,7 @@ def _body_order(
     program: TensorProgram,
     policy: SelectionPolicy,
 ) -> tuple[int, ...]:
-    if program.family == "attention" and getattr(region.semantics, "recurrent", None) is None:
+    if program.family == "attention":
         return _attention_body_order(config, region, policy)
     if program.family == "contraction" and program.store.shape:
         return _contraction_body_order(config, program, policy)
@@ -715,7 +715,8 @@ def _input_tile(
         **{axis: (0, size - 1) for axis, size in reduction_domains.items()},
     }
     for axis in load.axes:
-        if isinstance(axis, DataIndex):
+        if isinstance(axis, (DataIndex, ExprIndex)):
+            # A computed index may address any element of its dimension.
             origin.append(0)
             shape.append(layout.shape[len(origin) - 1])
             continue

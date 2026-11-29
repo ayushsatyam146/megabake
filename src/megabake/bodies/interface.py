@@ -12,13 +12,13 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Protocol
 
-from ..ir import AxisAffine, DataIndex, TensorProgram
+from ..ir import AxisAffine, DataIndex, ExprIndex, TensorProgram
 
 if TYPE_CHECKING:
     from ..graph import ComputeGraph, Region
     from ..ops import Semantics
 
-AxisExpression = str | int | AxisAffine | DataIndex
+AxisExpression = str | int | AxisAffine | DataIndex | ExprIndex
 
 
 @dataclass(frozen=True)
@@ -202,13 +202,10 @@ class BodyProvider(Protocol):
         program: TensorProgram,
         config: BodyConfig,
         *,
-        defer_length_publish: bool = False,
         workers: int | None = None,
     ) -> GeneratedBody:
         """The device body of a selected config. ``workers`` is given for
-        table launches, whose bodies may split work across CTAs; with
-        ``defer_length_publish`` a stateful body leaves its KV-length
-        increment to the kernel (see ``emit_attention_body``)."""
+        table launches, whose bodies may split work across CTAs."""
 
     def widen(self, program: TensorProgram, config: BodyConfig, threads: int) -> BodyConfig:
         """The config run by CTAs of ``threads`` threads, so every phase of a
@@ -239,10 +236,15 @@ def widened_participants(config: BodyConfig, threads: int) -> ParticipantContrac
 
 
 def access_effects(program: TensorProgram) -> dict[str, Any]:
-    """The values a body reads and writes for ``program``."""
+    """The values a body reads and writes for ``program``: its store, and the
+    inputs its absorbed scatters write in place."""
     return {
         "reads": tuple(load.value_id for load in program.loads),
-        "writes": (program.store.value_id,),
+        "writes": tuple(
+            dict.fromkeys(
+                (program.store.value_id, *(s.target_value_id for s in program.absorbed_scatters))
+            )
+        ),
         "owns_storage": program.store.owns_storage,
     }
 

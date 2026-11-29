@@ -32,11 +32,11 @@ The compilation path is:
 Complete Hugging Face decoders compile into one cooperative CuTe kernel, in prefill and stateful decode: SmolLM-135M and 1.7B, Qwen2-0.5B, the DeepSeek-V3 0.6B draft, the Beam DFlash2 draft, gemma-2b, Gemma-3-270M, and Qwen3.5-0.8B (decode only; its prefill needs `cumsum`). The kernel covers the embedding, every layer, the final norm, the vocabulary projection, and the KV-cache updates.
 
 - **Projections:** the Hopper TMA/WGMMA GEMM. Launches whose GEMMs have at most 64 rows use swapAB; `addmm` biases are added in the epilogue.
-- **Attention:** declared through transformers' `AttentionInterface` (`megabake::attention`, `megabake::kv_attention`). Decode is flash decoding: each row's context splits across CTAs, and at long contexts a row packs the query heads that share a KV head, so each cached key and value is read once.
+- **Attention:** recognized in the captured post-grad FX graph: ATen SDPA, `flex_attention` (arbitrary `score_mod`/`mask_mod` translated to scalar IR) and eager `bmm -> softmax -> bmm`; no custom ops. Prefill walks keys in 128-key tiles (constant scratch); in-place KV scatters (`StaticCache`'s `index_copy_`) fold into decode attention. Decode is flash decoding: each row's context splits across CTAs, and at long contexts a row packs the query heads that share a KV head, so each cached key and value is read once.
 - **Small operators** (norms, RoPE, residual adds, gated activations) run generated bodies and, at decode sizes, fold into their consumer's barrier interval.
 - **Synchronization:** a counting grid barrier (~0.7 µs at 60 CTAs). Full models do not use events yet.
 
-Limits: SM90 and bf16 only; static shapes served through size buckets; decode KV capacity ≤ 8,192; prefill is slow above ~64 tokens; the compiler is still tuned to Llama-shaped models (see [docs/roadmap.md](docs/roadmap.md)).
+Limits: SM90 and bf16 only; static shapes; prefill is slow above ~64 tokens; the compiler is still tuned to Llama-shaped models (see [docs/roadmap.md](docs/roadmap.md)).
 
 ## Current performance
 

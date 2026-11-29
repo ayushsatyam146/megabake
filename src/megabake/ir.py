@@ -40,10 +40,19 @@ class DataIndex:
 
 
 @dataclass(frozen=True)
+class ExprIndex:
+    """An index computed by a scalar expression over iteration axes and other
+    loads (a flex_attention mod's ``buffer[kv_idx - q_idx]``, say); bodies
+    evaluate it as an ``Int64`` coordinate."""
+
+    expr: ScalarExpression
+
+
+@dataclass(frozen=True)
 class IndexedLoad:
     id: str
     value_id: str
-    axes: tuple[str | int | AxisAffine | DataIndex, ...]
+    axes: tuple[AxisExpression, ...]
     strides: tuple[int, ...]
     dtype: str
     source_shape: tuple[int, ...] | None = None
@@ -58,7 +67,7 @@ class TensorStore:
     owns_storage: bool
     # Optional scatter target axes (length == len(target_shape)) when a program
     # writes a smaller iteration domain into a larger pre-existing buffer.
-    axes: tuple[str | int | AxisAffine | DataIndex, ...] | None = None
+    axes: tuple[AxisExpression, ...] | None = None
     target_shape: tuple[int, ...] | None = None
 
 
@@ -123,7 +132,35 @@ class Cast:
 
 ScalarExpression = Constant | Load | Accumulator | Unary | AxisIndex | Binary | Where | Cast
 
-AxisExpression = str | int | AxisAffine | DataIndex
+AxisExpression = str | int | AxisAffine | DataIndex | ExprIndex
+
+
+@dataclass(frozen=True)
+class AbsorbedScatter:
+    """An in-place scatter a program performs into a graph input it does not
+    otherwise store: ``target[..., index[0] + index_offset, ...] = source``
+    along ``axis`` (a KV-cache ``index_copy_``, absorbed into the attention
+    that reads the cache). ``source_load_id`` and ``index_load_id`` name the
+    program's loads of the written rows and of the one-element index."""
+
+    target_value_id: str
+    source_load_id: str
+    index_load_id: str
+    axis: int
+    index_offset: int = 0
+
+
+@dataclass(frozen=True)
+class BoundedSliceRead:
+    """A load that reads only ``[0, bound[0] + bound_offset)`` along ``axis``
+    (clamped to ``[0, capacity]``), ``bound`` being the one-element load
+    ``bound_load_id``: the keys a decode attention's mask leaves visible."""
+
+    load_id: str
+    axis: int
+    bound_load_id: str
+    bound_offset: int = 0
+    capacity: int = 0
 
 
 @dataclass(frozen=True)
@@ -140,46 +177,8 @@ class TensorProgram:
     accumulator_dtype: str | None
     store: TensorStore
     predicates: tuple[AxisPredicate, ...]
-    state_accesses: tuple[KVCacheAccess, ...] = ()
-
-
-@dataclass(frozen=True)
-class KVCacheLayout:
-    shape: tuple[int, ...]
-    strides: tuple[int, ...]
-    dtype: str
-
-
-@dataclass(frozen=True)
-class KVCacheAccess:
-    key_cache_value_id: str
-    value_cache_value_id: str
-    valid_length_value_id: str
-    key_cache_load_id: str
-    value_cache_load_id: str
-    new_key_load_id: str
-    new_value_load_id: str
-    valid_length_load_id: str
-    capacity: int
-    query_length: int
-    key_layout: KVCacheLayout
-    value_layout: KVCacheLayout
-    storage_identity: tuple[str, str]
-    read_range: tuple[int | str, int | str] = (0, "valid_length")
-    write_range: tuple[int | str, int | str] = (
-        "valid_length",
-        "valid_length + query_length",
-    )
-    source_order: tuple[str, ...] = (
-        "read_valid_length",
-        "read_cache_prefix",
-        "read_new_key_value",
-        "write_key_cache",
-        "write_value_cache",
-        "write_valid_length",
-    )
-    storage_class: str = "bounded_contiguous"
-    valid_length_specialized: bool = False
+    absorbed_scatters: tuple[AbsorbedScatter, ...] = ()
+    bounded_reads: tuple[BoundedSliceRead, ...] = ()
 
 
 @dataclass(frozen=True)

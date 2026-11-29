@@ -38,10 +38,12 @@ def transformer_block(mode, batch, sequence, device="cuda"):
             mask,
         )
 
+    # A static cache as Hugging Face's StaticCache lays it out; the step
+    # writes slot ``cache_position`` and attends over the slots up to it.
     capacity = 1024
-    key_cache = torch.randn(batch, capacity, 3, 64, device=device, dtype=dtype)
+    key_cache = torch.randn(batch, 3, capacity, 64, device=device, dtype=dtype)
     value_cache = torch.randn_like(key_cache)
-    valid_length = torch.zeros(1, device=device, dtype=torch.int32)
+    cache_position = torch.zeros(1, device=device, dtype=torch.int64)
     return StatefulTransformerBlock(**dimensions).eval(), (
         source,
         residual,
@@ -51,5 +53,5 @@ def transformer_block(mode, batch, sequence, device="cuda"):
         key_sine,
         key_cache,
         value_cache,
-        valid_length,
+        cache_position,
     )

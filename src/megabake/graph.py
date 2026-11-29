@@ -311,8 +311,8 @@ def _with_mutated_operands(
     node_values: Mapping[torch.fx.Node, tuple[str, ...]],
 ) -> dict[str, Any]:
     """Add ``mutated_operands``, the values a mutable op's schema says it
-    writes, when the op names them (``megabake::linear_attention`` writes
-    only its state; its weights stay read-only)."""
+    writes (``index_put_(cache, indices, values)`` writes ``cache`` only; its
+    indices and values stay read-only)."""
     schema = getattr(node.target, "_schema", None)
     if not effects.get("mutates_inputs") or schema is None:
         return effects
@@ -388,12 +388,38 @@ _INDEX_PUT_TARGETS = frozenset(
 )
 
 
+# Functional scatters AOT pairs with ``copy_(base, scatter(base, ...))`` when
+# the source mutated an input in place, and their in-place forms.
+_FUNCTIONAL_SCATTER_TARGETS = _INDEX_PUT_TARGETS | frozenset(
+    {
+        torch.ops.aten.index_copy.default,
+        torch.ops.aten.scatter.src,
+        torch.ops.aten.slice_scatter.default,
+    }
+)
+_INPLACE_SCATTER_TARGETS = frozenset(
+    {
+        torch.ops.aten.index_put_.default,
+        torch.ops.aten.index_copy_.default,
+        torch.ops.aten.scatter_.src,
+    }
+)
+
+
+def _scatter_accumulates(node: torch.fx.Node) -> bool:
+    """Whether a scatter combines with the values it overwrites
+    (``index_put(..., accumulate=True)``); the others only overwrite."""
+    if node.target in _INDEX_PUT_TARGETS or node.target is torch.ops.aten.index_put_.default:
+        return bool(node.args[3] if len(node.args) > 3 else node.kwargs.get("accumulate", False))
+    return bool(node.kwargs.get("reduce"))
+
+
 def _is_inplace_index_put_copy(node: torch.fx.Node) -> bool:
-    """Detect AOTAutograd's ``scattered = index_put(cache, idx, val); copy_(cache, scattered)``
-    idiom on a placeholder input when every other reader of ``scattered`` only reads
-    ``cache`` after the scatter. Folding ``copy_`` into ``index_put`` lets ``index_put``
-    mutate ``cache`` directly at ``val``'s slice size instead of copying the entire
-    cache capacity twice."""
+    """Detect AOTAutograd's ``scattered = scatter(base, ...); copy_(base, scattered)``
+    idiom on a placeholder input, for a non-accumulating ``index_put``,
+    ``index_copy``, ``scatter.src`` or ``slice_scatter``. Folding ``copy_`` into
+    the scatter lets it mutate ``base`` directly at its source's size instead
+    of copying the entire base twice."""
     if (
         node.op != "call_function"
         or node.target is not torch.ops.aten.copy_.default
@@ -407,28 +433,28 @@ def _is_inplace_index_put_copy(node: torch.fx.Node) -> bool:
         or not isinstance(src, torch.fx.Node)
         or dest.op != "placeholder"
         or src.op != "call_function"
-        or src.target not in _INDEX_PUT_TARGETS
+        or src.target not in _FUNCTIONAL_SCATTER_TARGETS
         or len(src.args) < 3
         or src.args[0] is not dest
     ):
         return False
-    accumulate = src.args[3] if len(src.args) > 3 else src.kwargs.get("accumulate", False)
-    return not accumulate
+    return not _scatter_accumulates(src)
 
 
 def _is_inplace_index_put(node: torch.fx.Node) -> bool:
-    """``index_put_(base, indices, values)`` without accumulation: Inductor's
-    reinplacing pass turns StaticCache's ``index_put`` + ``copy_`` into this,
-    and it is the same in-place slice scatter into ``base``."""
+    """An in-place scatter without accumulation: ``index_put_`` (Inductor's
+    reinplacing pass turns StaticCache's ``index_put`` + ``copy_`` into it),
+    or ``index_copy_`` / ``scatter_.src`` of a graph input."""
     if (
         node.op != "call_function"
-        or node.target is not torch.ops.aten.index_put_.default
+        or node.target not in _INPLACE_SCATTER_TARGETS
         or len(node.args) < 3
         or not isinstance(node.args[0], torch.fx.Node)
     ):
         return False
-    accumulate = node.args[3] if len(node.args) > 3 else node.kwargs.get("accumulate", False)
-    return not accumulate
+    if node.target is not torch.ops.aten.index_put_.default and node.args[0].op != "placeholder":
+        return False
+    return not _scatter_accumulates(node)
 
 
 def import_fx(graph: torch.fx.GraphModule, context: Any) -> ComputeGraph:

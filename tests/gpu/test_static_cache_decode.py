@@ -155,9 +155,14 @@ def test_static_cache_decode_absorbs_scatters_and_rope(shape, attention, ragged)
     ), [phase.region_id for phase in attention_phases]
     selections = {selected.region_id: selected for selected in compiled_kernel.plan.selection.selections}
     for phase in attention_phases:
-        semantics = selections[phase.region_id].body.semantic.semantics
+        selected = selections[phase.region_id]
+        semantics = selected.body.semantic.semantics
         assert set(semantics.prologues) == {"attention:q", "attention:new_k"}
-        assert semantics.kv_state is not None
+        # The two index_copy_ scatters are absorbed, as generic in-place writes
+        # into the caches the graph mutates.
+        scatters = selected.program.absorbed_scatters
+        assert {scatter.source_load_id for scatter in scatters} == {"attention:new_k", "attention:new_v"}
+        assert {scatter.target_value_id for scatter in scatters} <= set(selected.inputs)
     # The argmax over the 8,192-entry row runs on several CTAs.
     source = compiled_kernel.generated.source
     assert "bits_to_f32(low_i32)" in source
