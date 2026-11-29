@@ -205,3 +205,197 @@ def test_table_launch_streams_weights_in_stateful_decode(tmp_path, table_launch,
     assert generated.source.count(".preload_table(") == len(generated.launch.gemm_template_phases)
 
 
+
+
+def _relative(actual, expected):
+    return (actual.float() - expected.float()).norm().item() / expected.float().norm().item()
+
+
+def _caches(model, capacity, dtype, source=None):
+    """Every layer's K and V caches ([B, KVH, capacity, D]), zero or copies of ``source``."""
+    if source is not None:
+        return [cache.to(dtype).clone() for cache in source]
+    return [torch.zeros(model.cache_shape(capacity), device="cuda", dtype=dtype) for _ in range(2 * LAYERS)]
+
+
+def _decode_steps(optimized, model, exact_model, capacity, positions=range(4)):
+    """Decode calls of the compiled, eager and FP32 models over zero caches:
+    each call's logits within 1.25x eager's distance from FP32, and the
+    written slots of the caches within 2e-2 of FP32's."""
+    actual_state, reference_state = _caches(model, capacity, torch.bfloat16), _caches(model, capacity, torch.bfloat16)
+    exact_state = _caches(model, capacity, torch.float32)
+    outputs = []
+    for position, token in zip(positions, (5, 6, 7, 8), strict=False):
+        token_ids = torch.tensor([[token]], device="cuda")
+        position_ids = torch.tensor([[position]], device="cuda")
+        actual = optimized(token_ids, position_ids, *actual_state)
+        expected = model(token_ids, position_ids, *reference_state)
+        exact = exact_model(token_ids, position_ids, *exact_state)
+        assert _relative(actual, exact) <= 1.25 * _relative(expected, exact) + 1e-3
+        outputs.append(actual.clone())
+    written = slice(0, len(outputs))
+    for actual_cache, exact_cache in zip(actual_state, exact_state, strict=True):
+        assert _relative(actual_cache[:, :, written], exact_cache[:, :, written]) <= 2e-2
+    return outputs, actual_state
+
+
+def test_split_context_decode_matches_eager_at_long_contexts(tmp_path, table_launch, monkeypatch):
+    """Decode at contexts that use one, several and a full wave of key chunks
+    per row, with one query head per row and, at the longest context, the
+    whole KV group per row: logits and the written slot are as close to FP32
+    as eager BF16 is, and every other slot is untouched."""
+    import copy
+
+    from megabake import make_backend
+    from megabake.bodies.cuda import attention_common as decode_attention
+    from megabake.bodies.cuda.sm90.attention import decode_packed_heads, decode_split_steps
+
+    # Pin the packing threshold so these contexts run both variants: one
+    # head per row below 513 keys, the packed group above.
+    monkeypatch.setattr(decode_attention, "decode_packed_from", lambda *args, **kwargs: 513)
+    torch.manual_seed(11)
+    model = StatefulSmolLMArchitecture(layers=LAYERS, device="cuda", dtype=torch.bfloat16)
+    exact_model = copy.deepcopy(model).float()
+    capacity = 1100
+    caches = [torch.randn(model.cache_shape(capacity), device="cuda", dtype=torch.bfloat16) * 0.02 for _ in range(2 * LAYERS)]
+    backend = make_backend(mode="decode", compile_kernel=True, cache=False, dump_dir=tmp_path, scheduler="phase")
+    optimized = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
+    with torch.no_grad():
+        for context in (0, 63, 200, 1000):
+            actual_state = _caches(model, capacity, torch.bfloat16, caches)
+            reference_state = _caches(model, capacity, torch.bfloat16, caches)
+            exact_state = _caches(model, capacity, torch.float32, caches)
+            token_ids = torch.tensor([[5]], device="cuda")
+            position_ids = torch.tensor([[context]], device="cuda")
+            actual = optimized(token_ids, position_ids, *actual_state)
+            expected = model(token_ids, position_ids, *reference_state)
+            exact = exact_model(token_ids, position_ids, *exact_state)
+            assert _relative(actual, exact) <= 1.25 * _relative(expected, exact) + 1e-3
+            for cache, actual_cache, reference_cache, exact_cache in zip(
+                caches, actual_state, reference_state, exact_state, strict=True
+            ):
+                assert torch.equal(actual_cache[:, :, :context], cache[:, :, :context])
+                assert torch.equal(actual_cache[:, :, context + 1 :], cache[:, :, context + 1 :])
+                row = slice(context, context + 1)
+                assert _relative(actual_cache[:, :, row], exact_cache[:, :, row]) <= (
+                    1.25 * _relative(reference_cache[:, :, row], exact_cache[:, :, row]) + 1e-3
+                )
+    workers = backend.megabake_last_compiled.plan.launch.grid_size
+    steps = decode_split_steps(3, workers, 3, 64, capacity)
+    assert any(first <= 1001 and count > 1 for first, count in steps)
+    assert decode_packed_heads(3, 64) == 3
+
+
+def test_forced_split_k_decode_matches_fp32_like_eager(tmp_path, table_launch, monkeypatch):
+    """Every decode GEMM split over K: logits and KV entries over four calls
+    are as close to FP32 as eager BF16 is, and repeat bit-exactly
+    (fixed-owner sums in split order). The producer ring loads the splits."""
+    import copy
+
+    from megabake import make_backend
+
+    monkeypatch.setenv("MEGABAKE_SPLIT_K_FORCE", "9,9:3;3,9:3;24,9:3;9,24:4;768,9:3")
+    monkeypatch.setenv("MEGABAKE_GEMV", "0")
+    torch.manual_seed(7)
+    model = StatefulSmolLMArchitecture(layers=LAYERS, device="cuda", dtype=torch.bfloat16)
+    exact_model = copy.deepcopy(model).float()
+    backend = make_backend(mode="decode", compile_kernel=True, cache=False, dump_dir=tmp_path, scheduler="phase")
+    optimized = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
+    with torch.no_grad():
+        runs = [_decode_steps(optimized, model, exact_model, 6)[0] for _ in range(2)]
+    for first, second in zip(*runs, strict=True):
+        assert torch.equal(first, second)
+    names = [phase.body.name for phase in backend.megabake_last_compiled.plan.phases if phase.body.provider == "g0_range"]
+    assert len(names) == PROJECTIONS
+    assert all("_k" in name for name in names), names
+    assert ".produce_table(" in backend.megabake_last_compiled.generated.source
+
+
+def test_spread_split_k_matches_fixed_owner(tmp_path, table_launch, monkeypatch):
+    """The spread fixup adds each element's partials in the fixed owner's
+    split order, so four decode calls' logits and KV entries match the fixed
+    owner's bit for bit (folded norms on)."""
+    from megabake import make_backend
+
+    monkeypatch.setenv("MEGABAKE_SPLIT_K_FORCE", "9,9:3;3,9:3;24,9:3;9,24:4;768,9:3")
+    monkeypatch.setenv("MEGABAKE_GEMV", "0")
+    monkeypatch.setenv("MEGABAKE_NORM_FOLD", "1")
+    torch.manual_seed(7)
+    model = StatefulSmolLMArchitecture(layers=LAYERS, device="cuda", dtype=torch.bfloat16)
+    results = {}
+    for spread in ("0", "1"):
+        monkeypatch.setenv("MEGABAKE_SPLIT_SPREAD", spread)
+        torch._dynamo.reset()
+        backend = make_backend(mode="decode", compile_kernel=True, cache=False, dump_dir=tmp_path / spread, scheduler="phase")
+        optimized = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
+        state = _caches(model, 6, torch.bfloat16)
+        outputs = []
+        with torch.no_grad():
+            for position, token in enumerate((5, 6, 7, 8)):
+                outputs.append(
+                    optimized(torch.tensor([[token]], device="cuda"), torch.tensor([[position]], device="cuda"), *state).clone()
+                )
+        assert ("split_spread=True" in backend.megabake_last_compiled.generated.source) == (spread == "1")
+        results[spread] = (outputs, [tensor.clone() for tensor in state])
+    for first, second in zip(results["0"][0], results["1"][0], strict=True):
+        assert torch.equal(first, second)
+    for first, second in zip(results["0"][1], results["1"][1], strict=True):
+        assert torch.equal(first, second)
+
+
+def test_folded_norms_decode_as_close_to_fp32_as_eager(tmp_path, table_launch, monkeypatch):
+    """RMSNorms folded into the GEMMs around them: decode logits and KV
+    entries over four calls stay as close to FP32 as eager BF16 is, and
+    repeat bit for bit."""
+    import copy
+
+    from megabake import make_backend
+
+    monkeypatch.setenv("MEGABAKE_SPLIT_K_FORCE", "9,9:3;3,9:3;9,24:4;768,9:3")
+    monkeypatch.setenv("MEGABAKE_GEMV", "0")
+    monkeypatch.setenv("MEGABAKE_NORM_FOLD", "1")
+    torch.manual_seed(7)
+    model = StatefulSmolLMArchitecture(layers=LAYERS, device="cuda", dtype=torch.bfloat16)
+    exact_model = copy.deepcopy(model).float()
+    backend = make_backend(mode="decode", compile_kernel=True, cache=False, dump_dir=tmp_path, scheduler="phase")
+    optimized = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
+    with torch.no_grad():
+        runs = [_decode_steps(optimized, model, exact_model, 6)[0] for _ in range(2)]
+    for first, second in zip(*runs, strict=True):
+        assert torch.equal(first, second)
+    compiled = backend.megabake_last_compiled
+    assert sum(bool(phase.folded) for phase in compiled.plan.phases) == 2 * LAYERS
+    assert "fold=True" in compiled.generated.source
+
+
+def test_graphed_stateful_decode_matches_eager(tmp_path, table_launch):
+    """Replays of a CUDA-graphed decode step write the caches exactly as the
+    un-graphed compiled step does, and stay as close to FP32 as eager is."""
+    import copy
+
+    from megabake import graphed, make_backend
+
+    torch.manual_seed(7)
+    model = StatefulSmolLMArchitecture(layers=LAYERS, device="cuda", dtype=torch.bfloat16)
+    exact_model = copy.deepcopy(model).float()
+    graphed_state, plain_state = _caches(model, 6, torch.bfloat16), _caches(model, 6, torch.bfloat16)
+    exact_state = _caches(model, 6, torch.float32)
+    reference_state = _caches(model, 6, torch.bfloat16)
+    backend = make_backend(mode="decode", compile_kernel=True, cache=False, dump_dir=tmp_path, scheduler="phase")
+    optimized = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
+    with torch.no_grad():
+        step = graphed(optimized, torch.tensor([[1]], device="cuda"), torch.tensor([[0]], device="cuda"), *graphed_state)
+        # Warm-up calls must leave the state as it was.
+        for tensor in graphed_state:
+            assert not tensor.any()
+        for position, token in enumerate((5, 6, 7, 8)):
+            token_ids = torch.tensor([[token]], device="cuda")
+            position_ids = torch.tensor([[position]], device="cuda")
+            replayed = step(token_ids, position_ids, *graphed_state).clone()
+            plain = optimized(token_ids, position_ids, *plain_state)
+            expected = model(token_ids, position_ids, *reference_state)
+            exact = exact_model(token_ids, position_ids, *exact_state)
+            assert torch.equal(replayed, plain)
+            assert _relative(replayed, exact) <= 1.25 * _relative(expected, exact) + 1e-3
+    for graphed_tensor, plain_tensor in zip(graphed_state, plain_state, strict=True):
+        assert torch.equal(graphed_tensor, plain_tensor)

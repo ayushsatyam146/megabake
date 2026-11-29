@@ -105,3 +105,28 @@ def test_sm100_compiles_small_causal_model(tmp_path, precise_bf16_reference):
     assert providers["blackwell_mma"] > 0
     assert backend.megabake_contexts[-1].requirements["execution"] == "megakernel"
     assert backend.megabake_last_trace[-1].workload_kernel_launches == 1
+
+
+@pytest.mark.parametrize("capacity,positions", [(130, (0, 63, 64, 129)), (2050, (511, 512, 1023, 2048))])
+def test_sm100_split_decode_preserves_cache(tmp_path, monkeypatch, precise_bf16_reference, capacity, positions):
+    from megabake import compiler
+    from tests.fixtures import CachedDecodeAttention, cached_decode_inputs
+
+    monkeypatch.setattr(compiler, "_TABLE_LAUNCH_OPS", 0)
+    torch.manual_seed(28)
+    query, key, value, original_keys, original_values, _ = cached_decode_inputs(capacity=capacity, device="cuda")
+    model = CachedDecodeAttention().eval()
+    backend = make_backend(mode="decode", compile_kernel=True, cache=False, dump_dir=tmp_path, scheduler="phase")
+    optimized = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
+    for position in positions:
+        keys, values = original_keys.clone(), original_values.clone()
+        expected_keys, expected_values = original_keys.clone(), original_values.clone()
+        cache_position = torch.tensor([position], device="cuda")
+        with torch.no_grad():
+            actual = optimized(query, key, value, keys, values, cache_position)
+            expected = model(query, key, value, expected_keys, expected_values, cache_position)
+        torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.02)
+        torch.testing.assert_close(keys, expected_keys, rtol=0, atol=0)
+        torch.testing.assert_close(values, expected_values, rtol=0, atol=0)
+    assert backend.megabake_last_compiled.generated.launch.launch_policy == "megabake_cooperative_table"
+    assert any(p.body.provider == "sm100_attention" for p in backend.megabake_last_compiled.plan.phases)

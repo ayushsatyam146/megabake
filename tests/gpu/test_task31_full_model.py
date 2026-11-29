@@ -154,3 +154,51 @@ def test_task31_compiles_complete_smollm_architecture(tmp_path):
         optimized(*second_inputs)
         torch.cuda.synchronize()
     assert len([event for event in profiler.events() if event.device_type == DeviceType.CUDA]) == 1
+
+
+def test_task31_compiles_complete_stateful_smollm_decode(tmp_path):
+
+    from torch.autograd import DeviceType
+
+    from megabake import make_backend, verify_plan
+    from tests.fixtures import StatefulSmolLMArchitecture
+
+    torch.manual_seed(31)
+    model = StatefulSmolLMArchitecture(layers=30, device="cuda", dtype=torch.bfloat16)
+    shape = model.cache_shape(4)
+    caches = tuple(torch.zeros(shape, device="cuda", dtype=torch.bfloat16) for _ in range(60))
+    reference_caches = tuple(cache.clone() for cache in caches)
+    exact_model = copy.deepcopy(model).float()
+    exact_caches = tuple(cache.float() for cache in caches)
+    backend = make_backend(mode="decode", compile_kernel=True, cache=False, dump_dir=tmp_path, scheduler="phase")
+    optimized = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
+    tokens = [torch.tensor([[token]], device="cuda") for token in (1, 2, 3, 4)]
+
+    def relative(actual, expected):
+        return (actual.float() - expected.float()).norm().item() / expected.float().norm().item()
+
+    with torch.no_grad():
+        for position, token in enumerate(tokens):
+            position_ids = torch.tensor([[position]], device="cuda")
+            if position == 3:
+                with torch.profiler.profile(
+                    activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]
+                ) as profiler:
+                    actual = optimized(token, position_ids, *caches)
+                    torch.cuda.synchronize()
+            else:
+                actual = optimized(token, position_ids, *caches)
+            expected = model(token, position_ids, *reference_caches)
+            exact = exact_model(token, position_ids, *exact_caches)
+            assert relative(actual, exact) <= 1.25 * relative(expected, exact) + 1e-3
+    for actual_cache, reference_cache, exact_cache in zip(caches, reference_caches, exact_caches, strict=True):
+        assert relative(actual_cache, exact_cache) <= 1.25 * relative(reference_cache, exact_cache) + 1e-3
+    compiled = backend.megabake_last_compiled
+    verify_plan(compiled.plan)
+    assert sum(b.kind == "state" for b in compiled.plan.storage.bindings) == 60
+    _assert_tuned_projections(compiled, decode_gemvs=5 * 30)
+    assert compiled.resources.workspace_bytes == compiled.plan.storage.workspace_bytes
+    trace = backend.megabake_last_trace[-1]
+    assert trace.workload_kernel_launches == 1
+    assert trace.recurring_gpu_operations == (("workload_kernel", 1),)
+    assert len([event for event in profiler.events() if event.device_type == DeviceType.CUDA]) == 1

@@ -205,6 +205,7 @@ class SamePostGrad:
     # list of flat graph inputs), and the capture's flat inputs.
     inner: dict[str, Callable[[list[Any]], Any]] = field(default_factory=dict)
     example_inputs: tuple[Any, ...] = ()
+    capture_snapshots: list[tuple[torch.Tensor, torch.Tensor]] = field(default_factory=list)
 
     def __call__(self, *args: Any, variant: str | None = None, **kwargs: Any) -> Any:
         if variant is not None:
@@ -260,6 +261,8 @@ def compile_same_post_grad(
     state.optimized = torch.compile(module, backend=dynamo_backend, fullgraph=True, dynamic=False)
     with torch.no_grad():
         state.optimized(*args, **dict(kwargs or {}))
+        for tensor, snapshot in state.capture_snapshots:
+            tensor.copy_(snapshot)
     if not state.runners:
         raise RuntimeError(f"no variant compiled: {state.errors}")
     return state
@@ -373,6 +376,16 @@ def _fork(
     state.parameter_positions = tuple(sorted(parameter_positions))
     state.mutated_input_idxs = tuple(sorted(mutated))
     state.static_input_idxs = tuple(sorted(parameter_positions | mutated))
+    # The capture call runs one variant; its writes into mutated inputs (a
+    # KV cache, its counters) are undone after it (compile_same_post_grad).
+    from torch._subclasses.fake_tensor import unset_fake_temporarily
+
+    with unset_fake_temporarily():  # real tensors, outside the capture's fake mode
+        state.capture_snapshots = [
+            (inputs[index], inputs[index].detach().clone())
+            for index in sorted(mutated)
+            if isinstance(inputs[index], torch.Tensor)
+        ]
 
     for variant in variants:
         started = time.perf_counter()
@@ -645,16 +658,16 @@ def verify_apples_to_apples(
         if "megabake" in source:
             raise ApplesToApplesError("Inductor's wrapper names MegaBake")
         calls = inductor_fallback_calls(source)
-        # Higher-order ops run Python (flex_attention's eager HOP): forbidden.
-        forbidden = [call for call in calls if call.startswith("higher_order.")]
-        if forbidden:
-            raise ApplesToApplesError(f"Inductor falls back to eager HOPs: {sorted(set(forbidden))}")
-        report["inductor_fallback_ops"] = 0
-        # Native ATen kernels the wrapper calls (cuBLAS mm/bmm, CUB sort for
-        # create_block_mask's block tables, captured in the CUDA graph): counts.
-        extern = re.findall(r"extern_kernels\.([A-Za-z0-9_]+)\(", source) + [
-            call.split(".", 1)[1] for call in calls
-        ]
+        # The only eager op allowed: create_block_mask's aten.sort (ATen's CUB
+        # radix sort, captured in the CUDA graph) building flex's block tables.
+        block_mask_ops = [call for call in calls if attn_impl == "flex_attention" and call == "aten.sort"]
+        unexpected = [call for call in calls if call not in block_mask_ops]
+        if unexpected:
+            raise ApplesToApplesError(f"Inductor falls back to eager ops: {sorted(set(unexpected))}")
+        report["inductor_fallback_ops"] = len(calls)
+        report["inductor_block_mask_ops"] = sorted(set(block_mask_ops))
+        # Inductor's own extern kernel choices (cuBLAS mm/bmm, ...): counts.
+        extern = re.findall(r"extern_kernels\.([A-Za-z0-9_]+)\(", source)
         report["inductor_extern_kernels"] = {name: extern.count(name) for name in sorted(set(extern))}
         report["inductor_vendor_kernels"] = inductor_vendor_calls(source)
         if attn_impl == "flex_attention":

@@ -72,7 +72,7 @@ def test_gate_rejects_inductor_wrappers_that_fall_back_or_name_megabake():
     assert report["inductor_vendor_kernels"] == ["aten._scaled_dot_product_efficient_attention"]
     eager_flex = "buf2 = torch.ops.higher_order.flex_attention(q, k, v, score, mask, 0.125)\n"
     assert inductor_fallback_calls(eager_flex) == ["higher_order.flex_attention"]
-    with pytest.raises(ApplesToApplesError, match="eager HOPs"):
+    with pytest.raises(ApplesToApplesError, match="eager ops"):
         verify_apples_to_apples(graph, Compiled(eager_flex), None, "flex_attention")
     with pytest.raises(ApplesToApplesError, match="no Triton flex-attention"):
         verify_apples_to_apples(graph, Compiled(clean), None, "flex_attention")
@@ -122,3 +122,20 @@ def test_post_grad_digest_is_stable_and_copies_are_independent():
     copied.recompile()
     assert post_grad_sha256(copied) != post_grad_sha256(graph)
     assert sum(1 for n in graph.graph.nodes if n.op == "call_function") == 2
+
+
+def test_gate_rejects_unexpected_eager_ops_and_allows_flex_block_sort():
+    class Compiled:
+        def __init__(self, source):
+            self.source_code = source
+
+    graph = _graph(lambda x: x + 1, torch.randn(4))
+    nonzero = "buf3 = torch.ops.aten.nonzero.default(buf2)\n"
+    with pytest.raises(ApplesToApplesError, match="aten.nonzero"):
+        verify_apples_to_apples(graph, Compiled(nonzero), None, "eager")
+    sort = "buf4 = torch.ops.aten.sort.default(buf1)\ntriton_tem_fused_0.run()\n"
+    report = verify_apples_to_apples(graph, Compiled(sort), None, "flex_attention")
+    assert report["inductor_block_mask_ops"] == ["aten.sort"]
+    assert report["inductor_fallback_ops"] == 1
+    with pytest.raises(ApplesToApplesError, match="aten.sort"):
+        verify_apples_to_apples(graph, Compiled(sort), None, "sdpa")

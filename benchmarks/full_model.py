@@ -128,7 +128,7 @@ def _sol_floor(model: torch.nn.Module, mode: str, tokens: int, context: int, bat
     kv_bytes = batch * (context + tokens) * attn_layers * 2 * kv_heads * head_dim * 2 if mode == "decode" else 0
     machine = cached_machine_model()
     hbm_bw = machine.hbm_read_bytes_per_s if machine is not None else 4.39e12
-    peak = (machine.tensor_peak_flops.get("torch.bfloat16") if machine is not None else None) or 989e12
+    peak = (machine.tensor_peak_flops.get("bfloat16") if machine is not None else None) or 989e12
     flops = 2 * param_count * tokens * batch
     floor_s = max((param_bytes + kv_bytes) / hbm_bw, flops / peak if mode == "prefill" else 0.0)
     return {
@@ -250,7 +250,9 @@ def _run_cell(cell: dict, model, call_kwargs, reset, step_state, args, sol: dict
             variants=args.variants,
             dump_dir=args.out / "dumps" / name,
         )
+    # One capture serves both backends: its time less their compile times.
     setup = time.perf_counter() - started
+    cell["shared_setup_s"] = setup - sum(same.compile_seconds.values())
     common = {
         "post_grad_sha256": same.post_grad_sha256,
         "hoist_params": args.hoist_params,
@@ -282,7 +284,7 @@ def _run_cell(cell: dict, model, call_kwargs, reset, step_state, args, sol: dict
     cell["verify"] = verified
     results = {}
     for variant in args.variants:
-        entry: dict = {"backend": variant, **common, "setup_s": setup}
+        entry: dict = {"backend": variant, **common}
         try:
             if variant in same.errors:
                 raise RuntimeError(same.errors[variant])
