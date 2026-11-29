@@ -81,3 +81,40 @@ def test_argmax_evaluates_a_fused_producer():
     torch.manual_seed(3)
     regions = _assert_exact(_Negated(), torch.randn(4, 5000, device="cuda", dtype=torch.bfloat16))
     assert any(region.endswith(":prologue") for region in regions), regions
+
+
+class _ArgmaxBesideGemv(torch.nn.Module):
+    """Argmax next to an independent wide GEMV, which fills the table
+    launch's grid: each argmax row then splits across spare CTAs."""
+
+    def __init__(self):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.randn(8192, 2048, device="cuda", dtype=torch.bfloat16) / 45)
+
+    def forward(self, logits, source):
+        return logits.argmax(dim=-1), source @ self.weight.t()
+
+
+def test_split_argmax_keeps_each_row_apart(monkeypatch):
+    """Batched decode logits (4 rows of 128,256), each row reduced by many
+    CTAs: every row's partials and arrival counter stay its own, so each row
+    gets its own index (row 3, the largest, must not leak into the others)."""
+    from megabake import compiler
+
+    monkeypatch.setattr(compiler, "_TABLE_LAUNCH_OPS", 0)
+    torch.manual_seed(4)
+    logits = torch.randn(4, 1, 128256, device="cuda", dtype=torch.bfloat16)
+    for row, (index, peak) in enumerate(((198, 15.0), (662, 16.0), (90001, 17.0), (5, 18.0))):
+        logits[row, 0, index] = peak
+    source = torch.randn(1, 2048, device="cuda", dtype=torch.bfloat16)
+    model = _ArgmaxBesideGemv()
+    torch._dynamo.reset()
+    backend = megabake.make_backend(compile_kernel=True, cache=False, mode="decode", scheduler="phase")
+    compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
+    with torch.no_grad():
+        for _ in range(3):
+            indices, _ = compiled(logits, source)
+            assert indices.flatten().tolist() == [198, 662, 90001, 5]
+    generated = backend.megabake_last_compiled.generated
+    assert generated.launch.launch_policy == "megabake_cooperative_table"
+    assert "arrived ==" in generated.source  # the split body ran

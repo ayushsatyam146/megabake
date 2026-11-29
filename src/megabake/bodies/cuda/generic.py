@@ -471,7 +471,11 @@ def _emit_argmax_reduction_body(
     if workers is not None and reduction_domain.size >= 4096 and output_count < workers:
         splits = min(workers // output_count, -(-reduction_domain.size // 256))
     chunk_size = -(-reduction_domain.size // splits)
-    coordinate_lines = _coordinate_lines(program.store.shape, program.store.strides, "output_index")
+    # The coordinates peel a copy: the split body still indexes its row's
+    # partial slots and arrival counter by ``output_index`` afterwards.
+    coordinate_lines = "            output_rest = output_index\n" + _coordinate_lines(
+        program.store.shape, program.store.strides, "output_rest"
+    )
     output_coordinates = ", ".join(axis_coordinates[domain.axis] for domain in output_domains)
     binding_type = ", ".join("cute.Tensor" for _ in range(len(input_value_ids) + 1))
     output_type = _cutlass_type(program.store.dtype)

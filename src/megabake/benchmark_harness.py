@@ -424,7 +424,9 @@ def _fork(
             full.extend(derive(full))
         if state.active == "eager":
             return reference(*full)
-        runner = state.runners[state.active]
+        runner = state.runners.get(state.active)
+        if runner is None:  # every variant failed: say why
+            raise RuntimeError(f"no variant compiled: {state.errors}")
         if state.active == "megabake" and state.cudagraphs:
             return _megabake_call(state.compiled["megabake"], runner, full)
         return runner(full)
