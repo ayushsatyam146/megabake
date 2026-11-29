@@ -1,13 +1,20 @@
 """Attribute MegaBake kernel time to phases with global-timer stamps.
 
-Builds the timed kernel (MEGABAKE_PHASE_TIMER=1), runs warm calls, and reads
-the stamp block 0 writes after every grid barrier. Phases between two
+Captures the unmodified Hugging Face model as benchmarks/full_model.py does
+(``compile_same_post_grad``: the same post-grad graph, MegaBake only, without
+CUDA graphs), with the timed kernel (MEGABAKE_PHASE_TIMER=1), runs warm calls,
+and reads the stamp block 0 writes after every grid barrier. Decode runs over
+the benchmark's ``StaticCache``; every profiled call starts at ``--context``
+cached tokens (its counters are reset before each), and ``--argmax`` wraps the
+model in the benchmark's ``_ArgmaxWrapper``. Phases between two
 barriers run concurrently, so each barrier interval's time is split across
 its phases in proportion to their work items; per-category totals are
 therefore approximate, while interval totals are exact.
 
     .venv/bin/python tools/phase_profile.py --model HuggingFaceTB/SmolLM-1.7B --mode prefill
     .venv/bin/python tools/phase_profile.py --mode decode --skip-accuracy-gate
+    .venv/bin/python tools/phase_profile.py --model meta-llama/Llama-3.2-1B --mode decode \
+        --attention sdpa --argmax --context 1024 --cta --sol
     .venv/bin/python tools/phase_profile.py --tune-model --model HuggingFaceTB/SmolLM-1.7B --out tuning.json
 
 With --cta every CTA also stamps when its work in each phase is done and when
@@ -20,7 +27,6 @@ from __future__ import annotations
 
 import argparse
 import collections
-import functools
 import json
 import os
 import re
@@ -35,11 +41,18 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from benchmarks.full_model import PROMPT, _load, decode_module
-from megabake import (
-    compiler,
-    make_backend,
+from benchmarks.full_model import (
+    ATTENTIONS,
+    PROMPT,
+    _ArgmaxWrapper,
+    _calls_needed,
+    _load,
+    _probe_cudnn_sdp,
+    decode_capacity,
+    decode_setup,
 )
+from megabake import compiler
+from megabake.benchmark_harness import compile_same_post_grad
 from megabake.bodies.catalog import is_table_gemm, table_gemm, tuner_for_device
 from megabake.bodies.cuda.sm90.gemm import split_k
 from megabake.runtime import (
@@ -55,19 +68,19 @@ def _unwrap_relative(value: int, reference: int) -> int:
     return ((value - reference + (1 << 31)) & 0xFFFFFFFF) - (1 << 31)
 
 
-class _DecodeStepRunner:
-    """Invokes compiled decode step while advancing device position IDs."""
+class _Runner:
+    """One call of the captured graph with fixed keyword arguments; ``reset``
+    (decode: the StaticCache counters back to the context) runs first."""
 
-    def __init__(self, model, token: torch.Tensor, state: list[torch.Tensor], position: int = 0):
-        self.model = model
-        self.token = token
-        self.state = state
-        self.position = position
+    def __init__(self, same, kwargs: dict, reset=None):
+        self.same = same
+        self.kwargs = kwargs
+        self.reset = reset
 
     def __call__(self):
-        position_ids = torch.tensor([[self.position]], device="cuda")
-        self.position += 1
-        return self.model(self.token, position_ids, *self.state)
+        if self.reset is not None:
+            self.reset()
+        return self.same(**self.kwargs)
 
 
 def _category(phase) -> str:
@@ -403,12 +416,25 @@ def main() -> None:
     parser.add_argument("--revision")
     parser.add_argument("--mode", choices=("prefill", "decode"), default="prefill")
     parser.add_argument("--prompt-tokens", type=int, default=len(PROMPT))
-    parser.add_argument("--attention", choices=("eager", "megabake"), default="eager")
-    parser.add_argument("--capacity", type=int, default=128)
+    parser.add_argument(
+        "--attention", choices=ATTENTIONS, default="eager", help="Hugging Face attn_implementation"
+    )
+    parser.add_argument(
+        "--capacity",
+        type=int,
+        help="decode: StaticCache slots (default: the benchmark's cache length at --context)",
+    )
     parser.add_argument(
         "--context", type=int, default=0, help="decode: tokens already cached before the first call"
     )
     parser.add_argument("--calls", type=int, default=9)
+    parser.add_argument("--batch", type=int, default=1, help="decode batch size")
+    parser.add_argument(
+        "--argmax", action="store_true", help="decode: greedy argmax(-1) inside the graph"
+    )
+    parser.add_argument(
+        "--hoist-params", action="store_true", help="hoist parameter-only work, as the benchmark's flag"
+    )
     parser.add_argument("--tune-model", action="store_true", help="sweep GEMM choices for decode")
     parser.add_argument("--profile-timeout", type=int, default=480)
     parser.add_argument("--tiles", nargs="+", choices=("auto", "64", "128"), default=("64", "128"))
@@ -429,45 +455,58 @@ def main() -> None:
         help="profile a plan even if it fails the accuracy check (diagnostic only)",
     )
     args = parser.parse_args()
+    if args.capacity is None:
+        # The cache full_model.py times at this context (default samples).
+        benchmark = argparse.Namespace(warmup=5, samples=40)
+        args.capacity = decode_capacity(args.context, _calls_needed(benchmark))
     if args.tune_model:
         tuner_for_device().tune_model(args, Path(__file__).resolve())
         return
     if args.prompt_tokens < 1:
         parser.error("--prompt-tokens must be positive")
+    if args.mode == "decode" and args.context + 1 >= args.capacity:
+        parser.error("--capacity must exceed --context + 1")
     if args.skip_accuracy_gate:
         compiler._TABLE_PLAN_RELATIVE_L2_LIMIT = float("inf")
         compiler._PLAN_RELATIVE_L2_LIMIT = float("inf")
+    # As the benchmark: cuDNN SDPA only where its startup probe runs.
+    cudnn_sdp_enabled, _ = _probe_cudnn_sdp()
     revision = args.revision or (SMOLLM_REVISION if args.model == SMOLLM_MODEL_NAME else None)
-    model = _load(args.model, revision, args.attention)
-    backend = make_backend(mode=args.mode, compile_kernel=True, cache=False, scheduler="phase")
+    if args.mode == "prefill":
+        model = _load(args.model, revision, args.attention)
+        prompt = (PROMPT * -(-args.prompt_tokens // len(PROMPT)))[: args.prompt_tokens]
+        ids = torch.tensor([prompt], device="cuda")
+        # As bench_prefill: flex_attention's mask creation branches on a given
+        # attention_mask's values, so the unpadded prompt goes without one.
+        kwargs = {"input_ids": ids}
+        if args.attention != "flex_attention":
+            kwargs["attention_mask"] = torch.ones_like(ids)
+        target, reset = model, None
+    else:
+        setup = decode_setup(
+            args.model, revision, args.attention, args.context, args.capacity, args.batch, calls=1
+        )
+        model = setup.model
+        target = _ArgmaxWrapper(model).eval() if args.argmax else model
+        # Every call at position --context over --context cached tokens.
+        kwargs, reset = setup.call_kwargs(0), setup.reset_counters
+        reset()
     with torch.no_grad():
-        if args.mode == "prefill":
-            prompt = (PROMPT * -(-args.prompt_tokens // len(PROMPT)))[: args.prompt_tokens]
-            ids = torch.tensor([prompt], device="cuda")
-            mask = torch.ones_like(ids)
-            compiled_model = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
-            run = functools.partial(compiled_model, ids, attention_mask=mask)
-        else:
-            stateful, shapes = decode_module(model, args.capacity)
-            state = [torch.zeros(s, device="cuda", dtype=d) for layer in shapes for s, d in layer]
-            token = torch.tensor([[504]], device="cuda")
-            compiled_model = torch.compile(stateful, backend=backend, fullgraph=True, dynamic=False)
-            # As benchmarks/full_model.py --decode-contexts: setting every int32
-            # valid length (and the position) to L puts the call at context L.
-            for tensor in state:
-                if tensor.dtype == torch.int32 and tensor.numel() == 1:
-                    tensor.fill_(args.context)
-
-            if args.context + 2 * args.calls + 4 > args.capacity:
-                raise SystemExit("--capacity must exceed --context + 2 * --calls + 4")
-
-            run = _DecodeStepRunner(compiled_model, token, state, position=args.context)
-
+        same = compile_same_post_grad(
+            target,
+            (),
+            kwargs,
+            mode=args.mode,
+            hoist_params=args.hoist_params,
+            cudagraphs=False,
+            variants=("megabake",),
+        )
+        if "megabake" in same.errors:
+            raise SystemExit(f"MegaBake did not compile: {same.errors['megabake']}")
+        callable_ = same.compiled["megabake"]
+        compiled = same.megabake_compiled
+        run = _Runner(same, kwargs, reset)
         run()
-        callable_ = backend.megabake_last_callable
-        compiled = backend.megabake_last_compiled
-        if callable_ is None or compiled is None:
-            raise SystemExit("MegaBake did not compile a kernel for this model")
         if compiled.generated.launch.launch_policy != "megabake_cooperative_table":
             raise SystemExit("phase timing needs a table launch")
         if len(compiled.plan.phases) >= min(PHASE_TIMER_SLOTS, GRID_TIMER_SLOTS):
@@ -477,7 +516,17 @@ def main() -> None:
         report = {
             "model": args.model,
             "mode": args.mode,
+            "attention": args.attention,
             "prompt_tokens": args.prompt_tokens if args.mode == "prefill" else None,
+            **(
+                {"context": args.context, "capacity": args.capacity, "batch": args.batch, "argmax": args.argmax}
+                if args.mode == "decode"
+                else {}
+            ),
+            "cudnn_sdp_enabled": cudnn_sdp_enabled,
+            "hoist_params": args.hoist_params,
+            "hoisted_nodes": same.hoisted_nodes,
+            "post_grad_sha256": same.post_grad_sha256,
             **profile(callable_, compiled, run, args.calls),
         }
         resources = getattr(compiled, "resources", None)
@@ -492,8 +541,8 @@ def main() -> None:
             if args.sol:
                 from megabake.machine import machine_model
 
-                # The profiled calls attend over context .. context + 3 + 2·calls keys.
-                valid = args.context + 4 + args.calls if args.mode == "decode" else None
+                # Every profiled call attends over the context and its new key.
+                valid = args.context + 1 if args.mode == "decode" else None
                 report["sol"] = sol_accounting(compiled, report["cta"], machine_model(), valid)
                 kernel_us = _kernel_device_us(run, args.calls)
                 report["sol"]["kernel_device_us"] = kernel_us

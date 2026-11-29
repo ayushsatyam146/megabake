@@ -42,8 +42,11 @@ import statistics
 import sys
 import time
 import traceback
+from collections.abc import Callable
+from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
+from typing import Any
 
 import torch
 
@@ -260,6 +263,7 @@ def _run_cell(cell: dict, model, call_kwargs, reset, step_state, args, sol: dict
     }
     cell.update(common)
     cell["inductor_graph_sha256"] = same.inductor_graph_sha256
+    cell["hoisted_nodes"] = same.hoisted_nodes
     cell["compile_errors"] = dict(same.errors)
 
     with torch.no_grad():
@@ -336,14 +340,44 @@ def bench_prefill(name: str, revision: str | None, attention: str, args) -> dict
         torch.cuda.empty_cache()
 
 
-def bench_decode(name: str, revision: str | None, attention: str, context: int, args) -> dict:
+@dataclass
+class DecodeSetup:
+    """The benchmark's decode cell: the unmodified Hugging Face model over a
+    ``StaticCache`` with ``context`` tokens already cached."""
+
+    model: torch.nn.Module
+    cache: Any
+    capacity: int
+    # The model's keyword arguments of call ``index`` (position context + index).
+    call_kwargs: Callable[[int], dict]
+    # The per-layer token counters StaticCache writes at and masks up to.
+    counters: list[torch.Tensor]
+    kv_layers: list[tuple[torch.Tensor, torch.Tensor]]
+    # Every tensor one step writes: the KV caches, then the counters.
+    state: list[torch.Tensor]
+    filled: list[tuple[torch.Tensor, torch.Tensor]]
+    context: int = 0
+
+    def reset_counters(self) -> None:
+        """Back to ``context`` cached tokens: StaticCache writes at, and masks
+        up to, its own per-layer counter and ignores ``cache_position``."""
+        for counter in self.counters:
+            counter.fill_(self.context)
+
+    def reset(self) -> None:
+        """The counters and the cache contents as the cell starts."""
+        self.reset_counters()
+        for tensor, saved in self.filled:
+            tensor.copy_(saved)
+
+
+def decode_setup(
+    name: str, revision: str | None, attention: str, context: int, capacity: int, batch: int, calls: int
+) -> DecodeSetup:
+    """Load ``name`` with ``attention`` and build its ``StaticCache`` of
+    ``capacity`` slots, positions for ``calls`` calls from ``context``."""
     from transformers import AutoConfig, StaticCache
 
-    # Each cell's cache is just long enough for one backend's calls (the
-    # counters restart at the context for each): Hugging Face attends over
-    # the whole static cache. Its last position trips an out-of-bounds assert
-    # in a cache of exactly that length, hence the margin.
-    capacity = context + _calls_needed(args) + 8
     config = AutoConfig.from_pretrained(name, revision=revision)
     window = getattr(config, "sliding_window", None)
     if window and capacity <= window and getattr(config, "layer_types", None):
@@ -356,23 +390,15 @@ def bench_decode(name: str, revision: str | None, attention: str, context: int, 
         if hasattr(config, "use_sliding_window"):
             config.use_sliding_window = False
     model = _load(name, revision, attention, config=config)
-    cell = {"mode": "decode", "attention": attention, "attention_used": model.config._attn_implementation, "context": context, "capacity": capacity, "batch": args.batch, "argmax": args.argmax}
     cache_ = StaticCache(config=model.config, max_cache_len=capacity)
-    token = torch.full((args.batch, 1), 504, device="cuda")
+    token = torch.full((batch, 1), 504, device="cuda")
     # Made on the device ahead of time: a host copy would synchronize every call.
-    positions = [torch.tensor([[context + i]], device="cuda") for i in range(_calls_needed(args) + 1)]
+    positions = [torch.tensor([[context + i]], device="cuda") for i in range(calls + 1)]
     with torch.no_grad():
         # StaticCache allocates its tensors on first use; one eager call does
         # that outside the CUDA graphs, so they stay the graphs' static inputs.
         model(input_ids=token, position_ids=positions[0], cache_position=positions[0].view(-1), past_key_values=cache_, use_cache=True)
     counters = [layer.cumulative_length for layer in cache_.layers if hasattr(layer, "cumulative_length")]
-
-    def reset():
-        # StaticCache writes at, and masks up to, its own per-layer token
-        # counter and ignores ``cache_position``; every run starts it at the
-        # context so the calls attend over ``context`` cached tokens.
-        for counter in counters:
-            counter.fill_(context)
 
     def call_kwargs(index):
         return dict(
@@ -393,22 +419,33 @@ def bench_decode(name: str, revision: str | None, attention: str, context: int, 
             rows = torch.randn(tensor[:, :, :context].shape, generator=generator) * 0.02
             tensor[:, :, :context].copy_(rows.to(tensor.dtype))
     filled = [(t, t.clone()) for layer in cache_.layers for t in (layer.keys, layer.values)]
-
-    def reset_all():
-        reset()
-        for tensor, saved in filled:
-            tensor.copy_(saved)
-
     state = [tensor for layer in cache_.layers for tensor in (layer.keys, layer.values)] + counters
     kv_layers = [(layer.keys, layer.values) for layer in cache_.layers if hasattr(layer, "keys")]
+    return DecodeSetup(model, cache_, capacity, call_kwargs, counters, kv_layers, state, filled, context)
+
+
+def decode_capacity(context: int, calls: int) -> int:
+    """A cache just long enough for ``calls`` calls from ``context``: Hugging
+    Face attends over the whole static cache, and its last position trips an
+    out-of-bounds assert in a cache of exactly that length, hence the margin."""
+    return context + calls + 8
+
+
+def bench_decode(name: str, revision: str | None, attention: str, context: int, args) -> dict:
+    # Each cell's cache is just long enough for one backend's calls (the
+    # counters restart at the context for each).
+    capacity = decode_capacity(context, _calls_needed(args))
+    setup = decode_setup(name, revision, attention, context, capacity, args.batch, _calls_needed(args))
+    model = setup.model
+    cell = {"mode": "decode", "attention": attention, "attention_used": model.config._attn_implementation, "context": context, "capacity": capacity, "batch": args.batch, "argmax": args.argmax}
     sol = _sol_floor(model, "decode", 1, context, args.batch)
     try:
-        return _run_cell(cell, model, call_kwargs, reset_all, state, args, sol, kv_layers, counters)
+        return _run_cell(cell, model, setup.call_kwargs, setup.reset, setup.state, args, sol, setup.kv_layers, setup.counters)
     except Exception as error:  # noqa: BLE001 - one failed cell does not stop the sweep
         traceback.print_exc()
         return {**cell, **sol, "error": f"{type(error).__name__}: {error}"}
     finally:
-        del model, cache_
+        del model, setup
         torch.cuda.empty_cache()
 
 

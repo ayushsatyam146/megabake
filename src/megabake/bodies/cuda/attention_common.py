@@ -140,17 +140,23 @@ def _bindings(program: Any) -> tuple[dict[str, int], int]:
     return indices, len(dict.fromkeys(load.value_id for load in program.loads))
 
 
-def output_is_4d(program: Any) -> bool:
-    """Whether the output is bound in four dimensions: as memory binds it
-    (memory._value_shaped), in the value's own [B, H, S, D] shape when that is
-    a dense reshape of the body's [B*H, S, D] layout, else in that layout."""
+def output_is_4d(program: Any, attention: Attention | None = None) -> bool:
+    """Whether the output is bound in four dimensions: as memory binds it.
+    A graph output (``attention.boundary_output``) is bound in its own
+    [B, H, S, D] shape whatever its strides (memory._make_boundary_binding);
+    an internal value in that shape when it is a dense reshape of the body's
+    [B*H, S, D] layout (memory._value_shaped), else in that layout."""
     from ...plan import CuTeLayout
 
     store = program.store
     if len(store.shape) == 4:
         return True
     target = store.target_shape
-    if not target or len(target) != 4 or len(store.shape) != 3:
+    if not target or len(target) != 4:
+        return False
+    if attention is not None and attention.boundary_output == store.value_id:
+        return True
+    if len(store.shape) != 3:
         return False
     head_stride, seq_stride, dim_stride = store.strides
     flat = CuTeLayout(store.dtype, tuple(store.shape), tuple(store.strides), 16)
@@ -926,7 +932,7 @@ def _row_body(
     key_load = next(load for load in program.loads if load.id == "attention:k")
     k_access = _attention_access(key_load, "kv_head", loads["attention:k"])
     value_load = next(load for load in program.loads if load.id == "attention:v")
-    out_store_4d = output_is_4d(program)
+    out_store_4d = output_is_4d(program, attention)
     window = decode_window(attention) if mask.kind == "stateful_causal" else 0
     if vlen_bound:
         vlen_load = next(load for load in program.loads if load.id == "attention:valid_length")
@@ -2019,7 +2025,7 @@ def _decode_variant(
     k_load_desc = next(load for load in program.loads if load.id == "attention:k")
     q_bhsd = len(q_load_desc.axes) == 4 and q_load_desc.axes[2] == "s"
     kv_bhsd = len(k_load_desc.axes) == 4 and k_load_desc.axes[2] == "k"
-    out_4d = output_is_4d(program)
+    out_4d = output_is_4d(program, attention)
 
     def kv_row_slice(idx: int, batch_expr: str, key_expr: str, head_expr: str) -> str:
         if kv_bhsd:

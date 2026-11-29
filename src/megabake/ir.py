@@ -141,13 +141,17 @@ class AbsorbedScatter:
     otherwise store: ``target[..., index[0] + index_offset, ...] = source``
     along ``axis`` (a KV-cache ``index_copy_``, absorbed into the attention
     that reads the cache). ``source_load_id`` and ``index_load_id`` name the
-    program's loads of the written rows and of the one-element index."""
+    program's loads of the written rows and of the one-element index;
+    ``rows`` is how many rows the scatter writes along ``axis`` (the source's
+    extent there, fixed at absorption: a fused prologue may later rebind the
+    source load to a leaf of another shape)."""
 
     target_value_id: str
     source_load_id: str
     index_load_id: str
     axis: int
     index_offset: int = 0
+    rows: int = 1
 
 
 @dataclass(frozen=True)

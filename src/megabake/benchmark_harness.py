@@ -756,8 +756,9 @@ class _GoldenFP32(torch.fx.Interpreter):
         return self._promote(super().get_attr(target, args, kwargs))
 
     def call_function(self, target, args, kwargs):
-        args = tuple(self._promote(arg) for arg in args)
-        kwargs = {key: self._promote(value) for key, value in kwargs.items()}
+        # Nested too: aten.cat's tensor list, flex_attention's buffer tuples.
+        args = pytree.tree_map(self._promote, args)
+        kwargs = pytree.tree_map(self._promote, kwargs)
         return super().call_function(target, args, kwargs)
 
 

@@ -542,8 +542,8 @@ def _try_absorb_kv_scatter(
     if any(load.value_id in {new_k.id, new_v.id, k_cache_id, v_cache_id} for load in program.loads if load.id not in {"attention:k", "attention:v"}):
         return candidate
     scatters = (
-        AbsorbedScatter(k_cache_id, "attention:new_k", write_load_id, seq_dim, write_offset),
-        AbsorbedScatter(v_cache_id, "attention:new_v", write_load_id, seq_dim, write_offset),
+        AbsorbedScatter(k_cache_id, "attention:new_k", write_load_id, seq_dim, write_offset, rows=new_k.shape[seq_dim]),
+        AbsorbedScatter(v_cache_id, "attention:new_v", write_load_id, seq_dim, write_offset, rows=new_v.shape[seq_dim]),
     )
     new_prog = replace(program, loads=tuple(new_loads), absorbed_scatters=scatters)
     new_sem = replace(

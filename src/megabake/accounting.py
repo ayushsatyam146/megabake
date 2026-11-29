@@ -97,13 +97,12 @@ def phase_traffic(
         )
         kv_reads[load.value_id] = _value_bytes(plan, load.value_id) // bounded.capacity * valid
     for scatter in getattr(program, "absorbed_scatters", ()) or ():
-        source = loads.get(scatter.source_load_id)
         target = plan.graph.values[scatter.target_value_id]
-        if source is None or target.shape is None:
+        if target.shape is None:
             continue
-        # The rows written: the source's extent along the scatter axis.
-        rows = source.source_shape[scatter.axis] if source.source_shape else 1
-        kv_written = _value_bytes(plan, scatter.target_value_id) // target.shape[scatter.axis] * rows
+        # The rows written, recorded at absorption: the source load may since
+        # be rebound to a fused prologue's leaf (a norm weight, a RoPE table).
+        kv_written = _value_bytes(plan, scatter.target_value_id) // target.shape[scatter.axis] * scatter.rows
         written += kv_written
         kv += kv_written
 
