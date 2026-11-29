@@ -396,7 +396,7 @@ def make_phase_schedule(
         ring=_ring_possible(phases),
         norms=norm_semantics(selection.graph),
     )
-    if counted_gemm_enabled() or counted_gemv_enabled():
+    if (counted_gemm_enabled() or counted_gemv_enabled()) and not weight_streaming_enabled():
         phases = _count_gemm_inputs(
             phases, dependencies, selected_by_region, ring=_ring_possible(phases)
         )
@@ -426,6 +426,26 @@ def counted_gemv_enabled() -> bool:
     import os
 
     return os.environ.get("MEGABAKE_COUNTED_GEMV", "1") == "1"
+
+
+def weight_streaming_enabled() -> bool:
+    """Opt-in weight streaming (MEGABAKE_WEIGHT_STREAM_STAGES > 0) preloads a
+    GEMM's A stages across the grid barrier in front of its interval, and
+    codegen then builds no producer ring for counted GEMMs to wait in. So no
+    counted edge drops a barrier while it is on. Codegen binds the stage
+    count at import (``from .runtime import``), so a test that patches either
+    module's constant counts too; codegen is only consulted once imported."""
+    import os
+    import sys
+
+    from . import runtime
+
+    if os.environ.get("MEGABAKE_WEIGHT_STREAM_STAGES", "0") not in {"", "0"}:
+        return True
+    if runtime.WEIGHT_STREAM_STAGES > 0:
+        return True
+    codegen = sys.modules.get(f"{__package__}.codegen")
+    return codegen is not None and getattr(codegen, "WEIGHT_STREAM_STAGES", 0) > 0
 
 
 def counted_batch_enabled() -> bool:

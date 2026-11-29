@@ -4,11 +4,15 @@ decode attention, which also computes the query and new key RoPE itself, so
 no scatter or RoPE phase is left, for SDPA, flex_attention and eager
 attention. Each step matches eager Hugging Face, the KV caches and counters
 included, also when the layers' counters differ: a layer then writes inside
-the keys it reads (Hugging Face's mask follows layer 0's counter)."""
+the keys it reads (Hugging Face's mask follows layer 0's counter), or past
+them. A cache of at least DECODE_STAGED_MIN_KEYS slots compiles the staged
+body (cp.async rows, mma.sync scores and value sums), which then reads the
+rows the write pass stored."""
 
 from __future__ import annotations
 
 import os
+import re
 
 import pytest
 import torch
@@ -25,9 +29,10 @@ pytestmark = pytest.mark.skipif(
 )
 
 LAYERS = 3
-CONTEXT = 20
 STEPS = 3
-CAPACITY = 40
+# (capacity, context): the register loops, and the staged body, which needs
+# a cache of at least DECODE_STAGED_MIN_KEYS (256) slots.
+SHAPES = {"registers": (40, 20), "staged": (320, 264)}
 
 
 @pytest.fixture(autouse=True)
@@ -38,7 +43,7 @@ def table_launch(monkeypatch):
     monkeypatch.setattr(compiler, "_TABLE_LAUNCH_OPS", 0)
 
 
-def _model(attention: str) -> torch.nn.Module:
+def _model(attention: str, capacity: int) -> torch.nn.Module:
     from transformers import LlamaConfig, LlamaForCausalLM
 
     if attention == "flex_attention":
@@ -57,7 +62,7 @@ def _model(attention: str) -> torch.nn.Module:
         num_hidden_layers=LAYERS,
         # Wide enough that the in-graph argmax splits over CTAs.
         vocab_size=8192,
-        max_position_embeddings=256,
+        max_position_embeddings=max(256, capacity),
     )
     with torch.device("cuda"):
         model = LlamaForCausalLM(config)
@@ -76,10 +81,10 @@ class _Greedy(torch.nn.Module):
         return logits.argmax(dim=-1), logits
 
 
-def _filled_cache(model, counters):
+def _filled_cache(model, counters, capacity):
     from transformers import StaticCache
 
-    cache = StaticCache(config=model.config, max_cache_len=CAPACITY)
+    cache = StaticCache(config=model.config, max_cache_len=capacity)
     with torch.no_grad():  # allocates the cache tensors outside the compiled graph
         model(**_step_inputs(cache, 0))
     generator = torch.Generator(device="cuda").manual_seed(1)
@@ -101,24 +106,33 @@ def _step_inputs(cache, position: int) -> dict:
     )
 
 
-@pytest.mark.parametrize("ragged", [False, True], ids=["lockstep", "ragged"])
+# Layer 1's counter against layer 0's, whose counter Hugging Face's mask follows.
+@pytest.mark.parametrize("ragged", [0, -3, 3], ids=["lockstep", "ragged", "ahead"])
 @pytest.mark.parametrize("attention", ["sdpa", "flex_attention", "eager"])
-def test_static_cache_decode_absorbs_scatters_and_rope(attention, ragged):
+@pytest.mark.parametrize("shape", list(SHAPES))
+def test_static_cache_decode_absorbs_scatters_and_rope(shape, attention, ragged):
     from megabake import make_backend
+    from megabake.bodies.cuda.sm90.attention import (
+        ATTENTION_STAGING_SYMBOL,
+        DECODE_STAGED_KEYS,
+        DECODE_STAGED_MIN,
+    )
 
+    capacity, context = SHAPES[shape]
     torch.backends.cuda.enable_cudnn_sdp(False)
-    model = _Greedy(_model(attention)).eval()
-    # Ragged: layer 1 writes three slots below the keys layer 0's mask shows.
-    counters = [CONTEXT, CONTEXT - 3 if ragged else CONTEXT, CONTEXT]
-    reference_cache = _filled_cache(model.inner, counters)
-    cache = _filled_cache(model.inner, counters)
+    model = _Greedy(_model(attention, capacity)).eval()
+    # Ragged: layer 1 writes three slots below the keys layer 0's mask shows,
+    # so inside them. Ahead: past them, a slot no item reads.
+    counters = [context, context + ragged, context]
+    reference_cache = _filled_cache(model.inner, counters, capacity)
+    cache = _filled_cache(model.inner, counters, capacity)
     torch._dynamo.reset()
     backend = make_backend(mode="decode", compile_kernel=True, cache=False, scheduler="phase")
     compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
     with torch.no_grad():
         for step in range(STEPS):
-            expected_token, expected = model(**_step_inputs(reference_cache, CONTEXT + step))
-            token, logits = compiled(**_step_inputs(cache, CONTEXT + step))
+            expected_token, expected = model(**_step_inputs(reference_cache, context + step))
+            token, logits = compiled(**_step_inputs(cache, context + step))
             torch.cuda.synchronize()
             # The in-graph argmax picks the compiled logits' maximum exactly.
             assert torch.equal(token, logits.argmax(dim=-1))
@@ -145,7 +159,13 @@ def test_static_cache_decode_absorbs_scatters_and_rope(attention, ragged):
         assert set(semantics.prologues) == {"attention:q", "attention:new_k"}
         assert semantics.kv_state is not None
     # The argmax over the 8,192-entry row runs on several CTAs.
-    assert "bits_to_f32(low_i32)" in compiled_kernel.generated.source
+    source = compiled_kernel.generated.source
+    assert "bits_to_f32(low_i32)" in source
+    # The kernel lends the staged body enough shared memory exactly when the
+    # cache is long enough to stage (head_dim 64: a stage is 64 rows of 128 B).
+    lent = re.search(rf"^{ATTENTION_STAGING_SYMBOL} = (\d+)$", source, re.MULTILINE)
+    stages = int(lent.group(1)) // (DECODE_STAGED_KEYS * 64 * 2) if lent else 0
+    assert (stages >= DECODE_STAGED_MIN and "cp_async_shared(" in source) == (shape == "staged")
 
 
 # Measured on an H200: logits within 0.02 of eager Hugging Face and written

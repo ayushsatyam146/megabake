@@ -1927,12 +1927,12 @@ def _decode_variant(
 
     With ``kv_write`` (read-only decode extended by an absorbed StaticCache
     scatter) a write pass runs before the item loop: for each of its items
-    whose keys include ``write_pos``, and for each KV head's chunk-0 item, a
-    CTA writes the new key and value rows to cache slot ``write_pos``, then
-    every key is read from the cache. A CTA reads that slot only after
-    writing it itself; CTAs that write it concurrently store the same bytes,
-    so every read sees the new row, wherever ``write_pos`` falls among the
-    visible keys (or past them).
+    whose keys include ``write_pos`` (or, when no item's do, each KV head's
+    chunk-0 item), a CTA writes the new key and value rows to cache slot
+    ``write_pos``, then every key is read from the cache. A CTA reads that
+    slot only after writing it itself; CTAs that write it concurrently store
+    the same bytes, so every read sees the new row, wherever ``write_pos``
+    falls among the visible keys (or past them).
     """
     warps = threads // 32
     # Each item serves ``groups`` query heads of one KV head: a tile of its group.
@@ -2119,9 +2119,20 @@ def _decode_variant(
             if key_target is not None
             else kv_elem(new_k_index, "b", "0", "kv_head", "d")
         )
+        # The items of a row cover keys first .. keys, so chunk 0 only writes
+        # a slot outside them (a layer whose counter is past layer 0's).
+        # No fence follows the rows: only a CTA that wrote slot write_pos
+        # reads it, and its loads and cp.async copies are generic-proxy reads
+        # issued after the CTA barrier behind warp 0's stores (PTX ISA 8.6,
+        # 8.9.1.1), so that barrier orders them; the phase's closing grid
+        # barrier (a CTA barrier, then an acq_rel.gpu arrival) publishes the
+        # rows to later phases. A fence_acq_rel_gpu after the pass cost every
+        # CTA a MEMBAR.GPU, the ~100 of 132 without items at short contexts
+        # included.
         write_pass = (
             "    # Write pass (kv_write): the absorbed scatter's new rows, by every\n"
-            "    # item that reads slot write_pos and by each KV head's chunk-0 item.\n"
+            "    # item that reads slot write_pos, or by each KV head's chunk-0 item\n"
+            "    # when no item reads it.\n"
             f"    for item in cutlass.range(block, cutlass.Int32({rows}) * in_use, workers):\n"
             "        row = item // in_use\n"
             "        chunk = item % in_use\n"
@@ -2135,7 +2146,8 @@ def _decode_variant(
             "        if write_pos >= start and write_pos < stop:\n"
             "            writes = cutlass.Int32(1)\n"
             f"        if chunk == 0 and row % {tiles} == 0:\n"
-            "            writes = cutlass.Int32(1)\n"
+            "            if write_pos < first or write_pos >= keys:\n"
+            "                writes = cutlass.Int32(1)\n"
             "        if writes == cutlass.Int32(1):\n"
             f"{key_staging}"
             "            cute.arch.sync_threads()\n"
@@ -2143,10 +2155,9 @@ def _decode_variant(
             f"                for d in cutlass.range(lane, {head_dim}, 32):\n"
             f"                    {kv_elem(k_index, 'b', 'write_pos', 'kv_head', 'd')} = {written_key}\n"
             f"                    {kv_elem(v_index, 'b', 'write_pos', 'kv_head', 'd')} = {kv_elem(new_v_index, 'b', '0', 'kv_head', 'd')}\n"
+            "            # The rows (and warp 0's reads of the shared key row) come\n"
+            "            # before this CTA's reads and scratch writes.\n"
             "            cute.arch.sync_threads()\n"
-            "    # The rows are visible to this CTA's reads, cp.async copies included.\n"
-            "    cute.arch.fence_acq_rel_gpu()\n"
-            "    cute.arch.sync_threads()\n"
         )
 
     # One query row stays in registers across the key loop; a group's rows
