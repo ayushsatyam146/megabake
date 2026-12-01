@@ -605,7 +605,12 @@ def sdpa_projection_program(
     if q_heads % kv_heads != 0 or v.shape != k.shape or k.shape[3] != head_dim:
         raise UnsupportedLowering("SDPA K/V head shapes are incompatible with Q")
     mask_id = sem["mask"]
-    vlen_info = _infer_mask_valid_length(mask_id, kv_len, graph) if q_len == 1 else None
+    exact_mask = _infer_exact_decode_mask(mask_id, kv_len, graph) if q_len == 1 else None
+    vlen_info = (
+        (exact_mask[0], exact_mask[1])
+        if exact_mask is not None
+        else (_infer_mask_valid_length(mask_id, kv_len, graph) if q_len == 1 else None)
+    )
     vlen_id = vlen_info[0] if vlen_info is not None else None
     prog = attention_tensor_program(
         result.id,
@@ -616,9 +621,10 @@ def sdpa_projection_program(
         k,
         v,
         (1, 1, 1),
-        mask_id,
+        None if exact_mask is not None else mask_id,
         graph,
         valid_length_value=vlen_id,
+        valid_length_offset=vlen_info[1] if vlen_info is not None else 0,
     )
     if prog is None:
         raise UnsupportedLowering("SDPA operands lack static layouts")
@@ -684,9 +690,22 @@ def sdpa_candidates(graph: ComputeGraph) -> tuple[RegionCandidate, ...]:
         kv_len = k_load.source_shape[2]
         scale = sem["scale"] if sem["scale"] is not None else head_dim**-0.5
         mask_id = sem["mask"]
-        vlen_info = _infer_mask_valid_length(mask_id, kv_len, graph) if q_len == 1 else None
+        exact_mask = _infer_exact_decode_mask(mask_id, kv_len, graph) if q_len == 1 else None
+        vlen_info = (
+            (exact_mask[0], exact_mask[1])
+            if exact_mask is not None
+            else (_infer_mask_valid_length(mask_id, kv_len, graph) if q_len == 1 else None)
+        )
         if sem["is_causal"]:
             mask_desc = Mask("typed_where", causal_offset=kv_len - q_len, false_value=float("-inf"))
+        elif exact_mask is not None:
+            window = exact_mask[2]
+            mask_desc = Mask(
+                "stateful_causal",
+                window_offsets=(1 - window, 0) if window else None,
+                false_value=float("-inf"),
+                valid_length_offset=exact_mask[1],
+            )
         elif mask_id is not None:
             mask_desc, bound_mask = _mask(mask_id, graph)
             if vlen_info is not None:
@@ -1489,9 +1508,21 @@ def _pattern_candidate(
     mask, attention_mask = _mask(mask_value, graph)
     q_len = q.shape[3 - q_head_axis]
     kv_len = k.shape[3 - k_head_axis]
-    vlen_info = _infer_mask_valid_length(mask_value, kv_len, graph) if q_len == 1 else None
-    if vlen_info is not None:
-        mask = replace(mask, valid_length_offset=vlen_info[1])
+    exact_mask = _infer_exact_decode_mask(mask_value, kv_len, graph) if q_len == 1 else None
+    if exact_mask is not None:
+        vlen_info: tuple[str, int] | None = (exact_mask[0], exact_mask[1])
+        window = exact_mask[2]
+        mask = Mask(
+            "stateful_causal",
+            window_offsets=(1 - window, 0) if window else None,
+            false_value=float("-inf"),
+            valid_length_offset=exact_mask[1],
+        )
+        attention_mask = None
+    else:
+        vlen_info = _infer_mask_valid_length(mask_value, kv_len, graph) if q_len == 1 else None
+        if vlen_info is not None:
+            mask = replace(mask, valid_length_offset=vlen_info[1])
 
     probability_value = graph.values[value_program.loads[0].value_id]
     probability_path = _producer_path(value_program.loads[0].value_id, division, graph)
@@ -1552,6 +1583,7 @@ def _pattern_candidate(
             attention_mask,
             graph,
             valid_length_value=vlen_info[0] if vlen_info is not None else None,
+            valid_length_offset=vlen_info[1] if vlen_info is not None else 0,
         ),
         semantics=Attention(
             algorithm=algorithm,
@@ -1991,6 +2023,285 @@ def _is_iota(value_id: str, length: int, graph: ComputeGraph) -> bool:
             continue
         return False
     return False
+
+
+def _scalar_const_number(value_id: str, graph: ComputeGraph) -> int | float | bool | None:
+    """Scalar value of a 1-element constant tensor through views, copies and casts."""
+    cur = value_id
+    seen: set[str] = set()
+    while cur not in seen:
+        seen.add(cur)
+        val = graph.values.get(cur)
+        if val is None or val.shape is None:
+            return None
+        numel = 1
+        for dim in val.shape:
+            numel *= dim
+        if numel != 1:
+            return None
+        if _is_iota(cur, 1, graph):
+            return 0
+        op = producer_of(cur, graph)
+        if op is None:
+            return None
+        prog = op.tensor_program
+        if isinstance(prog, TensorProgram) and isinstance(prog.combine, Constant):
+            const = prog.combine.value
+            return const if isinstance(const, (bool, int, float)) else None
+        if matches_target(op, "aten.full.default") and len(op.attributes.get("fx_args", ())) >= 2:
+            const = op.attributes["fx_args"][1]
+            return const if isinstance(const, (bool, int, float)) else None
+        if matches_target(op, "aten.scalar_tensor.default") and op.attributes.get("fx_args"):
+            const = op.attributes["fx_args"][0]
+            return const if isinstance(const, (bool, int, float)) else None
+        if (
+            isinstance(prog, TensorProgram)
+            and (prog.family in {"view", "copy"} or matches_target(op, "prims.convert_element_type.default"))
+            and len(op.operands) == 1
+        ):
+            cur = op.operands[0]
+            continue
+        return None
+    return None
+
+
+def _linear_kv_form(
+    value_id: str, kv_len: int, graph: ComputeGraph
+) -> tuple[int, str | None, int, int] | None:
+    """``(kv_coeff, vlen_id, vlen_coeff, const)`` for ``kv_coeff * iota(kv_len) +
+    vlen_coeff * vlen[0] + const`` with coefficients in ``{-1, 0, 1}``."""
+    val = graph.values.get(value_id)
+    if val is None or val.shape is None or val.dtype not in {"torch.int32", "torch.int64"}:
+        return None
+    if _is_kv_iota(value_id, kv_len, graph):
+        return (1, None, 0, 0)
+    const = _scalar_const_number(value_id, graph)
+    if isinstance(const, int) and not isinstance(const, bool):
+        return (0, None, 0, const)
+    scalar = _unwrap_single_element_scalar_tensor(value_id, graph)
+    if scalar is not None:
+        return (0, scalar[0], 1, scalar[1])
+    op = producer_of(value_id, graph)
+    if op is None:
+        return None
+    prog = op.tensor_program
+    if matches_target(op, "aten.slice.Tensor"):
+        args = op.attributes.get("fx_args", ())
+        start = args[2] if len(args) > 2 else 0
+        step = args[4] if len(args) > 4 else 1
+        if start not in (None, 0) or step not in (None, 1):
+            return None
+    if (
+        isinstance(prog, TensorProgram)
+        and (prog.family in {"view", "copy"} or matches_target(op, "prims.convert_element_type.default"))
+        and len(op.operands) == 1
+    ):
+        return _linear_kv_form(op.operands[0], kv_len, graph)
+    if matches_target(op, "aten.neg.default") and len(op.operands) == 1:
+        inner = _linear_kv_form(op.operands[0], kv_len, graph)
+        return None if inner is None else (-inner[0], inner[1], -inner[2], -inner[3])
+    is_add = matches_target(op, "aten.add.Tensor") or matches_target(op, "aten.add.Scalar")
+    is_sub = matches_target(op, "aten.sub.Tensor") or matches_target(op, "aten.sub.Scalar")
+    if (is_add or is_sub) and (op.attributes.get("fx_kwargs") or {}).get("alpha", 1) == 1 and op.operands:
+        left = _linear_kv_form(op.operands[0], kv_len, graph)
+        if len(op.operands) == 2:
+            right = _linear_kv_form(op.operands[1], kv_len, graph)
+        elif len(op.operands) == 1:
+            rhs_scalar = scalar_operand(op, 1)
+            right = (
+                (0, None, 0, rhs_scalar)
+                if isinstance(rhs_scalar, int) and not isinstance(rhs_scalar, bool)
+                else None
+            )
+        else:
+            right = None
+        if left is None or right is None:
+            return None
+        sign = -1 if is_sub else 1
+        kv_c = left[0] + sign * right[0]
+        if kv_c not in {-1, 0, 1}:
+            return None
+        if left[1] is not None and right[1] is not None and left[1] != right[1]:
+            return None
+        v_c = left[2] + sign * right[2]
+        if v_c not in {-1, 0, 1}:
+            return None
+        v_id = None if v_c == 0 else (left[1] or right[1])
+        return (kv_c, v_id, v_c, left[3] + sign * right[3])
+    return None
+
+
+def _exact_decode_cond_bounds(
+    cond_id: str, kv_len: int, graph: ComputeGraph
+) -> tuple[tuple[str, int] | None, tuple[str, int] | None] | None:
+    """``(upper, lower)`` when ``cond_id`` is an exact conjunction of causal /
+    sliding-window bounds on ``iota(kv_len)`` and trivial-true terms."""
+    if _scalar_const_number(cond_id, graph) is True:
+        return (None, None)
+    op = producer_of(cond_id, graph)
+    if op is None:
+        return None
+    if matches_target(op, "aten.slice.Tensor"):
+        args = op.attributes.get("fx_args", ())
+        start = args[2] if len(args) > 2 else 0
+        step = args[4] if len(args) > 4 else 1
+        if start not in (None, 0) or step not in (None, 1):
+            return None
+    prog = op.tensor_program
+    if (
+        isinstance(prog, TensorProgram)
+        and (
+            prog.family in {"view", "copy"}
+            or matches_target(op, "aten.view.dtype")
+            or matches_target(op, "prims.convert_element_type.default")
+        )
+        and len(op.operands) == 1
+    ):
+        return _exact_decode_cond_bounds(op.operands[0], kv_len, graph)
+    if (
+        matches_target(op, "aten.bitwise_and.Tensor")
+        or matches_target(op, "aten.logical_and.default")
+    ) and len(op.operands) == 2:
+        left_b = _exact_decode_cond_bounds(op.operands[0], kv_len, graph)
+        right_b = _exact_decode_cond_bounds(op.operands[1], kv_len, graph)
+        if left_b is None or right_b is None:
+            return None
+        up_l, low_l = left_b
+        up_r, low_r = right_b
+        if up_l is not None and up_r is not None:
+            if up_l[0] != up_r[0]:
+                return None
+            upper: tuple[str, int] | None = (up_l[0], min(up_l[1], up_r[1]))
+        else:
+            upper = up_l or up_r
+        if low_l is not None and low_r is not None:
+            if low_l[0] != low_r[0]:
+                return None
+            lower: tuple[str, int] | None = (low_l[0], max(low_l[1], low_r[1]))
+        else:
+            lower = low_l or low_r
+        return (upper, lower)
+    cmp_kind = next(
+        (
+            kind
+            for kind in ("le", "lt", "ge", "gt")
+            if matches_target(op, f"aten.{kind}.Tensor") or matches_target(op, f"aten.{kind}.Scalar")
+        ),
+        None,
+    )
+    if cmp_kind is None or not op.operands:
+        return None
+    left = _linear_kv_form(op.operands[0], kv_len, graph)
+    if len(op.operands) == 2:
+        right = _linear_kv_form(op.operands[1], kv_len, graph)
+    elif len(op.operands) == 1:
+        rhs_scalar = scalar_operand(op, 1)
+        right = (
+            (0, None, 0, rhs_scalar)
+            if isinstance(rhs_scalar, int) and not isinstance(rhs_scalar, bool)
+            else None
+        )
+    else:
+        right = None
+    if left is None or right is None:
+        return None
+    kv_c = left[0] - right[0]
+    if kv_c not in {-1, 0, 1} or (left[1] is not None and right[1] is not None and left[1] != right[1]):
+        return None
+    v_c = left[2] - right[2]
+    if v_c not in {-1, 0, 1}:
+        return None
+    v_id = None if v_c == 0 else (left[1] or right[1])
+    diff_c = left[3] - right[3]
+    if kv_c == 0:
+        if v_c != 0:
+            return None
+        ok = (
+            (cmp_kind == "le" and diff_c <= 0)
+            or (cmp_kind == "lt" and diff_c < 0)
+            or (cmp_kind == "ge" and diff_c >= 0)
+            or (cmp_kind == "gt" and diff_c > 0)
+        )
+        return (None, None) if ok else None
+    if kv_c == -1:
+        v_c = -v_c
+        diff_c = -diff_c
+        cmp_kind = {"le": "ge", "lt": "gt", "ge": "le", "gt": "lt"}[cmp_kind]
+    if cmp_kind in {"lt", "le"}:
+        stop = -diff_c + (1 if cmp_kind == "le" else 0)
+        if v_c == 0 and stop >= kv_len:
+            return (None, None)
+        if v_c == -1 and v_id is not None:
+            return ((v_id, stop), None)
+        return None
+    start = -diff_c + (1 if cmp_kind == "gt" else 0)
+    if v_c == 0 and start <= 0:
+        return (None, None)
+    if v_c == -1 and v_id is not None:
+        return (None, (v_id, start))
+    return None
+
+
+def _infer_exact_decode_mask(
+    mask_value_id: str | None, kv_len: int, graph: ComputeGraph
+) -> tuple[str, int, int] | None:
+    """``(valid_length_id, offset, window)`` when ``mask_value_id`` is an exact
+    1-token causal (or sliding-window causal) ``where(cond, 0, -inf)`` mask
+    whose tensor need not be materialized."""
+    if mask_value_id is None or kv_len <= 1:
+        return None
+    cur = mask_value_id
+    seen: set[str] = set()
+    while cur not in seen:
+        seen.add(cur)
+        op = producer_of(cur, graph)
+        if op is None:
+            return None
+        if matches_target(op, "aten.where.self") and len(op.operands) == 3:
+            where_val = graph.values.get(cur)
+            if where_val is None or where_val.shape is None or where_val.shape[-1] < kv_len:
+                return None
+            true_val = _scalar_const_number(op.operands[1], graph)
+            false_val = _scalar_const_number(op.operands[2], graph)
+            if (
+                isinstance(true_val, bool)
+                or isinstance(false_val, bool)
+                or true_val != 0.0
+                or not isinstance(false_val, (int, float))
+                or false_val > -1e4
+            ):
+                return None
+            bounds = _exact_decode_cond_bounds(op.operands[0], where_val.shape[-1], graph)
+            if bounds is None or bounds[0] is None:
+                return None
+            upper, lower = bounds
+            if lower is not None:
+                if lower[0] != upper[0] or upper[1] - lower[1] <= 0:
+                    return None
+                return (upper[0], upper[1], upper[1] - lower[1])
+            return (upper[0], upper[1], 0)
+        if matches_target(op, "aten.constant_pad_nd.default") and op.operands:
+            pad = (op.attributes.get("fx_args") or ((), ()))[1]
+            if isinstance(pad, (list, tuple)) and all(p == 0 for p in pad[0::2]):
+                cur = op.operands[0]
+                continue
+            return None
+        if matches_target(op, "aten.slice.Tensor"):
+            args = op.attributes.get("fx_args", ())
+            start = args[2] if len(args) > 2 else 0
+            step = args[4] if len(args) > 4 else 1
+            if start not in (None, 0) or step not in (None, 1):
+                return None
+        prog = op.tensor_program
+        if (
+            isinstance(prog, TensorProgram)
+            and (prog.family in {"view", "copy"} or matches_target(op, "prims.convert_element_type.default"))
+            and len(op.operands) == 1
+        ):
+            cur = op.operands[0]
+            continue
+        return None
+    return None
 
 
 def _infer_mask_valid_length(

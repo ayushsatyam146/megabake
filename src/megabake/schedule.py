@@ -1636,6 +1636,7 @@ def _level_order(
         level[region_id] = 1 + max(
             (level[producer] for producer in prerequisites[region_id]), default=-1
         )
+    sink_state_writes: set[str] = set()
     if selected_by_region is not None and level:
         # In-place state writes nothing depends on (StaticCache's per-layer
         # ``copy_`` of cumulative_length) would otherwise land at
@@ -1653,7 +1654,17 @@ def _level_order(
                 and selected.program.family == "elementwise"
             ):
                 level[region_id] = max(level[region_id], max_level)
-    leveled = tuple(sorted(order, key=lambda region_id: (level[region_id], position[region_id])))
+                sink_state_writes.add(region_id)
+    leveled = tuple(
+        sorted(
+            order,
+            key=lambda region_id: (
+                level[region_id],
+                region_id in sink_state_writes,
+                position[region_id],
+            ),
+        )
+    )
     barrier_after = tuple(
         index + 1 < len(leveled) and level[leveled[index]] != level[leveled[index + 1]]
         for index in range(len(leveled))

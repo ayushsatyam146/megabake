@@ -370,12 +370,18 @@ def _fork(
             state.hoisted_nodes = hoisted.hoisted_nodes
             derive = _cached_derivation(hoisted, real_inputs)
     mutated = set(mutated_placeholder_positions(graph))
+    buffer_ptrs = {buf.data_ptr() for buf in state.module.buffers()}
+    buffer_positions = {
+        index
+        for index, value in enumerate(inputs)
+        if isinstance(value, torch.Tensor) and value.data_ptr() in buffer_ptrs
+    } - mutated
     state.example_inputs = tuple(inputs)
     state.post_grad_graph = copy_post_grad(graph)
     state.post_grad_sha256 = post_grad_sha256(graph)
     state.parameter_positions = tuple(sorted(parameter_positions))
     state.mutated_input_idxs = tuple(sorted(mutated))
-    state.static_input_idxs = tuple(sorted(parameter_positions | mutated))
+    state.static_input_idxs = tuple(sorted(parameter_positions | buffer_positions | mutated))
     # The capture call runs one variant; its writes into mutated inputs (a
     # KV cache, its counters) are undone after it (compile_same_post_grad).
     from torch._subclasses.fake_tensor import unset_fake_temporarily
@@ -769,6 +775,81 @@ def _first_output(outputs: Any) -> torch.Tensor:
     return next(leaf for leaf in leaves if isinstance(leaf, torch.Tensor))
 
 
+# A MegaBake token that differs from the BF16 reference's is accepted only when
+# its FP32 logit is within this many times the row's own BF16 noise (RMS of
+# BF16 minus FP32 logits) of the FP32 maximum: a near-tie that BF16 rounding
+# alone can flip. The difference of two logits, each with that noise, has a
+# deviation of about sqrt(2) RMS, so 4 RMS is ~2.8 deviations.
+ARGMAX_TIE_NOISE = 4.0
+
+
+def _argmax_logits(graph: torch.fx.GraphModule, args: Sequence[Any], *, golden: bool) -> torch.Tensor | None:
+    """The input of the graph's last ``aten.argmax`` over the last dimension,
+    evaluated in BF16 (``golden=False``) or FP32; None without one."""
+    captured: list[torch.Tensor] = []
+    base = _GoldenFP32 if golden else torch.fx.Interpreter
+
+    class Recorder(base):  # type: ignore[misc, valid-type]
+        def call_function(self, target, args, kwargs):
+            result = super().call_function(target, args, kwargs)
+            if target is torch.ops.aten.argmax.default:
+                values = args[0]
+                dim = args[1] if len(args) > 1 else kwargs.get("dim")
+                if dim is not None and dim in (-1, values.dim() - 1):
+                    captured.append(values)
+            return result
+
+    Recorder(graph).run(*args)
+    return captured[-1] if captured else None
+
+
+def argmax_near_ties(
+    tokens: torch.Tensor,
+    reference: torch.Tensor,
+    logits_bf16: torch.Tensor,
+    logits_fp32: torch.Tensor,
+    *,
+    noise_multiple: float = ARGMAX_TIE_NOISE,
+) -> dict[str, Any]:
+    """Accept ``tokens`` that differ from the BF16 ``reference`` only on rows
+    where the chosen token is a near-tie in FP32, and on at most a quarter of
+    the rows (rows where it is FP32's own argmax do not count); raise
+    ApplesToApplesError otherwise. Returns what was accepted."""
+    vocab = logits_fp32.shape[-1]
+    fp32 = logits_fp32.float().reshape(-1, vocab)
+    bf16 = logits_bf16.float().reshape(-1, vocab)
+    chosen = tokens.reshape(-1).long()
+    expected = reference.reshape(-1).long()
+    if chosen.numel() != fp32.shape[0] or expected.numel() != fp32.shape[0]:
+        raise ApplesToApplesError("MegaBake's argmax differs from the BF16 reference's")
+    rows = (chosen != expected).nonzero().flatten().tolist()
+    noise = (bf16 - fp32).pow(2).mean(dim=-1).sqrt()
+    detail = []
+    for row in rows:
+        gap = (fp32[row].max() - fp32[row, chosen[row]]).item()
+        limit = noise_multiple * noise[row].item()
+        detail.append({
+            "row": row,
+            "reference": int(expected[row]),
+            "megabake": int(chosen[row]),
+            "fp32_gap": gap,
+            "limit": limit,
+        })
+    allowed = max(1, fp32.shape[0] // 4)
+    far = [entry for entry in detail if not entry["fp32_gap"] <= entry["limit"]]
+    # A row where MegaBake picks FP32's own argmax is the BF16 reference's
+    # rounding flip, not MegaBake's: it does not count against the cap.
+    flipped = [entry for entry in detail if entry["fp32_gap"] > 0.0]
+    if far or len(flipped) > allowed:
+        raise ApplesToApplesError(
+            "MegaBake's argmax differs from the BF16 reference's"
+            + (f" beyond a near-tie on rows {[e['row'] for e in far]}" if far else "")
+            + (f" on {len(flipped)} rows (at most {allowed})" if len(flipped) > allowed else "")
+            + f": {detail[:8]}"
+        )
+    return {"rows": len(rows), "of": fp32.shape[0], "detail": detail}
+
+
 def numeric_gate(
     same: SamePostGrad,
     kv_layers: Sequence[tuple[torch.Tensor, torch.Tensor]],
@@ -788,7 +869,9 @@ def numeric_gate(
     2. MegaBake's teacher-forced region check passed for its plan;
     3. against FP32, MegaBake's logits and written KV rows within
        ``max(golden_floor, 2 * eager_vs_fp32)`` (the BF16 reference's own
-       distance), with Inductor's distance reported.
+       distance), with Inductor's distance reported; with ``argmax``, the
+       tokens equal the BF16 reference's except near-ties
+       (``argmax_near_ties``).
 
     ``kv_layers`` are each layer's (K, V) cache tensors among the inputs;
     ``integer_state`` pairs integer inputs with the value each must hold
@@ -905,7 +988,16 @@ def numeric_gate(
                     f"MegaBake's logits are {report['megabake_vs_fp32']:.4f} from FP32 (limit {limit:.4f})"
                 )
         elif not torch.equal(outputs["megabake"], outputs["eager"]):
-            raise ApplesToApplesError("MegaBake's argmax differs from the BF16 reference's")
+            # BF16 rounding flips near-tied tokens: accept those (measured
+            # against the logits behind the argmax), nothing else.
+            graph = same.post_grad_graph
+            logits_bf16 = _argmax_logits(graph, clone(), golden=False)
+            logits_fp32 = _argmax_logits(graph, clone(torch.float32), golden=True)
+            if logits_bf16 is None or logits_fp32 is None:
+                raise ApplesToApplesError("MegaBake's argmax differs from the BF16 reference's")
+            report["argmax_near_ties"] = argmax_near_ties(
+                outputs["megabake"], outputs["eager"], logits_bf16, logits_fp32
+            )
         if positions:
             limit = max(golden_floor, 2.0 * report["eager_kv_vs_fp32"])
             if not report["megabake_kv_vs_fp32"] <= limit:
@@ -917,6 +1009,7 @@ def numeric_gate(
 
 __all__ = [
     "numeric_gate",
+    "argmax_near_ties",
     "ApplesToApplesError",
     "SamePostGrad",
     "VARIANTS",

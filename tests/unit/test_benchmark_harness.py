@@ -139,3 +139,36 @@ def test_gate_rejects_unexpected_eager_ops_and_allows_flex_block_sort():
     assert report["inductor_fallback_ops"] == 1
     with pytest.raises(ApplesToApplesError, match="aten.sort"):
         verify_apples_to_apples(graph, Compiled(sort), None, "sdpa")
+
+
+def test_argmax_near_ties_accepts_rounding_flips_only():
+    from megabake.benchmark_harness import argmax_near_ties
+
+    torch.manual_seed(0)
+    fp32 = torch.randn(8, 1, 64)
+    fp32[:, :, 3] = 10.0
+    fp32[:, :, 5] = 10.0 - 0.1  # row-wise runner-up 0.1 below the top
+    bf16 = fp32 + 0.05 * torch.randn_like(fp32)  # RMS noise ~0.05: limit ~0.2
+    reference = fp32.argmax(-1)
+    assert argmax_near_ties(reference, reference, bf16, fp32)["rows"] == 0
+    # One row picks the runner-up: within 4x the noise of the FP32 top.
+    flipped = reference.clone()
+    flipped[2] = 5
+    report = argmax_near_ties(flipped, reference, bf16, fp32)
+    assert report["rows"] == 1 and report["detail"][0]["row"] == 2
+    # A token far below the top is a real error.
+    wrong = reference.clone()
+    wrong[2] = 7
+    with pytest.raises(ApplesToApplesError, match="beyond a near-tie"):
+        argmax_near_ties(wrong, reference, bf16, fp32)
+    # Near-ties on more than a quarter of the rows are not rounding.
+    many = reference.clone()
+    many[:3] = 5
+    with pytest.raises(ApplesToApplesError, match="at most 2"):
+        argmax_near_ties(many, reference, bf16, fp32)
+    # Rows where the BF16 reference flipped and MegaBake kept FP32's argmax
+    # do not count against the cap.
+    drifted = reference.clone()
+    drifted[:3] = 5
+    report = argmax_near_ties(reference, drifted, bf16, fp32)
+    assert report["rows"] == 3 and all(e["fp32_gap"] == 0.0 for e in report["detail"])

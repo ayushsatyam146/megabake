@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import textwrap
 from collections.abc import Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -399,12 +400,13 @@ def run(
                 scratch[block, warp] = warp_partial
             cute.arch.sync_threads()
             accumulator = {accumulator_type}({accumulator.code})
-            for warp_index in cutlass.range(warps):
+            for warp_index in cutlass.range_constexpr(warps):
                 {merge_partial}
             value = {post.code}
             if thread == 0:
                 output[{output_coordinates}] = value
-            cute.arch.sync_threads()
+            if tile + workers < cute.size(work_iterator):
+                cute.arch.sync_threads()
 """
     output_count = 1
     for size in program.store.shape:
@@ -421,6 +423,170 @@ def run(
 # Key bits below an argmax value: 0xFFFFFFFF - index, so the lower index of
 # two equal values has the larger key.
 _ARGMAX_INDEX_MASK = 0xFFFFFFFF
+
+
+def _try_vectorized_argmax(
+    program: TensorProgram,
+    compared: ScalarExpression,
+    threads: int,
+    chunk_size: int,
+    output_domains: Sequence[Any],
+    reduction_domain: Any,
+    axis_coordinates: Mapping[str, str],
+    reduction_coordinate: str,
+    load_indices: Mapping[str, int],
+) -> tuple[int, str, str] | None:
+    """128-bit vectorized, 4-way unrolled inner loop for contiguous argmax."""
+    if _contains_axis_index(compared):
+        return None
+    used_loads = _referenced_load_ids(compared)
+    output_axis_set = {domain.axis for domain in output_domains}
+    domain_sizes = {domain.axis: domain.size for domain in program.iteration_domains}
+    reduce_axis = reduction_domain.axis
+    width = reduction_domain.size
+
+    scalar_loads: list[IndexedLoad] = []
+    vector_groups: list[IndexedLoad] = []
+    group_by_key: dict[tuple[Any, ...], int] = {}
+    load_to_group: dict[str, int] = {}
+
+    for load in program.loads:
+        if load.id not in used_loads:
+            continue
+        if all(
+            isinstance(axis, int) or (isinstance(axis, str) and axis in output_axis_set)
+            for axis in load.axes
+        ):
+            scalar_loads.append(load)
+            continue
+        if (
+            load.dtype not in {"torch.bfloat16", "torch.float16", "torch.float32"}
+            or not load.axes
+            or load.axes[-1] != reduce_axis
+            or load.strides[-1] != 1
+            or load.source_shape is None
+            or len(load.source_shape) != len(load.axes)
+            or load.source_shape[-1] != width
+        ):
+            return None
+        vec_candidate = 8 if load.dtype in {"torch.bfloat16", "torch.float16"} else 4
+        for axis, size, stride in zip(
+            load.axes[:-1], load.source_shape[:-1], load.strides[:-1], strict=True
+        ):
+            if stride < 0:
+                return None
+            if isinstance(axis, int):
+                if not 0 <= axis < size or (axis * stride) % vec_candidate != 0:
+                    return None
+            elif isinstance(axis, str) and axis in output_axis_set:
+                if domain_sizes[axis] != size or (size > 1 and stride % vec_candidate != 0):
+                    return None
+            else:
+                return None
+        key = (load.value_id, tuple(load.axes[:-1]), tuple(load.strides), load.dtype)
+        if key not in group_by_key:
+            group_by_key[key] = len(vector_groups)
+            vector_groups.append(load)
+        load_to_group[load.id] = group_by_key[key]
+
+    if not vector_groups or len({ld.dtype for ld in vector_groups}) != 1:
+        return None
+    vec = 8 if vector_groups[0].dtype in {"torch.bfloat16", "torch.float16"} else 4
+    if width < vec or width % vec != 0 or chunk_size % vec != 0:
+        return None
+
+    pad = "                "
+    lines: list[str] = []
+    scalar_hoisted: dict[str, str] = {}
+    for idx, load in enumerate(scalar_loads):
+        name = f"_amax_scalar_{idx}"
+        access = _load_access(load, load_indices[load.id], program.loads, axis_coordinates).code
+        lines.append(f"{pad}{name} = {access}\n")
+        scalar_hoisted[load.id] = name
+
+    for g, load in enumerate(vector_groups):
+        terms: list[str] = []
+        for axis, stride in zip(load.axes[:-1], load.strides[:-1], strict=True):
+            if stride == 0:
+                continue
+            if isinstance(axis, int):
+                if axis != 0:
+                    terms.append(f"cutlass.Int64({axis * stride})")
+            else:
+                terms.append(f"cutlass.Int64({axis_coordinates[axis]}) * {stride}")
+        row_off = " + ".join(terms) if terms else "cutlass.Int64(0)"
+        lines.append(f"{pad}_amax_row_off_{g} = {row_off}\n")
+
+    hoisted = {
+        **scalar_hoisted,
+        **{lid: f"_amax_val_{load_to_group[lid]}" for lid in used_loads if lid in load_to_group},
+    }
+    token = _HOISTED_LOADS.set(hoisted)
+    try:
+        vec_value = _cast_expression(
+            _emit_expression(
+                compared,
+                load_indices,
+                {**axis_coordinates, reduction_coordinate: "reduction_index"},
+                program.loads,
+            ),
+            "torch.float32",
+        )
+    finally:
+        _HOISTED_LOADS.reset(token)
+
+    stride_elems = threads * vec
+    vec_steps = max(1, -(-chunk_size // stride_elems))
+    unroll_vecs = min(4, vec_steps)
+    outer_step = stride_elems * unroll_vecs
+    outer_trips = -(-chunk_size // outer_step)
+    outer_unroll = ", unroll_full=True" if outer_trips <= 4 else ""
+    elem_t = _cutlass_type(vector_groups[0].dtype)
+    last_vec_start = width - vec
+    mask = _ARGMAX_INDEX_MASK
+
+    lines.append(f"{pad}for _base_step in cutlass.range(0, {chunk_size}, {outer_step}{outer_unroll}):\n")
+    bpad = pad + "    "
+    for u in range(unroll_vecs):
+        lines.append(f"{bpad}_idx_{u} = start + _base_step + {u * stride_elems} + thread * {vec}\n")
+        lines.append(f"{bpad}_clamped_{u} = _idx_{u}\n")
+        lines.append(f"{bpad}if _clamped_{u} > {last_vec_start}:\n")
+        lines.append(f"{bpad}    _clamped_{u} = cutlass.Int32({last_vec_start})\n")
+        for g, load in enumerate(vector_groups):
+            b_idx = load_indices[load.id]
+            lines.append(
+                f"{bpad}_amax_vec_{g}_{u} = cute.make_tensor("
+                f"cute.make_ptr({elem_t}, (tensor_bindings[{b_idx}].iterator + (_amax_row_off_{g} + cutlass.Int64(_clamped_{u}))).toint(), "
+                f"cute.AddressSpace.gmem, assumed_align=16), cute.make_layout({vec})).load()\n"
+            )
+    for u in range(unroll_vecs):
+        lines.append(f"{bpad}if _idx_{u} < stop:\n")
+        lines.append(f"{bpad}    for _v in cutlass.range_constexpr({vec}):\n")
+        lines.append(f"{bpad}        reduction_index = _idx_{u} + _v\n")
+        lines.append(f"{bpad}        {reduction_coordinate} = reduction_index\n")
+        for g in range(len(vector_groups)):
+            lines.append(f"{bpad}        _amax_val_{g} = _amax_vec_{g}_{u}[_v]\n")
+        lines.append(f"{bpad}        bits = f32_to_bits({vec_value.code})\n")
+        lines.append(f"{bpad}        if (bits & cutlass.Int32(0x7FFFFFFF)) > cutlass.Int32(0x7F800000):\n")
+        lines.append(f"{bpad}            bits = cutlass.Int32(0x7FC00000)\n")
+        lines.append(f"{bpad}        if bits == cutlass.Int32({-(2**31)}):\n")
+        lines.append(f"{bpad}            bits = cutlass.Int32(0)\n")
+        lines.append(f"{bpad}        if bits < cutlass.Int32(0):\n")
+        lines.append(f"{bpad}            bits = bits ^ cutlass.Int32(0x7FFFFFFF)\n")
+        lines.append(
+            f"{bpad}        key = (cutlass.Int64(bits) << 32) | (cutlass.Int64({mask}) - cutlass.Int64(reduction_index))\n"
+        )
+        lines.append(f"{bpad}        if key > best:\n")
+        lines.append(f"{bpad}            best = key\n")
+
+    vec_bindings = sorted({load_indices[load.id] for load in vector_groups})
+    ptr_ors = " | ".join(f"tensor_bindings[{b}].iterator.toint()" for b in vec_bindings)
+    align_init = (
+        "    _misaligned = cute.arch.make_warp_uniform(\n"
+        f"        (({ptr_ors}) & cutlass.Int64(15)).to(cutlass.Int32)\n"
+        "    )\n"
+    )
+    return vec, align_init, "".join(lines)
 
 
 def _emit_argmax_reduction_body(
@@ -467,10 +633,42 @@ def _emit_argmax_reduction_body(
     output_count = 1
     for size in program.store.shape:
         output_count *= size
+    probe_vec = _try_vectorized_argmax(
+        program,
+        compared,
+        threads,
+        reduction_domain.size,
+        output_domains,
+        reduction_domain,
+        axis_coordinates,
+        reduction_coordinate,
+        load_indices,
+    )
+    vec_width = probe_vec[0] if probe_vec is not None else 1
+    min_split_elems = max(256, threads * vec_width)
     splits = 1
     if workers is not None and reduction_domain.size >= 4096 and output_count < workers:
-        splits = min(workers // output_count, -(-reduction_domain.size // 256))
-    chunk_size = -(-reduction_domain.size // splits)
+        splits = min(workers // output_count, -(-reduction_domain.size // min_split_elems))
+    if splits > 1 and vec_width > 1:
+        chunk_size = -(-reduction_domain.size // (splits * vec_width)) * vec_width
+        splits = -(-reduction_domain.size // chunk_size)
+    else:
+        chunk_size = -(-reduction_domain.size // splits)
+    vec_argmax = (
+        _try_vectorized_argmax(
+            program,
+            compared,
+            threads,
+            chunk_size,
+            output_domains,
+            reduction_domain,
+            axis_coordinates,
+            reduction_coordinate,
+            load_indices,
+        )
+        if vec_width > 1
+        else None
+    )
     # The coordinates peel a copy: the split body still indexes its row's
     # partial slots and arrival counter by ``output_index`` afterwards.
     coordinate_lines = "            output_rest = output_index\n" + _coordinate_lines(
@@ -482,6 +680,33 @@ def _emit_argmax_reduction_body(
     mask = _ARGMAX_INDEX_MASK
     if splits > 1:
         unroll = ", unroll_full=True" if -(-chunk_size // threads) <= _UNROLL_ITERATIONS else ""
+        scalar_split_loop = (
+            f"            for step_idx in cutlass.range(thread, {chunk_size}, {threads}{unroll}):\n"
+            "                reduction_index = start + step_idx\n"
+            "                if reduction_index < stop:\n"
+            f"                    {reduction_coordinate} = reduction_index\n"
+            f"                    bits = f32_to_bits({value.code})\n"
+            "                    if (bits & cutlass.Int32(0x7FFFFFFF)) > cutlass.Int32(0x7F800000):\n"
+            "                        bits = cutlass.Int32(0x7FC00000)\n"
+            f"                    if bits == cutlass.Int32({-(2**31)}):\n"
+            "                        bits = cutlass.Int32(0)\n"
+            "                    if bits < cutlass.Int32(0):\n"
+            "                        bits = bits ^ cutlass.Int32(0x7FFFFFFF)\n"
+            f"                    key = (cutlass.Int64(bits) << 32) | (cutlass.Int64({mask}) - cutlass.Int64(reduction_index))\n"
+            "                    if key > best:\n"
+            "                        best = key\n"
+        )
+        if vec_argmax is not None:
+            _, align_init, vec_loop = vec_argmax
+            split_reduce_loop = (
+                "            if _misaligned == 0:\n"
+                f"{vec_loop}"
+                "            else:\n"
+                f"{textwrap.indent(scalar_split_loop, '    ')}"
+            )
+        else:
+            align_init = ""
+            split_reduce_loop = scalar_split_loop
         source = f"""import cutlass
 import cutlass.cute as cute
 from megabake.runtime import bits_to_f32, f32_to_bits
@@ -502,7 +727,7 @@ def run(
     lane = thread % 32
     output = tensor_bindings[{len(input_value_ids)}]
     output_count = cute.size(output)
-    for tile in cutlass.range(block, cute.size(work_iterator), workers):
+{align_init}    for tile in cutlass.range(block, cute.size(work_iterator), workers):
         item = cutlass.Int32(work_iterator[tile])
         output_index = item // {splits}
         split = item % {splits}
@@ -512,20 +737,7 @@ def run(
             if stop > {reduction_domain.size}:
                 stop = cutlass.Int32({reduction_domain.size})
             best = cutlass.Int64({-(2**63)})
-            for step_idx in cutlass.range(thread, {chunk_size}, {threads}{unroll}):
-                reduction_index = start + step_idx
-                if reduction_index < stop:
-                    {reduction_coordinate} = reduction_index
-                    bits = f32_to_bits({value.code})
-                    if (bits & cutlass.Int32(0x7FFFFFFF)) > cutlass.Int32(0x7F800000):
-                        bits = cutlass.Int32(0x7FC00000)
-                    if bits == cutlass.Int32({-(2**31)}):
-                        bits = cutlass.Int32(0)
-                    if bits < cutlass.Int32(0):
-                        bits = bits ^ cutlass.Int32(0x7FFFFFFF)
-                    key = (cutlass.Int64(bits) << 32) | (cutlass.Int64({mask}) - cutlass.Int64(reduction_index))
-                    if key > best:
-                        best = key
+{split_reduce_loop}
             best = cute.arch.warp_reduction_max(best)
             if lane == 0:
                 scratch[block, warp] = best
@@ -583,7 +795,8 @@ def run(
                         sem="relaxed",
                         scope="gpu",
                     )
-            cute.arch.sync_threads()
+            if tile + workers < cute.size(work_iterator):
+                cute.arch.sync_threads()
 """
         return GeneratedReductionBody(
             source=source,
@@ -595,6 +808,33 @@ def run(
             phase_floats=output_count * splits * 2,
             phase_counters=output_count,
         )
+    scalar_single_loop = (
+        f"            for reduction_index in {_strided_range('thread', reduction_domain.size, threads)}:\n"
+        f"                {reduction_coordinate} = reduction_index\n"
+        f"                bits = f32_to_bits({value.code})\n"
+        "                if (bits & cutlass.Int32(0x7FFFFFFF)) > cutlass.Int32(0x7F800000):\n"
+        "                    bits = cutlass.Int32(0x7FC00000)\n"
+        f"                if bits == cutlass.Int32({-(2**31)}):\n"
+        "                    bits = cutlass.Int32(0)\n"
+        "                if bits < cutlass.Int32(0):\n"
+        "                    bits = bits ^ cutlass.Int32(0x7FFFFFFF)\n"
+        f"                key = (cutlass.Int64(bits) << 32) | (cutlass.Int64({mask}) - cutlass.Int64(reduction_index))\n"
+        "                if key > best:\n"
+        "                    best = key\n"
+    )
+    if vec_argmax is not None:
+        _, align_init, vec_loop = vec_argmax
+        single_reduce_loop = (
+            f"            start = cutlass.Int32(0)\n"
+            f"            stop = cutlass.Int32({reduction_domain.size})\n"
+            "            if _misaligned == 0:\n"
+            f"{vec_loop}"
+            "            else:\n"
+            f"{textwrap.indent(scalar_single_loop, '    ')}"
+        )
+    else:
+        align_init = ""
+        single_reduce_loop = scalar_single_loop
     source = f"""import cutlass
 import cutlass.cute as cute
 from megabake.runtime import f32_to_bits
@@ -614,22 +854,11 @@ def run(
     lane = thread % 32
     output = tensor_bindings[{len(input_value_ids)}]
     output_count = cute.size(output)
-    for tile in cutlass.range(block, cute.size(work_iterator), workers):
+{align_init}    for tile in cutlass.range(block, cute.size(work_iterator), workers):
         output_index = work_iterator[tile]
         if output_index < output_count:
 {coordinate_lines}            best = cutlass.Int64({-(2**63)})
-            for reduction_index in {_strided_range("thread", reduction_domain.size, threads)}:
-                {reduction_coordinate} = reduction_index
-                bits = f32_to_bits({value.code})
-                if (bits & cutlass.Int32(0x7FFFFFFF)) > cutlass.Int32(0x7F800000):
-                    bits = cutlass.Int32(0x7FC00000)
-                if bits == cutlass.Int32({-(2**31)}):
-                    bits = cutlass.Int32(0)
-                if bits < cutlass.Int32(0):
-                    bits = bits ^ cutlass.Int32(0x7FFFFFFF)
-                key = (cutlass.Int64(bits) << 32) | (cutlass.Int64({mask}) - cutlass.Int64(reduction_index))
-                if key > best:
-                    best = key
+{single_reduce_loop}
             best = cute.arch.warp_reduction_max(best)
             if lane == 0:
                 scratch[block, warp] = best
@@ -641,7 +870,8 @@ def run(
                     if partial > best:
                         best = partial
                 output[{output_coordinates}] = (cutlass.Int64({mask}) - (best & cutlass.Int64({mask}))).to({output_type})
-            cute.arch.sync_threads()
+            if tile + workers < cute.size(work_iterator):
+                cute.arch.sync_threads()
 """
     return GeneratedReductionBody(
         source=source,
@@ -739,6 +969,282 @@ def _row_major_lines(
     return "\n".join(lines) + "\n"
 
 
+def _contains_axis_index(expression: ScalarExpression | None) -> bool:
+    if expression is None or isinstance(expression, (Constant, Load, Accumulator)):
+        return False
+    if isinstance(expression, AxisIndex):
+        return True
+    if isinstance(expression, (Unary, Cast)):
+        return _contains_axis_index(expression.operand)
+    if isinstance(expression, Binary):
+        return _contains_axis_index(expression.lhs) or _contains_axis_index(expression.rhs)
+    if isinstance(expression, Where):
+        return (
+            _contains_axis_index(expression.condition)
+            or _contains_axis_index(expression.true_value)
+            or _contains_axis_index(expression.false_value)
+        )
+    return True
+
+
+def _referenced_load_ids(expression: ScalarExpression | None) -> set[str]:
+    found: set[str] = set()
+    pending = [expression] if expression is not None else []
+    while pending:
+        node = pending.pop()
+        if isinstance(node, Load):
+            found.add(node.load_id)
+        elif isinstance(node, (Unary, Cast)):
+            pending.append(node.operand)
+        elif isinstance(node, Binary):
+            pending.extend((node.lhs, node.rhs))
+        elif isinstance(node, Where):
+            pending.extend((node.condition, node.true_value, node.false_value))
+    return found
+
+
+def _try_vectorized_row_reduction(
+    program: TensorProgram,
+    threads: int,
+    row_domains: Sequence[Any],
+    post_domains: Sequence[Any],
+    axis_coordinates: Mapping[str, str],
+    reduction_domain: Any,
+    load_indices: Mapping[str, int],
+    warp_reduction: str,
+    merge_partial: str,
+) -> tuple[str, str] | None:
+    """128-bit vectorized single-read body for contiguous row reductions."""
+    output_axes = [
+        domain.axis
+        for domain in program.iteration_domains
+        if domain.axis not in program.reduction_axes
+    ]
+    if len(post_domains) != 1 or not output_axes:
+        return None
+    post_domain = post_domains[0]
+    post_axis = post_domain.axis
+    reduce_axis = reduction_domain.axis
+    width = reduction_domain.size
+    store = program.store
+    if (
+        output_axes[-1] != post_axis
+        or post_domain.size != width
+        or store.axes is not None
+        or store.dtype not in {"torch.bfloat16", "torch.float16", "torch.float32"}
+        or len(store.strides) != len(output_axes)
+        or store.strides[-1] != 1
+    ):
+        return None
+    vec = 8 if store.dtype in {"torch.bfloat16", "torch.float16"} else 4
+    if width < vec or width % vec != 0:
+        return None
+    if any(
+        size > 1 and stride % vec != 0
+        for size, stride in zip(store.shape[:-1], store.strides[:-1], strict=True)
+    ):
+        return None
+    if (
+        _contains_axis_index(program.init)
+        or _contains_axis_index(program.combine)
+        or _contains_axis_index(program.post)
+    ):
+        return None
+
+    init_loads = _referenced_load_ids(program.init)
+    combine_loads = _referenced_load_ids(program.combine)
+    post_loads = _referenced_load_ids(program.post)
+    used_loads = init_loads | combine_loads | post_loads
+    row_axis_set = {domain.axis for domain in row_domains}
+    domain_sizes = {domain.axis: domain.size for domain in program.iteration_domains}
+
+    scalar_loads: list[IndexedLoad] = []
+    vector_groups: list[IndexedLoad] = []
+    group_by_key: dict[tuple[Any, ...], int] = {}
+    load_to_group: dict[str, int] = {}
+
+    for load in program.loads:
+        if load.id not in used_loads:
+            continue
+        if all(isinstance(axis, int) or axis in row_axis_set for axis in load.axes):
+            scalar_loads.append(load)
+            continue
+        if load.id in init_loads:
+            return None
+        if (
+            load.dtype not in {"torch.bfloat16", "torch.float16", "torch.float32"}
+            or not load.axes
+            or load.axes[-1] not in {reduce_axis, post_axis}
+            or load.strides[-1] != 1
+            or load.source_shape is None
+            or len(load.source_shape) != len(load.axes)
+            or load.source_shape[-1] != width
+        ):
+            return None
+        for axis, size, stride in zip(
+            load.axes[:-1], load.source_shape[:-1], load.strides[:-1], strict=True
+        ):
+            if stride < 0:
+                return None
+            if isinstance(axis, int):
+                if not 0 <= axis < size or (axis * stride) % vec != 0:
+                    return None
+            elif isinstance(axis, str) and axis in row_axis_set:
+                if domain_sizes[axis] != size or (size > 1 and stride % vec != 0):
+                    return None
+            else:
+                return None
+        key = (load.value_id, tuple(load.axes[:-1]), tuple(load.strides), load.dtype)
+        if key not in group_by_key:
+            group_by_key[key] = len(vector_groups)
+            vector_groups.append(load)
+        load_to_group[load.id] = group_by_key[key]
+
+    vectors = width // vec
+    vec_steps = -(-vectors // threads)
+    if not vector_groups or vec_steps * len(vector_groups) > 12:
+        return None
+
+    pad = "                "
+    lines: list[str] = []
+    scalar_hoisted: dict[str, str] = {}
+    for idx, load in enumerate(scalar_loads):
+        name = f"_row_scalar_{idx}"
+        access = _load_access(load, load_indices[load.id], program.loads, axis_coordinates).code
+        lines.append(f"{pad}{name} = {access}\n")
+        scalar_hoisted[load.id] = name
+
+    def row_offset_expr(axes: Sequence[Any], strides: Sequence[int]) -> str:
+        terms: list[str] = []
+        for axis, stride in zip(axes, strides, strict=True):
+            if stride == 0:
+                continue
+            if isinstance(axis, int):
+                if axis != 0:
+                    terms.append(f"cutlass.Int64({axis * stride})")
+            else:
+                terms.append(f"cutlass.Int64({axis_coordinates[axis]}) * {stride}")
+        return " + ".join(terms) if terms else "cutlass.Int64(0)"
+
+    for g, load in enumerate(vector_groups):
+        lines.append(f"{pad}_g{g}_row_off = {row_offset_expr(load.axes[:-1], load.strides[:-1])}\n")
+    lines.append(
+        f"{pad}_out_row_off = {row_offset_expr(output_axes[:-1], store.strides[:-1])}\n"
+    )
+
+    for step in range(vec_steps):
+        partial = (step + 1) * threads > vectors
+        lines.append(f"{pad}_vec_idx_{step} = thread + {step * threads}\n")
+        if partial:
+            lines.append(f"{pad}_clamped_vec_{step} = _vec_idx_{step}\n")
+            lines.append(f"{pad}if _clamped_vec_{step} >= {vectors}:\n")
+            lines.append(f"{pad}    _clamped_vec_{step} = cutlass.Int32({vectors - 1})\n")
+            lines.append(f"{pad}_vec_col_{step} = cutlass.Int64(_clamped_vec_{step}) * {vec}\n")
+        else:
+            lines.append(f"{pad}_vec_col_{step} = cutlass.Int64(_vec_idx_{step}) * {vec}\n")
+        for g, load in enumerate(vector_groups):
+            elem_t = _cutlass_type(load.dtype)
+            align_b = min(16, vec * _dtype_bytes(load.dtype))
+            b_idx = load_indices[load.id]
+            lines.append(
+                f"{pad}_g{g}_vec_{step} = cute.make_tensor("
+                f"cute.make_ptr({elem_t}, (tensor_bindings[{b_idx}].iterator + (_g{g}_row_off + _vec_col_{step})).toint(), "
+                f"cute.AddressSpace.gmem, assumed_align={align_b}), cute.make_layout({vec})).load()\n"
+            )
+
+    token = _HOISTED_LOADS.set(scalar_hoisted)
+    try:
+        vec_init = _emit_expression(program.init, load_indices, axis_coordinates, program.loads)
+    finally:
+        _HOISTED_LOADS.reset(token)
+
+    combine_hoisted = {
+        **scalar_hoisted,
+        **{lid: f"_r_val_{load_to_group[lid]}" for lid in combine_loads if lid in load_to_group},
+    }
+    token = _HOISTED_LOADS.set(combine_hoisted)
+    try:
+        vec_combine = _emit_expression(
+            program.combine,
+            load_indices,
+            {**axis_coordinates, reduce_axis: "_vec_r"},
+            program.loads,
+        )
+    finally:
+        _HOISTED_LOADS.reset(token)
+
+    post_hoisted = {
+        **scalar_hoisted,
+        **{lid: f"_p_val_{load_to_group[lid]}" for lid in post_loads if lid in load_to_group},
+    }
+    token = _HOISTED_LOADS.set(post_hoisted)
+    try:
+        vec_post = _cast_expression(
+            _emit_expression(
+                program.post,
+                load_indices,
+                {**axis_coordinates, post_axis: "_vec_p"},
+                program.loads,
+            ),
+            store.dtype,
+        )
+    finally:
+        _HOISTED_LOADS.reset(token)
+
+    accumulator_type = _cutlass_type(program.accumulator_dtype or "")
+    combine_groups = sorted({load_to_group[lid] for lid in combine_loads if lid in load_to_group})
+    post_groups = sorted({load_to_group[lid] for lid in post_loads if lid in load_to_group})
+    lines.append(f"{pad}accumulator = {accumulator_type}({vec_init.code})\n")
+    for step in range(vec_steps):
+        partial = (step + 1) * threads > vectors
+        spad = pad + ("    " if partial else "")
+        if partial:
+            lines.append(f"{pad}if _vec_idx_{step} < {vectors}:\n")
+        lines.append(f"{spad}for _v in cutlass.range_constexpr({vec}):\n")
+        for g in combine_groups:
+            lines.append(f"{spad}    _r_val_{g} = _g{g}_vec_{step}[_v]\n")
+        lines.append(f"{spad}    accumulator = {vec_combine.code}\n")
+
+    lines.append(f"{pad}warp_partial = {warp_reduction}\n")
+    lines.append(f"{pad}if lane == 0:\n")
+    lines.append(f"{pad}    scratch[block, warp] = warp_partial\n")
+    lines.append(f"{pad}cute.arch.sync_threads()\n")
+    lines.append(f"{pad}accumulator = {accumulator_type}({vec_init.code})\n")
+    lines.append(f"{pad}for warp_index in cutlass.range_constexpr(warps):\n")
+    lines.append(f"{pad}    {merge_partial}\n")
+
+    out_elem_t = _cutlass_type(store.dtype)
+    out_align = min(16, vec * _dtype_bytes(store.dtype))
+    for step in range(vec_steps):
+        partial = (step + 1) * threads > vectors
+        lines.append(
+            f"{pad}_out_vec_{step} = cute.make_rmem_tensor(cute.make_layout({vec}), {out_elem_t})\n"
+        )
+        spad = pad + ("    " if partial else "")
+        if partial:
+            lines.append(f"{pad}if _vec_idx_{step} < {vectors}:\n")
+        lines.append(f"{spad}for _v in cutlass.range_constexpr({vec}):\n")
+        for g in post_groups:
+            lines.append(f"{spad}    _p_val_{g} = _g{g}_vec_{step}[_v]\n")
+        lines.append(f"{spad}    _out_vec_{step}[_v] = {vec_post.code}\n")
+        lines.append(
+            f"{spad}cute.make_tensor("
+            f"cute.make_ptr({out_elem_t}, (output.iterator + (_out_row_off + _vec_col_{step})).toint(), "
+            f"cute.AddressSpace.gmem, assumed_align={out_align}), cute.make_layout({vec})).store(_out_vec_{step}.load())\n"
+        )
+
+    vec_bindings = sorted({load_indices[load.id] for load in vector_groups})
+    ptr_ors = " | ".join(
+        [*(f"tensor_bindings[{b}].iterator.toint()" for b in vec_bindings), "output.iterator.toint()"]
+    )
+    align_init = (
+        "    _misaligned = cute.arch.make_warp_uniform(\n"
+        f"        (({ptr_ors}) & cutlass.Int64(15)).to(cutlass.Int32)\n"
+        "    )\n"
+    )
+    return align_init, "".join(lines)
+
+
 def _emit_row_reduction_body(
     program: TensorProgram,
     threads: int,
@@ -829,6 +1335,43 @@ def _emit_row_reduction_body(
         if reduction_operator == "maximum"
         else "accumulator = accumulator + scratch[block, warp_index]"
     )
+    scalar_body = (
+        f"{early_loads}"
+        f"            accumulator = {accumulator_type}({accumulator.code})\n"
+        f"            for reduction_index in {_strided_range('thread', reduction_domain.size, threads)}:\n"
+        f"                {reduction_coordinate} = reduction_index\n"
+        f"                accumulator = {combine.code}\n"
+        f"            warp_partial = {warp_reduction}\n"
+        "            if lane == 0:\n"
+        "                scratch[block, warp] = warp_partial\n"
+        "            cute.arch.sync_threads()\n"
+        f"            accumulator = {accumulator_type}({accumulator.code})\n"
+        "            for warp_index in cutlass.range_constexpr(warps):\n"
+        f"                {merge_partial}\n"
+        f"{post_loop}"
+    )
+    vectorized = _try_vectorized_row_reduction(
+        program,
+        threads,
+        row_domains,
+        post_domains,
+        axis_coordinates,
+        reduction_domain,
+        load_indices,
+        warp_reduction,
+        merge_partial,
+    )
+    if vectorized is not None:
+        align_init, vec_body = vectorized
+        row_body = (
+            "            if _misaligned == 0:\n"
+            f"{vec_body}"
+            "            else:\n"
+            f"{textwrap.indent(scalar_body, '    ')}"
+        )
+    else:
+        align_init = ""
+        row_body = scalar_body
     source = f"""import cutlass
 import cutlass.cute as cute
 
@@ -849,21 +1392,11 @@ def run(
     lane = thread % 32
     warps = {warps}
     output = tensor_bindings[{len(input_value_ids)}]
-    for tile in cutlass.range(block, cute.size(work_iterator), workers):
+{align_init}    for tile in cutlass.range(block, cute.size(work_iterator), workers):
         row_index = work_iterator[tile]
         if row_index < {row_count}:
-{_row_major_lines(row_domains, axis_coordinates, "row_index", "            ")}{early_loads}            accumulator = {accumulator_type}({accumulator.code})
-            for reduction_index in {_strided_range("thread", reduction_domain.size, threads)}:
-                {reduction_coordinate} = reduction_index
-                accumulator = {combine.code}
-            warp_partial = {warp_reduction}
-            if lane == 0:
-                scratch[block, warp] = warp_partial
-            cute.arch.sync_threads()
-            accumulator = {accumulator_type}({accumulator.code})
-            for warp_index in cutlass.range(warps):
-                {merge_partial}
-{post_loop}            cute.arch.sync_threads()
+{_row_major_lines(row_domains, axis_coordinates, "row_index", "            ")}{row_body}            if tile + workers < cute.size(work_iterator):
+                cute.arch.sync_threads()
 """
     return GeneratedReductionBody(
         source=source,
