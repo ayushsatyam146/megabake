@@ -1,12 +1,13 @@
 """Attribute MegaBake kernel time to phases with global-timer stamps.
 
-Captures the unmodified Hugging Face model as benchmarks/full_model.py does
-(``compile_same_post_grad``: the same post-grad graph, MegaBake only, without
-CUDA graphs), with the timed kernel (MEGABAKE_PHASE_TIMER=1), runs warm calls,
-and reads the stamp block 0 writes after every grid barrier. Decode runs over
-the benchmark's ``StaticCache``; every profiled call starts at ``--context``
-cached tokens (its counters are reset before each), and ``--argmax`` wraps the
-model in the benchmark's ``_ArgmaxWrapper``. Phases between two
+Loads the unmodified Hugging Face model as benchmarks/backend_compare.py
+does and compiles it with plain ``torch.compile(backend=make_backend(...))``
+(without CUDA graphs), with the timed kernel (MEGABAKE_PHASE_TIMER=1), runs
+warm calls, and reads the stamp block 0 writes after every grid barrier.
+Decode runs over the benchmark's ``StaticCache``; every profiled call starts
+at ``--context`` cached tokens (its counters are reset before each), and
+``--argmax`` appends a greedy ``argmax`` inside the compiled graph
+(``_ArgmaxWrapper``). Phases between two
 barriers run concurrently, so each barrier interval's time is split across
 its phases in proportion to their work items; per-category totals are
 therefore approximate, while interval totals are exact.
@@ -41,18 +42,16 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from benchmarks.full_model import (
+from benchmarks.backend_compare import (
     ATTENTIONS,
     PROMPT,
-    _ArgmaxWrapper,
-    _calls_needed,
     _load,
     _probe_cudnn_sdp,
+    calls_needed,
     decode_capacity,
     decode_setup,
 )
-from megabake import compiler
-from megabake.benchmark_harness import compile_same_post_grad
+from megabake import compiler, make_backend
 from megabake.bodies.catalog import is_table_gemm, table_gemm, tuner_for_device
 from megabake.bodies.cuda.sm90.gemm import split_k
 from megabake.runtime import (
@@ -68,19 +67,61 @@ def _unwrap_relative(value: int, reference: int) -> int:
     return ((value - reference + (1 << 31)) & 0xFFFFFFFF) - (1 << 31)
 
 
+class _ArgmaxWrapper(torch.nn.Module):
+    """Append greedy ``argmax(-1)`` inside the compiled graph so output traffic
+    is one ``int64`` token per sequence (matching Hazy's megakernel)."""
+
+    def __init__(self, inner: torch.nn.Module):
+        super().__init__()
+        self.inner = inner
+
+    def forward(self, *args, **kwargs):
+        out = self.inner(*args, **kwargs)
+        logits = out.logits if hasattr(out, "logits") else out
+        return logits.argmax(dim=-1)
+
+
+class CompiledMegaBake:
+    """``target`` under ``torch.compile(backend=make_backend(...))`` with no
+    CUDA graphs, plus the megakernel the backend built on the first call."""
+
+    def __init__(self, target: torch.nn.Module, kwargs: dict, *, hoist_params: bool = True):
+        torch._dynamo.reset()
+        self.backend = make_backend(cache=False, compile_kernel=True, cudagraphs=False)
+        self.module = torch.compile(target, backend=self.backend, fullgraph=True, dynamic=False)
+        previous = os.environ.get("MEGABAKE_HOIST_PARAMS")
+        os.environ["MEGABAKE_HOIST_PARAMS"] = "1" if hoist_params else "0"
+        try:
+            self.module(**kwargs)  # compiles
+        finally:
+            if previous is None:
+                os.environ.pop("MEGABAKE_HOIST_PARAMS", None)
+            else:
+                os.environ["MEGABAKE_HOIST_PARAMS"] = previous
+        forward = self.backend.megabake_last_callable
+        if forward is None or self.backend.megabake_last_compiled is None:
+            raise SystemExit("MegaBake compiled no megakernel")
+        # The compiled forward under the CUDA-graph and hoisting wrappers.
+        inner = getattr(forward, "megabake_eager_callable", forward)
+        self.callable = getattr(inner, "megabake_inner", inner)
+        self.compiled = self.backend.megabake_last_compiled
+        hoisted = getattr(forward, "megabake_hoisted", None)
+        self.hoisted_nodes = getattr(hoisted, "hoisted_nodes", 0) if hoisted is not None else 0
+
+
 class _Runner:
-    """One call of the captured graph with fixed keyword arguments; ``reset``
+    """One call of the compiled module with fixed keyword arguments; ``reset``
     (decode: the StaticCache counters back to the context) runs first."""
 
-    def __init__(self, same, kwargs: dict, reset=None):
-        self.same = same
+    def __init__(self, module, kwargs: dict, reset=None):
+        self.module = module
         self.kwargs = kwargs
         self.reset = reset
 
     def __call__(self):
         if self.reset is not None:
             self.reset()
-        return self.same(**self.kwargs)
+        return self.module(**self.kwargs)
 
 
 def _category(phase) -> str:
@@ -433,7 +474,10 @@ def main() -> None:
         "--argmax", action="store_true", help="decode: greedy argmax(-1) inside the graph"
     )
     parser.add_argument(
-        "--hoist-params", action="store_true", help="hoist parameter-only work, as the benchmark's flag"
+        "--hoist-params",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="hoist parameter-only work out of the megakernel (on, as in backend_compare.py)",
     )
     parser.add_argument("--tune-model", action="store_true", help="sweep GEMM choices for decode")
     parser.add_argument("--profile-timeout", type=int, default=480)
@@ -456,9 +500,8 @@ def main() -> None:
     )
     args = parser.parse_args()
     if args.capacity is None:
-        # The cache full_model.py times at this context (default samples).
-        benchmark = argparse.Namespace(warmup=5, samples=40)
-        args.capacity = decode_capacity(args.context, _calls_needed(benchmark))
+        # The cache backend_compare.py times at this context (its defaults).
+        args.capacity = decode_capacity(args.context, calls_needed())
     if args.tune_model:
         tuner_for_device().tune_model(args, Path(__file__).resolve())
         return
@@ -492,20 +535,9 @@ def main() -> None:
         kwargs, reset = setup.call_kwargs(0), setup.reset_counters
         reset()
     with torch.no_grad():
-        same = compile_same_post_grad(
-            target,
-            (),
-            kwargs,
-            mode=args.mode,
-            hoist_params=args.hoist_params,
-            cudagraphs=False,
-            variants=("megabake",),
-        )
-        if "megabake" in same.errors:
-            raise SystemExit(f"MegaBake did not compile: {same.errors['megabake']}")
-        callable_ = same.compiled["megabake"]
-        compiled = same.megabake_compiled
-        run = _Runner(same, kwargs, reset)
+        megabake = CompiledMegaBake(target, kwargs, hoist_params=args.hoist_params)
+        callable_, compiled = megabake.callable, megabake.compiled
+        run = _Runner(megabake.module, kwargs, reset)
         run()
         if compiled.generated.launch.launch_policy != "megabake_cooperative_table":
             raise SystemExit("phase timing needs a table launch")
@@ -525,8 +557,7 @@ def main() -> None:
             ),
             "cudnn_sdp_enabled": cudnn_sdp_enabled,
             "hoist_params": args.hoist_params,
-            "hoisted_nodes": same.hoisted_nodes,
-            "post_grad_sha256": same.post_grad_sha256,
+            "hoisted_nodes": megabake.hoisted_nodes,
             **profile(callable_, compiled, run, args.calls),
         }
         resources = getattr(compiled, "resources", None)

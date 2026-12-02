@@ -47,7 +47,7 @@ def _device_details(device_index: int) -> dict:
                 "schedule.py",
             )
         ),
-        repository / "benchmarks/full_model.py",
+        repository / "benchmarks/backend_compare.py",
     )
     digest = hashlib.sha256()
     for path in files:

@@ -8,7 +8,7 @@ import torch
 def _cudnn_sdp_only_when_it_works():
     """SDPA picks cuDNN where it exists; on machines whose cuDNN sublibraries
     fail to load (CUDNN_STATUS_SUBLIBRARY_LOADING_FAILED) it is disabled, as
-    benchmarks/full_model.py's startup probe does, so SDPA takes flash or
+    benchmarks/backend_compare.py's startup probe does, so SDPA takes flash or
     memory-efficient attention."""
     if torch.cuda.is_available():
         from torch.nn.attention import SDPBackend, sdpa_kernel

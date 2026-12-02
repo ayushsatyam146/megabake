@@ -186,10 +186,8 @@ def test_sm100_paired_matvec_fuses_gelu_and_rebinds(dtype, input_rank, monkeypat
 
 @pytest.mark.parametrize("scheduler", ["phase", "region-events"])
 def test_blackwell_complete_mlp_one_kernel_and_private_isolated_state(tmp_path, scheduler):
-    from benchmarks.isolated import _graph_ordered_inputs, _MegaBakeKernel
-    from benchmarks.measure import kernel_trace
-    from benchmarks.workloads import mlp
     from megabake import make_backend
+    from tests.fixtures import _graph_ordered_inputs, _MegaBakeKernel, kernel_trace, mlp
 
     torch.manual_seed(123)
     args = (

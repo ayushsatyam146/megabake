@@ -72,7 +72,7 @@ step "Correctness: 64 greedy tokens against Hugging Face generate"
 mkdir -p "$OUT"
 .venv/bin/python tools/greedy_check.py --model "$MODEL" --tokens 64 --capacity 256 | tee "$OUT/greedy.out"
 
-step "Benchmark: decode, KV capacity 256"
-.venv/bin/python benchmarks/full_model.py --model "$MODEL" --modes decode --out "$OUT/bench"
+step "Benchmark: decode, torch.compile Inductor vs MegaBake"
+.venv/bin/python benchmarks/backend_compare.py --model "$MODEL" --modes decode --out "$OUT/bench/report.json"
 
 step "Done. Results in $OUT"

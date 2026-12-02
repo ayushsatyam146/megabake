@@ -7,6 +7,11 @@ new key and value into with ``index_copy_`` at ``cache_position``, then
 
 from __future__ import annotations
 
+import inspect
+import json
+from collections.abc import Callable
+from pathlib import Path
+
 import torch
 
 
@@ -405,3 +410,122 @@ def StatefulSmolLMArchitecture(
     dtype: torch.dtype = torch.bfloat16,
 ) -> StatefulSmolLM:
     return StatefulSmolLM(SmolLMArchitecture(layers=layers, device=device, dtype=dtype)).eval()
+
+# Standalone MLP kernel helpers for the Blackwell GEMM tests: the plain
+# function, a CUDA kernel trace, and the compiled megakernel with its launch
+# arguments prebuilt.
+
+
+def mlp(source, gate_weight, up_weight, down_weight):
+    return (
+        torch.nn.functional.silu(source @ gate_weight.T) * (source @ up_weight.T)
+    ) @ down_weight.T
+
+
+def kernel_trace(function: Callable[[], object], path: Path) -> dict[str, object]:
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as profiler:
+        function()
+        torch.cuda.synchronize()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    profiler.export_chrome_trace(str(path))
+    trace = json.loads(path.read_text(encoding="utf-8"))
+    kernels = [event for event in trace["traceEvents"] if event.get("cat") == "kernel"]
+    launch_events = [
+        event
+        for event in trace["traceEvents"]
+        if event.get("cat") in {"cuda_runtime", "cuda_driver"}
+        and "LaunchKernel" in event.get("name", "")
+    ]
+    kernel_starts = [float(event["ts"]) for event in kernels]
+    kernel_ends = [float(event["ts"]) + float(event["dur"]) for event in kernels]
+    first_launch = min(
+        (float(event["ts"]) for event in launch_events),
+        default=min(kernel_starts, default=0.0),
+    )
+    last_kernel_end = max(kernel_ends, default=0.0)
+    return {
+        "kernel_names": [event["name"] for event in kernels],
+        "launch_count": len(kernels),
+        "launch_event_count": len(launch_events),
+        "kernel_duration_us": sum(float(event["dur"]) for event in kernels),
+        "kernel_span_us": (max(kernel_ends) - min(kernel_starts) if kernel_starts else 0.0),
+        "first_launch_to_last_kernel_us": last_kernel_end - first_launch,
+        "trace_path": str(path),
+    }
+
+
+def _graph_ordered_inputs(compiled, inputs):
+    """Reorder the caller's arguments to match the AOT-decomposed graph.
+
+    AOT functionalization lifts parameters ahead of runtime inputs, so the
+    graph placeholder order can differ from the original function signature.
+    The placeholder names carry an ``l_`` prefix and a trailing ``_``; strip
+    both and match against the workload's parameter names.
+    """
+    parameters = inspect.signature(mlp).parameters
+    positions = {name: index for index, name in enumerate(parameters)}
+    ordered = []
+    for graph_name in compiled.input_order:
+        name = graph_name.removeprefix("l_").removesuffix("_")
+        if name not in positions:
+            raise ValueError(f"cannot map graph input {graph_name!r} to mlp")
+        ordered.append(inputs[positions[name]])
+    if len(ordered) != len(inputs):
+        raise ValueError("could not map every graph input to an mlp parameter")
+    return tuple(ordered)
+
+
+class _MegaBakeKernel:
+    """The compiled megakernel with every binding fixed ahead of the launch."""
+
+    def __init__(self, kernel, inputs, graph_inputs):
+        from megabake.compiler import _initial_ready, _input_tensors, _RuntimeState
+        from megabake.platform import cuda
+
+        self.kernel = kernel
+        self.executor = kernel.compiled
+        plan = kernel.plan
+        self.state = _RuntimeState.create(
+            plan,
+            kernel.generated,
+            _input_tensors(plan.graph, graph_inputs),
+            ready=_initial_ready(kernel, inputs[0].device),
+            max_active_clusters=kernel.max_active_clusters,
+            work_iterators=kernel.work_iterators,
+        )
+        self.output = self.state.tensor_for_value(plan.graph.outputs[0])
+        self.stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+        if kernel.event_schedule is not None:
+            self.state.ready.zero_()
+            self.stride = 1
+        else:
+            self.state.reset_ready()
+            self.stride = max(
+                max(
+                    (phase.index for phase in plan.phases if phase.barrier is not None),
+                    default=-1,
+                )
+                + 1,
+                1,
+            )
+        torch.cuda.synchronize()
+        self.epoch = 0
+        self.fast_path = hasattr(self.executor, "generate_execution_args") and hasattr(
+            self.executor, "run_compiled_program"
+        )
+
+    def arguments(self):
+        # Each invocation owns a fresh epoch, exactly as the bound callable does.
+        epoch = self.epoch
+        self.epoch += self.stride
+        # Table launches number their calls and stage per-call addresses.
+        return self.state.prepare_launch(self.executor, epoch, torch.cuda.current_stream())
+
+    def packed(self):
+        return self.arguments()
+
+    def launch_fast(self, token):
+        self.state.run_launch(self.executor, token, torch.cuda.current_stream())
+
+    def launch_call(self, token):
+        self.state.run_launch(self.executor, token, torch.cuda.current_stream())

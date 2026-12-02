@@ -3,9 +3,8 @@
 ``cudagraph_tree_runner`` wraps a boxed callable (``fn(list_of_inputs)``) in
 PyTorch's ``cudagraphify_impl`` (``cudagraph_trees``), the replay path
 Inductor uses for ``mode="max-autotune"``. MegaBake's backend wraps its
-megakernel with it, and ``benchmark_harness.compile_same_post_grad`` wraps
-Inductor's and MegaBake's compilations of one post-grad graph with it, so
-both replay through the same code with the same static and mutated inputs.
+megakernel with it, so a MegaBake call replays through the same code as an
+Inductor call compiled with its own CUDA graphs.
 """
 
 from __future__ import annotations

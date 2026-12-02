@@ -40,7 +40,23 @@ Limits: SM90 and bf16 only; static shapes; prefill is slow above ~64 tokens; the
 
 ## Current performance
 
-On a 60-SM H200 MIG slice, bf16 (full table in [docs/roadmap.md](docs/roadmap.md#measured-state-2026-10-21)):
+The benchmark is [benchmarks/backend_compare.py](benchmarks/backend_compare.py). It loads the unmodified Hugging Face model with a `StaticCache` once per arm and compiles it two ways:
+
+- `torch.compile(model, backend="inductor")` with max-autotune, CUDA graphs and PDL.
+- `torch.compile(model, backend="megabake", mode="max-autotune")`.
+
+Both arms get the same Dynamo graph, and neither runs a custom op. In decode, each arm is also checked over 16 steps against the same model run in fp32. It must write every new key and value into the right cache slot, leave the rest of the cache untouched, and stay within 2× of bf16 eager's distance from fp32. Any greedy token that differs from fp32's must be a near-tie. The headline compares each backend's fastest attention implementation (eager, sdpa or flex), because a single attention can overstate the gap.
+
+Llama-3.2-1B decode, batch 1, full H200, bf16 (2026-12-02, [artifacts/backend_compare_2026-12-02](artifacts/backend_compare_2026-12-02/summary.txt); both backends pass the cache check in every cell):
+
+| Cached tokens | Inductor (best) | MegaBake (best) | Speedup |
+|---|---|---|---|
+| 16 | 931 µs (eager) | 954 µs (eager) | 0.98x |
+| 1,024 | 1,178 µs (flex) | 1,096 µs (flex) | 1.07x |
+
+Run to run, Inductor's times move by up to 7%: an earlier run of the same cells gave 1.02x and 1.14x. At 16 cached tokens the two backends tie; at 1,024 MegaBake is 7–14% faster. MegaBake launches 1 kernel per call; Inductor launches 195–259. MegaBake reaches 50–57% of the speed-of-light floor (547 µs at 16 cached tokens). The best Inductor reaches 59% at 16 cached tokens and 47% at 1,024. In the cache check, Inductor's writes land 1.6–3.7× closer to fp32 than bf16 eager's. MegaBake's land between 0.6× and 1.5× eager's distance, inside the 2× limit.
+
+Earlier measurements, on a 60-SM H200 MIG slice with bf16 and the retired harness (full table in [docs/roadmap.md](docs/roadmap.md#measured-state-2026-10-21)):
 
 - **Decode, pipelined calls:** 5–55% faster than a CUDA-graphed Inductor decode on 6 of 8 models; 1.3x slower on Gemma 3 and 2.2x slower on Qwen3.5.
 - **Long-context decode** (2026-10-27, flash-decoding attention): 6–29% faster than before at 4,096 cached keys on the head_dim-64 models. There SmolLM-135M, Qwen2-0.5B and the DeepSeek draft run 1.8–2.1x faster than graphed Inductor; SmolLM-1.7B is still 1.5x slower ([docs/roadmap.md](docs/roadmap.md#done-part-of-step-11-flash-decoding-attention-2026-10-27)).
@@ -52,13 +68,12 @@ Against hand-tuned baselines on a full H100 (external run, Llama-3.2-1B decode),
 Reproduce on an SM90 device:
 
 ```bash
-.venv/bin/python benchmarks/full_model.py --model HuggingFaceTB/SmolLM-135M HuggingFaceTB/SmolLM-1.7B
-.venv/bin/python benchmarks/full_model.py --modes decode --contexts 0 4096               # decode only, two contexts
+.venv/bin/python benchmarks/backend_compare.py                                            # Llama-3.2-1B decode, every attention
+.venv/bin/python benchmarks/backend_compare.py --contexts 16 1024 --attentions flex_attention
+.venv/bin/python benchmarks/backend_compare.py --model HuggingFaceTB/SmolLM-1.7B --modes prefill decode
 MEGABAKE_PHASE_TIMER=1 .venv/bin/python tools/phase_profile.py --mode decode            # time per barrier interval
 .venv/bin/python tools/dump_megakernels.py --checkpoint                                   # correctness check plus generated source
 ```
-
-`benchmarks/run.py --workload mlp|transformer-block` and `benchmarks/isolated.py` measure the smaller fixtures.
 
 ## Current frontend
 

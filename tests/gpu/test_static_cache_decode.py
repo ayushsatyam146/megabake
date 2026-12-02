@@ -48,7 +48,7 @@ def _model(attention: str, capacity: int) -> torch.nn.Module:
 
     if attention == "flex_attention":
         # transformers passes torch's deprecated ``_compile=True`` to
-        # create_block_mask, whose warning breaks fullgraph (benchmarks/full_model.py).
+        # create_block_mask, whose warning breaks fullgraph (benchmarks/backend_compare.py).
         from torch.nn.attention.flex_attention import create_block_mask
         from transformers import masking_utils
 

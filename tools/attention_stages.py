@@ -9,9 +9,10 @@ attention layer of the last call.
     MEGABAKE_ATTENTION_STAMPS=1 .venv/bin/python tools/attention_stages.py \
         --model meta-llama/Llama-3.2-1B --attention sdpa --context 1024
 
-The decode cell is the benchmark's (``full_model.decode_setup``, the
-unmodified Hugging Face model over a StaticCache, captured through
-``compile_same_post_grad``); every profiled call runs at ``--context``.
+The decode cell is the benchmark's (``backend_compare.decode_setup``, the
+unmodified Hugging Face model over a StaticCache, compiled with plain
+``torch.compile`` and MegaBake's backend); every profiled call runs at
+``--context``.
 
 Stage k is the time from stamp k-1 (0 = item start) to stamp k:
 1 stage query/new key (RoPE prologue), 2 scores + max, 3 chunk max,
@@ -38,9 +39,8 @@ import torch  # noqa: E402
 _argv, sys.argv = sys.argv, [*sys.argv, "--cta"]
 import tools.phase_profile as pp  # noqa: E402
 sys.argv = _argv
-from megabake.benchmark_harness import compile_same_post_grad  # noqa: E402
 from megabake.bodies.cuda import attention_common as attention_module  # noqa: E402
-from benchmarks.full_model import ATTENTIONS, _ArgmaxWrapper, _probe_cudnn_sdp, decode_setup  # noqa: E402
+from benchmarks.backend_compare import ATTENTIONS, _probe_cudnn_sdp, decode_setup  # noqa: E402
 
 STAGES = ("stage_qk", "scores_max", "chunk_max", "exp_sum", "exchange", "probabilities",
           "value_sum", "value_merge", "kv_append")
@@ -60,16 +60,13 @@ def main() -> None:
     capacity = args.capacity or args.context + 64
     _probe_cudnn_sdp()
     setup = decode_setup(args.model, None, args.attention, args.context, capacity, args.batch, calls=1)
-    target = _ArgmaxWrapper(setup.model).eval() if args.argmax else setup.model
+    target = pp._ArgmaxWrapper(setup.model).eval() if args.argmax else setup.model
     kwargs = setup.call_kwargs(0)
     setup.reset_counters()
     with torch.no_grad():
-        same = compile_same_post_grad(target, (), kwargs, mode="decode", cudagraphs=False, variants=("megabake",))
-        if "megabake" in same.errors:
-            raise SystemExit(f"MegaBake did not compile: {same.errors['megabake']}")
-        callable_ = same.compiled["megabake"]
-        compiled = same.megabake_compiled
-        run = pp._Runner(same, kwargs, setup.reset_counters)
+        megabake = pp.CompiledMegaBake(target, kwargs)
+        callable_, compiled = megabake.callable, megabake.compiled
+        run = pp._Runner(megabake.module, kwargs, setup.reset_counters)
         for _ in range(4):
             run()
         cta = pp.cta_profile(callable_, compiled, run, args.calls)

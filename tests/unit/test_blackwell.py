@@ -5,7 +5,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from benchmarks.isolated import _graph_ordered_inputs
 from megabake.bodies import SelectionPolicy, validate_body_config
 from megabake.bodies.catalog import get_candidates
 from megabake.bodies.cuda.sm100.gemm import BlackwellGemmProvider, BlackwellLaunchOptions
@@ -15,7 +14,7 @@ from megabake.ir import Constant
 from megabake.lowering import canonicalize_semantics
 from megabake.planner import select_bodies
 from megabake.regions import form_regions
-from tests.fixtures import CachedDecodeAttention, cached_decode_inputs
+from tests.fixtures import CachedDecodeAttention, _graph_ordered_inputs, cached_decode_inputs
 from tests.unit.test_bodies import _regions, _target
 
 
