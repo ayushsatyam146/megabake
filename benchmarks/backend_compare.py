@@ -37,7 +37,8 @@ every key and value slot it wrote, and every step's logits, are at most
 ``NOISE_FACTOR`` times as far from fp32 as bf16 eager's (a skipped, misplaced
 or wrong-layer write reads as relative L2 ~1); the cached context before them
 and the empty slots after them are bit-for-bit untouched; and any greedy token
-that differs from fp32's is a near-tie by fp32's own logits. A backend that
+that differs from fp32's is a near-tie by fp32's own logits (no wider a margin
+than bf16 eager's own flips, or its logit noise, allow). A backend that
 fails the check is left out of the headline, as is one that skipped its CUDA
 graphs.
 
@@ -325,7 +326,10 @@ def decode_capacity(context: int, calls: int) -> int:
 # NOISE_FACTOR times as far (and always NOISE_FLOOR), and a greedy token may
 # differ from fp32's only where fp32's own margin between the two is within
 # NEAR_TIE_RMS times bf16 eager's RMS logit noise at that step. A skipped or
-# misplaced cache write reads as relative L2 ~1 and fails.
+# misplaced cache write reads as relative L2 ~1 and fails. A token bf16 eager
+# itself flips is a near-tie by definition, so the near-tie margin is also at
+# least the largest fp32 margin among eager's own flips in the cell: with many
+# rows (batch 32: 512 tokens) a fixed RMS multiple alone trips on honest noise.
 NOISE_FACTOR = 2.0
 NOISE_FLOOR = 0.02
 NEAR_TIE_RMS = 3.0
@@ -412,6 +416,12 @@ def compare_decode(reference: dict, eager: dict, compiled: dict, initial: list[t
     logits_error = max(relative_l2(a, r) for a, r in zip(compiled["logits"], reference["logits"], strict=True))
     eager_logits_error = max(relative_l2(e, r) for e, r in zip(eager["logits"], reference["logits"], strict=True))
     logits_limit = max(NOISE_FACTOR * eager_logits_error, NOISE_FLOOR)
+    eager_flip_gaps = [
+        float(expected[row, expected[row].argmax()] - expected[row, noisy[row].argmax()])
+        for noisy, expected in zip(eager["logits"], reference["logits"], strict=True)
+        for row in torch.nonzero(noisy.argmax(-1) != expected.argmax(-1)).flatten().tolist()
+    ]
+    eager_flip_gap = max(eager_flip_gaps, default=0.0)
     near_ties, wrong = [], []
     for step, (actual, expected, noisy) in enumerate(
         zip(compiled["logits"], reference["logits"], eager["logits"], strict=True)
@@ -419,12 +429,9 @@ def compare_decode(reference: dict, eager: dict, compiled: dict, initial: list[t
         chosen, best = actual.argmax(-1), expected.argmax(-1)
         for row in torch.nonzero(chosen != best).flatten().tolist():
             gap = float(expected[row, best[row]] - expected[row, chosen[row]])
-            limit = NEAR_TIE_RMS * float((noisy[row] - expected[row]).square().mean().sqrt())
+            limit = max(NEAR_TIE_RMS * float((noisy[row] - expected[row]).square().mean().sqrt()), eager_flip_gap)
             detail = {"step": step, "row": row, "fp32_gap": round(gap, 4), "limit": round(limit, 4)}
             (near_ties if gap <= limit else wrong).append(detail)
-    eager_differs = sum(
-        int((e.argmax(-1) != r.argmax(-1)).sum()) for e, r in zip(eager["logits"], reference["logits"], strict=True)
-    )
     report = {
         "steps": steps,
         "reference": "fp32",
@@ -440,7 +447,8 @@ def compare_decode(reference: dict, eager: dict, compiled: dict, initial: list[t
         "eager_bf16": {
             "max_slot_rel_l2": round(eager_slot_error, 5),
             "max_logits_rel_l2": round(eager_logits_error, 5),
-            "tokens_differing": eager_differs,
+            "tokens_differing": len(eager_flip_gaps),
+            "max_flip_fp32_gap": round(eager_flip_gap, 4),
         },
     }
     failures = []

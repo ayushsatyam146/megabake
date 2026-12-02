@@ -112,3 +112,23 @@ def test_a_near_tie_token_passes_a_wrong_token_fails():
     compiled["logits"][1][0, 200] = 10.5  # a token far below fp32's top
     report = compare_decode(reference, eager, compiled, start, CONTEXT)
     assert not report["passed"] and [t["step"] for t in report["wrong_tokens"]] == [1]
+
+
+
+def test_a_flip_within_eager_bf16s_own_flips_is_a_near_tie():
+    """bf16 eager picking a token 0.5 below fp32's top makes a backend's pick
+    0.4 below honest noise too, beyond the RMS limit (~0.03 here); a pick 0.7
+    below is still wrong."""
+    start, reference, eager = _cell()
+    reference["logits"][2][0, 7] = eager["logits"][2][0, 7] = 9.5
+    eager["logits"][2][0, 7] = 11.0  # eager's own flip, 0.5 below fp32's top
+    for token, value in ((100, 9.6), (101, 9.3)):  # 0.4 and 0.7 below the top
+        reference["logits"][0][0, token] = eager["logits"][0][0, token] = value
+    compiled = _copy(reference)
+    compiled["logits"][0][0, 100] = 10.5
+    report = compare_decode(reference, eager, compiled, start, CONTEXT)
+    assert report["eager_bf16"]["max_flip_fp32_gap"] == 0.5
+    assert report["wrong_tokens"] == [] and [(t["step"], t["fp32_gap"]) for t in report["near_tie_tokens"]] == [(0, 0.4)]
+    compiled["logits"][0][0, 101] = 10.6
+    report = compare_decode(reference, eager, compiled, start, CONTEXT)
+    assert [(t["step"], t["fp32_gap"]) for t in report["wrong_tokens"]] == [(0, 0.7)] and not report["passed"]

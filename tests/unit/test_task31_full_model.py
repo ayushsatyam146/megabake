@@ -295,3 +295,24 @@ def test_task31_norm_loads_its_weight_before_the_reduction(monkeypatch, tmp_path
     body = source[source.index("One CTA tile per reduced row"):]
     body = body[: body.index("cute.arch.sync_threads()", body.index("warp_partial"))]
     assert body.index("post_load_1_0 =") < body.index("for reduction_index in")
+
+
+def test_task31_partial_vector_norm_reads_register_fragments(monkeypatch, tmp_path):
+    # SmolLM's hidden size (576) is 72 vectors of 8 for 256 threads: a partial
+    # step, whose reduction and output loops each sit in their own guarded
+    # branch. Both read the loaded vectors; an element taken from a TensorSSA
+    # is cached on it, so the output branch would reuse a value created in the
+    # reduction branch and CuTe's IR verifier rejects the kernel ("does not
+    # dominate this use"). The vectors live in register fragments instead.
+    import re
+
+    from megabake.codegen import emit_cute
+
+    plan = _table_decode_plan(monkeypatch, "1")
+    source = emit_cute(plan, tmp_path, table=True).source
+    assert "if _vec_idx_0 < 72:" in source
+    indexed = set(re.findall(r"(_g\d+_vec_0)\[_v\]", source))
+    assert indexed
+    for name in indexed:
+        assert f"{name} = cute.make_rmem_tensor(" in source
+        assert re.search(rf"{name} = cute\.make_tensor\(.*\)\.load\(\)", source) is None

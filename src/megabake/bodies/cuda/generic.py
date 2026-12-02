@@ -1146,11 +1146,22 @@ def _try_vectorized_row_reduction(
             elem_t = _cutlass_type(load.dtype)
             align_b = min(16, vec * _dtype_bytes(load.dtype))
             b_idx = load_indices[load.id]
-            lines.append(
-                f"{pad}_g{g}_vec_{step} = cute.make_tensor("
+            loaded = (
+                f"cute.make_tensor("
                 f"cute.make_ptr({elem_t}, (tensor_bindings[{b_idx}].iterator + (_g{g}_row_off + _vec_col_{step})).toint(), "
-                f"cute.AddressSpace.gmem, assumed_align={align_b}), cute.make_layout({vec})).load()\n"
+                f"cute.AddressSpace.gmem, assumed_align={align_b}), cute.make_layout({vec})).load()"
             )
+            if partial:
+                # A partial step reads the vector in two guarded branches (the
+                # reduction, then the output). An element taken from a loaded
+                # TensorSSA is cached on it, so the output branch would reuse
+                # a value created inside the reduction branch, which CuTe's
+                # IR verifier rejects ("does not dominate this use"). Register
+                # fragments are indexed afresh at every use.
+                lines.append(f"{pad}_g{g}_vec_{step} = cute.make_rmem_tensor(cute.make_layout({vec}), {elem_t})\n")
+                lines.append(f"{pad}_g{g}_vec_{step}.store({loaded})\n")
+            else:
+                lines.append(f"{pad}_g{g}_vec_{step} = {loaded}\n")
 
     token = _HOISTED_LOADS.set(scalar_hoisted)
     try:
