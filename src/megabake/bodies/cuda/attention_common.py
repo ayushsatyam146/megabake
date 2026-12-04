@@ -233,6 +233,10 @@ class GeneratedAttentionBody:
     # enclosing kernel lends it: its epilogue argument then ends with that
     # memory's pointer, and the module defines ATTENTION_STAGING_SYMBOL.
     staging: bool = False
+    # A body backed by a host-prepared CuTe object: (module symbol, spec).
+    # Codegen instantiates it and passes its ``prepare(...)`` result as the
+    # epilogue argument's last element.
+    flash: tuple[str, dict[str, Any]] | None = None
 
 
 class AttentionProviderBase:

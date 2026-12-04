@@ -473,6 +473,7 @@ def _attention_body_order(
     decode_work = query_length == 1 and kv_length > 0 and parallelism > 0
     mode_priority = 0 if (policy.mode == "decode") == decode_work else 1
     return (
+        config.selection_priority,
         0 if (config.name == "attention_decode_rows") == decode_work else 1,
         mode_priority,
         *_body_cost(config),

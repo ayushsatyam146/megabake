@@ -360,3 +360,27 @@ def test_weight_stream_schedule_streams_each_ctas_first_gemm_of_the_next_interva
         plan, rotations, units, gemm_of_phase, variants, {0, 1, 2}, 0
     )
     assert rows == [(0,) * 12] and issues == {}
+
+
+def test_body_register_budget_leaves_room_for_the_producer_warp():
+    from megabake.codegen import BODY_REGISTERS, PRODUCER_REGISTERS
+
+    # The table launch with a producer warp is 384 threads: eight 216-register
+    # body warps plus four 64-register producer warps fit a 64K register file.
+    # 224 x 256 + 64 x 128 exactly fills it and hung the FlashAttention body
+    # when ptxas dropped the setmaxnreg pair.
+    assert BODY_REGISTERS * 256 + PRODUCER_REGISTERS * 128 < 65_536
+
+
+def test_split_k_count_follows_the_sm_count():
+    from megabake.bodies.cuda.sm90.gemm import split_k_count
+
+    # Llama-1B batch-32 decode: 32 output tiles of 64 features each.
+    # 60 SMs: no 2-way split fits one wave, so the uniform split-K body stays
+    # off. 132 SMs: 4-way split is 128 items, one wave.
+    assert split_k_count(tiles=32, k_tiles=128, workers=60) == 1
+    assert split_k_count(tiles=32, k_tiles=128, workers=132) == 4
+    # q/k/v have 8 output tiles. The arithmetic scales the other way:
+    # 4-way on 60 SMs, 16-way on 132 SMs (8 x 16 = 128 items).
+    assert split_k_count(tiles=8, k_tiles=32, workers=60) == 4
+    assert split_k_count(tiles=8, k_tiles=32, workers=132) == 16

@@ -17,6 +17,8 @@ dependencies = [
     "huggingface-hub>=1.33.0,<2.0",
     "pyyaml>=6.0",
     "transformers>=5.18.0",
+    "flash-attn-4==4.0.0b42",
+    "quack-kernels==0.6.5",
     # Kernel compilation; the DSL ships Linux wheels only.
     "nvidia-cutlass-dsl[cu13]==4.8.0; sys_platform == 'linux'",
 ]
@@ -57,7 +59,7 @@ megabake = ["devices/*.yaml"]
 [tool.ruff]
 line-length = 100
 extend-exclude = [
-    # This snapshot is hash-pinned and must remain byte-for-byte identical to upstream.
+    # These snapshots are hash-pinned and must remain byte-for-byte identical to upstream.
     "src/megabake/bodies/cuda/sm90/cutlass_upstream",
 ]
 

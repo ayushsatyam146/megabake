@@ -1,0 +1,492 @@
+"""Hopper decode attention on FlashAttention's CuTe-DSL kernel.
+
+``FlashDecodeBodyProvider`` serves one-token decode over a static KV cache
+in the table launch with ``flash_decode.FlashDecodeSm90``: FlashAttention's
+Hopper forward (upstream ``flash_attn.cute`` package: WGMMA Q K^T and P V, TMA K/V
+stages, online softmax, PackGQA) run inside the megakernel's attention phase.
+The body around it is MegaBake's:
+
+1. a pre-pass over the phase's (batch, KV head) items, each CTA taking the
+   items FlashAttention's scheduler will give it: the item's query rows (the
+   RoPE prologue evaluated, rounded as its producer stores them) go to a
+   global BF16 query buffer in phase scratch, and with an absorbed StaticCache
+   scatter warp 0 writes the new key and value rows to slot ``write_pos``;
+2. a proxy fence and CTA barrier, so the TMA (async proxy) and cp.async reads
+   of those rows by the same CTA see them;
+3. ``FlashDecodeSm90.phase``: K/V stages in the shared memory the table
+   launch lends attention (the producer ring's B slots and epilogue stages),
+   Q/O tiles and pipeline barriers in the phase's shared scratch, the output
+   stored straight to the attention output.
+
+Numerics are PyTorch SDPA's fused kernels' (``ops.attention.SDPA_NUMERICS``):
+FP32 scores and softmax, the unnormalized ``exp(s - max)`` rounded to BF16 as
+the P V operand, normalization last. Other policies (HF eager's BF16 scores,
+flex_attention's rounded normalized probabilities) stay on the ``attention``
+provider, as do windows, flex mods and bound masks.
+
+MEGABAKE_FLASH_DECODE=0 (read when candidates are listed) turns it off.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import textwrap
+from dataclasses import replace
+from typing import Any
+
+from ....graph import Region
+from ....ops.attention import SDPA_NUMERICS, Attention, absorbed_kv_scatters
+from ...interface import (
+    BodyConfig,
+    CandidateSet,
+    ParticipantContract,
+    ProviderRejection,
+    ScratchContract,
+    SelectionPolicy,
+    SyncContract,
+    TargetFacts,
+)
+from ..attention_common import (
+    ATTENTION_STAGING_SYMBOL,
+    AttentionProviderBase,
+    GeneratedAttentionBody,
+    UnsupportedAttentionBody,
+    _attention_sequence_length,
+    _bindings,
+    _DecodeScratch,
+    _prologue_staging,
+    _split_length_preamble,
+    _write_position_preamble,
+    decode_window,
+)
+
+FLASH_THREADS = 256
+FLASH_BODY_NAME = "attention_flash_decode"
+# Head dims FlashDecodeSm90 is built and checked for.
+FLASH_HEAD_DIMS = (64, 128)
+# K/V tile keys at most (two stages each of K and V must fit the lent memory).
+FLASH_MAX_TILE_N = 208
+FLASH_MIN_TILE_N = 64
+
+
+def flash_decode_enabled() -> bool:
+    return os.environ.get("MEGABAKE_FLASH_DECODE", "1") == "1"
+
+
+def flash_tile_n(lent_bytes: int, head_dim: int) -> int:
+    """Keys per K/V stage: the most (a multiple of 16) whose two K and two V
+    stages fit ``lent_bytes``; 0 when not even FLASH_MIN_TILE_N do."""
+    tile = min(FLASH_MAX_TILE_N, lent_bytes // (4 * head_dim * 2)) // 16 * 16
+    forced = int(os.environ.get("MEGABAKE_FLASH_TILE_N", "0"))  # A/B knob
+    if forced:
+        tile = min(tile, forced)
+    return tile if tile >= FLASH_MIN_TILE_N else 0
+
+
+def _flash_rejection(program: Any, attention: Attention, policy: SelectionPolicy) -> str | None:
+    """Why FlashDecodeSm90 cannot run this attention region, or None."""
+    grouping = attention.grouping
+    loads = {load.id: load for load in program.loads}
+    # A prologued Q (RoPE, q-norm) reads through its stage's operand; the raw
+    # access map is the producer's value, not the BF16 the prologue stores.
+    loads.update(
+        {load_id: prologue.operand for load_id, prologue in attention.prologues.items()}
+    )
+    if not policy.table_launch:
+        return "FlashAttention decode runs in the table launch only"
+    if attention.numerics != SDPA_NUMERICS:
+        return "FlashAttention decode rounds as PyTorch SDPA's fused kernels only"
+    if program.store.dtype != "torch.bfloat16" or any(
+        loads[load_id].dtype != "torch.bfloat16" for load_id in ("attention:q", "attention:k", "attention:v")
+    ):
+        return "FlashAttention decode is built for BF16"
+    if _attention_sequence_length(attention.q) != 1 or "attention:valid_length" not in loads:
+        return "FlashAttention decode serves one-token decode over a valid length"
+    if attention.mask.kind not in {"none", "stateful_causal"}:
+        return "FlashAttention decode masks by the valid length only"
+    if decode_window(attention):
+        return "FlashAttention decode has no sliding window"
+    if attention.score_mod_expr is not None or attention.mask_mod_expr is not None:
+        return "FlashAttention decode applies no flex score_mod or mask_mod"
+    if attention.outputs != (program.store.value_id,):
+        return "FlashAttention decode stores the attention output only"
+    if grouping.head_dim not in FLASH_HEAD_DIMS:
+        return f"FlashAttention decode is built for head_dim {FLASH_HEAD_DIMS}"
+    if 64 % grouping.group_size:
+        return "PackGQA needs a KV head's query heads in one 64-row tile"
+    if not isinstance(attention.scale, (int, float)):
+        return "attention scale must be static"
+    kv_length = _attention_sequence_length(loads["attention:k"])
+    for load_id in ("attention:k", "attention:v"):
+        load = loads[load_id]
+        if not _kv_contiguous(load, grouping.kv_heads, kv_length, grouping.head_dim):
+            return "FlashAttention decode reads a contiguous (batch, kv_heads, keys, head_dim) cache"
+    if not _output_row_major(program, attention):
+        return "FlashAttention decode stores (batch, query_heads, head_dim) row-major output"
+    scatters = absorbed_kv_scatters(program)
+    if scatters:
+        if not {"attention:new_k", "attention:new_v"} <= set(scatters):
+            return "absorbed K/V scatters lack their new rows"
+        k, v = scatters["attention:new_k"], scatters["attention:new_v"]
+        if (k.index_load_id, k.index_offset) != (v.index_load_id, v.index_offset):
+            return "absorbed K and V scatters write different slots"
+    return None
+
+
+def _kv_contiguous(load: Any, kv_heads: int, kv_length: int | None, head_dim: int) -> bool:
+    if kv_length is None or len(load.axes) != 4 or load.axes[2] != "k" or load.strides is None:
+        return False
+    return tuple(load.strides) == (kv_heads * kv_length * head_dim, kv_length * head_dim, head_dim, 1)
+
+
+def _output_row_major(program: Any, attention: Attention) -> bool:
+    """Whether the output is (batch, query_heads, head_dim) row-major, the
+    one query position aside: FlashAttention's (batch, 1, heads, dim) O. The
+    store is (batch, heads, 1, dim) or (batch * heads, 1, dim)."""
+    grouping = attention.grouping
+    shape, strides = tuple(program.store.shape), tuple(program.store.strides or ())
+    if len(shape) == 4 and len(strides) == 4:
+        return (strides[0], strides[1], strides[3]) == (grouping.query_heads * grouping.head_dim, grouping.head_dim, 1)
+    if len(shape) == 3 and len(strides) == 3:
+        return (strides[0], strides[2]) == (grouping.head_dim, 1)
+    return False
+
+
+def flash_scratch_bytes(group_size: int, head_dim: int) -> int:
+    """Shared scratch of the flash decode body: the pre-pass's query rows,
+    new-key row and prologue statistics (``_DecodeScratch`` for eight warps),
+    then FlashDecodeSm90's Q and O tiles and pipeline barriers."""
+    from .flash_decode import FlashDecodeSm90
+
+    staging = -(-_DecodeScratch(FLASH_THREADS // 32, group_size, head_dim).bytes() // 16) * 16
+    flash = FlashDecodeSm90.shared_bytes_for(head_dim)
+    return staging + flash
+
+
+class FlashDecodeBodyProvider(AttentionProviderBase):
+    """One-token decode attention on FlashAttention's Hopper kernel."""
+
+    provider_name = "flash_decode"
+    staged_rows = True
+
+    def target_supported(self, target: TargetFacts) -> str | None:
+        if target.architecture != "sm90a" or not target.supports_wgmma:
+            return "provider targets WGMMA-capable sm90a only"
+        return None
+
+    def get_candidates(
+        self, region: Region, target: TargetFacts, policy: SelectionPolicy
+    ) -> CandidateSet:
+        def reject(reason: str) -> CandidateSet:
+            return CandidateSet((), (ProviderRejection(self.provider_name, reason),))
+
+        if not flash_decode_enabled():
+            return reject("MEGABAKE_FLASH_DECODE=0")
+        # The attention provider's checks (shapes, cache policy, prologues).
+        base = super().get_candidates(region, target, policy)
+        if not base.configurations:
+            return base
+        program = region.tensor_programs[0]
+        attention = region.semantics
+        reason = _flash_rejection(program, attention, policy)
+        if reason is not None:
+            return reject(reason)
+        config = base.configurations[0]
+        grouping = attention.grouping
+        scratch_bytes = flash_scratch_bytes(grouping.group_size, grouping.head_dim)
+        return CandidateSet(
+            (
+                replace(
+                    config,
+                    name=FLASH_BODY_NAME,
+                    # No per-head counters: the phase ends at its grid barrier.
+                    sync=SyncContract(),
+                    tiles=replace(
+                        config.tiles,
+                        work_partition="one (batch, KV head) item per CTA, all keys",
+                        mma_family="wgmma",
+                    ),
+                    participants=ParticipantContract(
+                        participating_threads=FLASH_THREADS,
+                        waiting_threads=0,
+                        warp_roles=("FlashAttention producer warpgroup: Q cp.async, K/V TMA",) * 4
+                        + ("FlashAttention MMA warpgroup: WGMMA, online softmax, O store",) * 4,
+                        registers_per_thread=config.participants.registers_per_thread,
+                    ),
+                    scratch=ScratchContract(owner="cta", size_bytes=scratch_bytes, alignment_bytes=16),
+                    evidence=replace(
+                        config.evidence,
+                        measured=False,
+                        source="FlashAttention CuTe-DSL Hopper forward (flash_attn/cute/flash_fwd_sm90.py)",
+                        revision="vllm@12a114c0028b878e9386fc234c53e6109b853d16 vllm_flash_attn/cute",
+                        resources={
+                            **config.evidence.resources,
+                            "threads": FLASH_THREADS,
+                            "shared_bytes": scratch_bytes,
+                        },
+                    ),
+                    # Ahead of the attention provider's bodies wherever it applies.
+                    selection_priority=-1,
+                ),
+            ),
+            (),
+        )
+
+    def widen(self, program: Any, config: BodyConfig, threads: int) -> BodyConfig:
+        # Exactly two warpgroups (emit refuses others).
+        return config
+
+    def emit(
+        self,
+        program: Any,
+        config: BodyConfig,
+        *,
+        workers: int | None = None,
+        publish_heads: bool = False,
+    ) -> GeneratedAttentionBody:
+        if publish_heads:
+            raise UnsupportedAttentionBody("the flash decode body publishes no head counters")
+        if workers is None:
+            raise UnsupportedAttentionBody("the flash decode body runs in the table launch only")
+        return emit_flash_decode_body(program, config, workers)
+
+
+def _reindent(text: str, indent: int) -> str:
+    """Generated lines (staging helpers emit at a fixed indent) at ``indent``."""
+    return textwrap.indent(textwrap.dedent(text), " " * indent) if text else ""
+
+
+def _flat_value(prologue: Any, program: Any, name: str, head: str, indent: str) -> tuple[str, str] | None:
+    """Lines evaluating an elementwise prologue (RoPE) at operand element
+    (b, head, d), and the expression of its value rounded as its producer
+    stores it; None for a prologue with a row reduction (its statistic needs
+    the whole CTA, _prologue_staging)."""
+    from ..attention_common import _PrologueEmitter
+
+    if any(stage.program.reduction_axes for stage in prologue.stages):
+        return None
+    emitter = _PrologueEmitter(prologue, program, name)
+    lines: list[str] = []
+    last = len(prologue.stages) - 1
+    stage = prologue.stages[last].program
+    coordinates = emitter.operand("b", head, "d", lines, indent)
+    value = emitter.evaluate(last, stage.combine, coordinates, None, lines, indent, stage.store.dtype)
+    return "".join(lines), value
+
+
+def flash_symbol(spec: dict[str, Any]) -> str:
+    digest = hashlib.sha1(repr(sorted(spec.items())).encode()).hexdigest()[:10]
+    return f"_flash_decode_{digest}"
+
+
+def emit_flash_decode_body(program: Any, config: BodyConfig, workers: int) -> GeneratedAttentionBody:
+    attention = config.semantic.semantics
+    grouping = attention.grouping
+    batch, query_heads, kv_heads = grouping.batch, grouping.query_heads, grouping.kv_heads
+    group, head_dim = grouping.group_size, grouping.head_dim
+    loads, output_index = _bindings(program)
+    k_index, v_index = loads["attention:k"], loads["attention:v"]
+    kv_length = _attention_sequence_length(next(load for load in program.loads if load.id == "attention:k"))
+    threads = config.participants.participating_threads
+    if threads != FLASH_THREADS:
+        # FlashDecodeSm90 splits the body threads into its producer and MMA
+        # warpgroups, and syncs them all (barrier 0, the kernel's CTA sync).
+        raise UnsupportedAttentionBody("the flash decode body runs on exactly two warpgroups")
+    warps = FLASH_THREADS // 32
+    layout = _DecodeScratch(warps, group, head_dim)
+    staging_floats = -(-layout.bytes() // 16) * 4
+    spec = {
+        "batch": batch,
+        "query_heads": query_heads,
+        "kv_heads": kv_heads,
+        "capacity": kv_length,
+        "head_dim": head_dim,
+        "softmax_scale": float(attention.scale),
+    }
+    symbol = flash_symbol(spec)
+
+    # Pre-pass: query rows to the global query buffer; new K/V rows to the cache.
+    prologues = attention.prologues
+    q_index = loads["attention:q"]
+    q_load = next(load for load in program.loads if load.id == "attention:q")
+    q_bhsd = len(q_load.axes) == 4 and q_load.axes[2] == "s"
+    staging = "".join(f"            head_{g} = head_base + {g}\n" for g in range(group))
+    targets = []
+    for g in range(group):
+        if "attention:q" in prologues:
+            targets.append(
+                (f"query_{g}", prologues["attention:q"], f"head_{g}", str(layout.query_rows + g * head_dim), query_heads)
+            )
+        else:
+            q_elem = (
+                f"tensor_bindings[{q_index}][b, head_{g}, 0, d]"
+                if q_bhsd
+                else f"tensor_bindings[{q_index}][b, 0, head_{g}, d]"
+            )
+            staging += (
+                f"            for d in cutlass.range(thread, {head_dim}, {FLASH_THREADS}):\n"
+                f"                scratch[{layout.query_rows + g * head_dim} + d] = {q_elem}.to(cutlass.Float32)\n"
+            )
+    scatters = absorbed_kv_scatters(program)
+    kv_write = None
+    write_rows = ""
+    new_k_index = new_v_index = None
+    if scatters:
+        write = scatters["attention:new_k"]
+        kv_write = (write.index_load_id, write.index_offset)
+        new_k_index = loads.get("attention:new_k", k_index)
+        new_v_index = loads.get("attention:new_v", v_index)
+        if "attention:new_k" in prologues:
+            targets.append(("key", prologues["attention:new_k"], "kv_head", str(layout.key_row), kv_heads))
+            written_key = f"scratch[{layout.key_row} + d].to(cutlass.BFloat16)"
+        else:
+            written_key = f"tensor_bindings[{new_k_index}][b, kv_head, 0, d]"
+        write_rows = (
+            "            if warp == 0:\n"
+            f"                for d in cutlass.range(lane, {head_dim}, 32):\n"
+            f"                    tensor_bindings[{k_index}][b, kv_head, write_pos, d] = {written_key}\n"
+            f"                    tensor_bindings[{v_index}][b, kv_head, write_pos, d] = "
+            f"tensor_bindings[{new_v_index}][b, kv_head, 0, d]\n"
+        )
+    if targets:
+        staging += _prologue_staging(targets, program, batch, head_dim, FLASH_THREADS, warps, layout.values)
+
+    # This CTA's items are block, block + workers, ...: FlashDecodeSm90's
+    # scheduler gives it the same ones, so it reads only rows it wrote.
+    items = batch * kv_heads
+    flat_q = (
+        _flat_value(prologues["attention:q"], program, "query", "head", "            ")
+        if "attention:q" in prologues
+        else ("", f"tensor_bindings[{q_index}][" + ("b, head, 0, d]" if q_bhsd else "b, 0, head, d]"))
+    )
+    flat_k = None
+    if scatters:
+        flat_k = (
+            _flat_value(prologues["attention:new_k"], program, "key", "kv_head", "            ")
+            if "attention:new_k" in prologues
+            else ("", f"tensor_bindings[{new_k_index}][b, kv_head, 0, d]")
+        )
+    if flat_q is not None and (not scatters or flat_k is not None):
+        # One pass over every (row, dimension) element of the CTA's items,
+        # each thread evaluating its element's prologue (RoPE reads the
+        # partner dimension itself), then one fence and barrier.
+        local = f"((cutlass.Int32({items}) - block + workers - 1) // workers)"
+        prepass = (
+            f"    for e in cutlass.range(thread, {local} * {group * head_dim}, {FLASH_THREADS}, unroll=1):\n"
+            f"        item = block + e // {group * head_dim} * workers\n"
+            f"        b = item // {kv_heads}\n"
+            f"        head = item % {kv_heads} * {group} + e // {head_dim} % {group}\n"
+            f"        d = e % {head_dim}\n"
+            + _reindent(flat_q[0], 8)
+            + f"        query_rows[b, head, d] = ({flat_q[1]}).to(cutlass.BFloat16)\n"
+        )
+        if scatters:
+            prepass += (
+                f"    for e in cutlass.range(thread, {local} * {head_dim}, {FLASH_THREADS}, unroll=1):\n"
+                f"        item = block + e // {head_dim} * workers\n"
+                f"        b = item // {kv_heads}\n"
+                f"        kv_head = item % {kv_heads}\n"
+                f"        d = e % {head_dim}\n"
+                + _reindent(flat_k[0], 8)
+                + f"        tensor_bindings[{k_index}][b, kv_head, write_pos, d] = ({flat_k[1]}).to(cutlass.BFloat16)\n"
+                f"        tensor_bindings[{v_index}][b, kv_head, write_pos, d] = "
+                f"tensor_bindings[{new_v_index}][b, kv_head, 0, d]\n"
+            )
+    else:
+        # A prologue with a row statistic: each item's rows staged by the
+        # whole CTA (_prologue_staging), then stored.
+        prepass = (
+            f"    for item in cutlass.range(block, {items}, workers, unroll=1):\n"
+            f"        b = item // {kv_heads}\n"
+            f"        kv_head = item % {kv_heads}\n"
+            f"        head_base = kv_head * {group}\n"
+            + _reindent(staging, 8)
+            + "        cute.arch.sync_threads()\n"
+            f"        for e in cutlass.range(thread, {group * head_dim}, {FLASH_THREADS}):\n"
+            f"            query_rows[b, head_base + e // {head_dim}, e % {head_dim}] = "
+            f"scratch[{layout.query_rows} + e].to(cutlass.BFloat16)\n"
+            + _reindent(write_rows, 8)
+            + "        cute.arch.sync_threads()\n"
+        )
+    q_bytes = batch * query_heads * head_dim * 2
+    descriptor_bytes = 128 + workers * 256
+    phase_floats = (128 + q_bytes + descriptor_bytes) // 4
+    _, output_index = _bindings(program)
+    binding_type = ", ".join("cute.Tensor" for _ in range(output_index + 1))
+    source = f"""import cutlass
+import cutlass.cute as cute
+from megabake.runtime import trap_if
+
+# Shared memory the enclosing kernel lends for K/V stages (none standalone).
+{ATTENTION_STAGING_SYMBOL} = 0
+# FlashDecodeSm90({spec!r}) of the enclosing kernel; its prepared TMA
+# templates are the epilogue argument's last element.
+{symbol} = None
+
+
+@cute.kernel
+def run(
+    work_iterator: cute.Tensor,
+    tensor_bindings: tuple[{binding_type}],
+    scratch: cute.Tensor,
+    epilogue,
+):
+    block, _, _ = cute.arch.block_idx()
+    thread, _, _ = cute.arch.thread_idx()
+    workers, _, _ = cute.arch.grid_dim()
+    floats, counters, float_base, counter_base, staging_memory, flash_prepared = epilogue
+{_split_length_preamble(program, loads["attention:valid_length"], kv_length, attention.mask.valid_length_offset)}
+{_write_position_preamble(program, loads, kv_write, kv_length) if kv_write is not None else ""}    warp = thread // 32
+    lane = thread % 32
+    # Phase scratch: the query buffer, then the CTAs' K/V descriptors.
+    query_address = (
+        (floats.iterator + float_base).toint() + cutlass.Int64(127)
+    ) // cutlass.Int64(128) * cutlass.Int64(128)
+    query_rows = cute.make_tensor(
+        cute.make_ptr(cutlass.BFloat16, query_address, cute.AddressSpace.gmem, assumed_align=128),
+        cute.make_layout(({batch}, {query_heads}, {head_dim}), stride=({query_heads * head_dim}, {head_dim}, 1)),
+    )
+    descriptors = query_address + cutlass.Int64({q_bytes})
+    # This layer's K/V descriptors (warp 0), overlapping the pre-pass.
+    {symbol}.phase_descriptors(
+        flash_prepared,
+        tensor_bindings[{k_index}].iterator.toint(),
+        tensor_bindings[{v_index}].iterator.toint(),
+        descriptors,
+        block,
+    )
+{prepass}    # The rows' generic stores come before this CTA's TMA (async proxy)
+    # reads of them; the lent memory's last GEMM use (TMA, WGMMA) before
+    # its K/V stages.
+    cute.arch.fence_proxy("async.global")
+    cute.arch.fence_proxy("async.shared", space="cta")
+    cute.arch.sync_threads()
+    {symbol}.phase(
+        flash_prepared,
+        query_address,
+        tensor_bindings[{output_index}].iterator.toint(),
+        tensor_bindings[{k_index}].iterator.toint(),
+        tensor_bindings[{v_index}].iterator.toint(),
+        keys,
+        descriptors,
+        scratch.iterator + {staging_floats},
+        staging_memory,
+        block,
+        workers,
+        descriptors_ready=True,
+    )
+    cute.arch.sync_threads()
+    # The next GEMM phase's TMA loads reuse the lent memory.
+    cute.arch.fence_proxy("async.shared", space="cta")
+"""
+    return GeneratedAttentionBody(
+        source=source,
+        threads_per_cta=threads,
+        tile_count=batch * kv_heads,
+        work_iterator_encoding="one (batch, KV head) item per CTA tile",
+        phase_floats=phase_floats,
+        phase_counters=0,
+        staging=True,
+        flash=(symbol, spec),
+    )

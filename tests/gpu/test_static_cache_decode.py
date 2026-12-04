@@ -97,13 +97,13 @@ def _filled_cache(model, counters, capacity):
 
 def _step_inputs(cache, position: int) -> dict:
     positions = torch.tensor([[position]], device="cuda")
-    return dict(
-        input_ids=torch.full((1, 1), 504, device="cuda"),
-        position_ids=positions,
-        cache_position=positions.view(-1),
-        past_key_values=cache,
-        use_cache=True,
-    )
+    return {
+        "input_ids": torch.full((1, 1), 504, device="cuda"),
+        "position_ids": positions,
+        "cache_position": positions.view(-1),
+        "past_key_values": cache,
+        "use_cache": True,
+    }
 
 
 # Layer 1's counter against layer 0's, whose counter Hugging Face's mask follows.
@@ -131,7 +131,7 @@ def test_static_cache_decode_absorbs_scatters_and_rope(shape, attention, ragged)
     compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
     with torch.no_grad():
         for step in range(STEPS):
-            expected_token, expected = model(**_step_inputs(reference_cache, context + step))
+            _, expected = model(**_step_inputs(reference_cache, context + step))
             token, logits = compiled(**_step_inputs(cache, context + step))
             torch.cuda.synchronize()
             # The in-graph argmax picks the compiled logits' maximum exactly.
@@ -148,8 +148,15 @@ def test_static_cache_decode_absorbs_scatters_and_rope(shape, attention, ragged)
     assert compiled_kernel.generated.launch.launch_policy == "megabake_cooperative_table"
     assert not [phase.region_id for phase in phases if "index_put" in phase.region_id]
     assert not [phase.region_id for phase in phases if phase.region_id.endswith(":rope")]
-    attention_phases = [phase for phase in phases if phase.body.provider == "attention"]
+    expected_provider = "flash_decode" if attention == "sdpa" else "attention"
+    attention_phases = [phase for phase in phases if phase.body.provider == expected_provider]
     assert len(attention_phases) == LAYERS
+    assert not [
+        phase
+        for phase in phases
+        if phase.body.provider in {"attention", "flash_decode"}
+        and phase.body.provider != expected_provider
+    ]
     assert all(
         phase.region_id.endswith(":static_cache:attention_prologue") for phase in attention_phases
     ), [phase.region_id for phase in attention_phases]
@@ -170,7 +177,12 @@ def test_static_cache_decode_absorbs_scatters_and_rope(shape, attention, ragged)
     # cache is long enough to stage (head_dim 64: a stage is 64 rows of 128 B).
     lent = re.search(rf"^{ATTENTION_STAGING_SYMBOL} = (\d+)$", source, re.MULTILINE)
     stages = int(lent.group(1)) // (DECODE_STAGED_KEYS * 64 * 2) if lent else 0
-    assert (stages >= DECODE_STAGED_MIN and "cp_async_16(" in source) == (shape == "staged")
+    if expected_provider == "flash_decode":
+        assert "FlashDecodeSm90(" in source
+        assert ".prepare(dynamic_addresses)" in source
+        assert "phase_descriptors(" in source
+    else:
+        assert (stages >= DECODE_STAGED_MIN and "cp_async_16(" in source) == (shape == "staged")
 
 
 # Measured on an H200: logits within 0.02 of eager Hugging Face and written

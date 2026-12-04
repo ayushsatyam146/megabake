@@ -866,6 +866,11 @@ def _emit_table_module(
     gemm_scratch_bytes: set[int] = set()
     variants: dict[tuple[Any, ...], tuple[str, int, Any]] = {}
     body_definitions: list[str] = []
+    # Host-prepared CuTe objects (currently FlashAttention decode) keyed by
+    # their module symbol; every phase with the same spec shares one.
+    flash_specs: dict[str, dict[str, Any]] = {}
+    flash_indices: dict[str, int] = {}
+    flash_index_of_phase: dict[int, int] = {}
     runner_variants: dict[tuple[Any, ...], tuple[int, int, list[str]]] = {}
     work_iterators: list[WorkIteratorBinding] = []
     phase_records: list[PhaseEmission] = []
@@ -1195,6 +1200,13 @@ def _emit_table_module(
             workers=plan.launch.grid_size,
             **counting,
         )
+        flash = getattr(generated, "flash", None)
+        if flash is not None:
+            flash_symbol, flash_spec = flash
+            if flash_symbol not in flash_indices:
+                flash_indices[flash_symbol] = len(flash_specs)
+                flash_specs[flash_symbol] = flash_spec
+            flash_index_of_phase[phase.index] = flash_indices[flash_symbol]
         if is_warp_row_body(selection.body) and not phase.recompute:
             prefetch_geometry[phase.index] = warp_row_prefetch_geometry(selection.program, selection.body)
         if getattr(generated, "staging", False):
@@ -1296,6 +1308,7 @@ def _emit_table_module(
 
         # Phases share a runner when their bodies, slot layouts, and scratch
         # agree; only the slot numbers in the phase table differ.
+        flash_index = flash_index_of_phase.get(phase.index)
         runner_key = (
             tuple(
                 (
@@ -1307,6 +1320,7 @@ def _emit_table_module(
             ),
             phase.body.scratch.size_bytes,
             scratch_elements.get(phase.index),
+            flash_index,
         )
         if runner_key not in runner_variants:
             runner_id = len(runner_variants)
@@ -1352,6 +1366,11 @@ def _emit_table_module(
                             + (
                                 ", _attention_staging"
                                 if getattr(call_generated, "staging", False)
+                                else ""
+                            )
+                            + (
+                                f", flash_values[{flash_index}]"
+                                if call_index == 0 and flash_index is not None
                                 else ""
                             )
                             + "),"
@@ -1978,6 +1997,15 @@ def _emit_table_module(
         if has_gemm
         else ""
     )
+    flash_kernel_arguments = "    flash_values,\n" if flash_specs else ""
+    flash_kernel_call = "        flash_values,\n" if flash_specs else ""
+    flash_prepare = (
+        "    flash_values = (\n"
+        + "".join(f"        {symbol}.prepare(dynamic_addresses),\n" for symbol in flash_specs)
+        + "    )\n"
+        if flash_specs
+        else ""
+    )
     # Decode attention stages key and value rows in the ring's B slots and
     # epilogue stages: only a GEMM phase's B loader and epilogue write them,
     # and the producer warp fills only A pages, so outside GEMM phases they
@@ -2008,6 +2036,22 @@ def _emit_table_module(
                 f"        cutlass.Int8, cute.make_layout({attention_staging_bytes}), 128\n"
                 "    ).iterator\n"
             )
+    flash_import = ""
+    flash_definitions = ""
+    if flash_specs:
+        from .bodies.cuda.sm90.flash_attention import flash_tile_n
+
+        flash_lines = ["from megabake.bodies.cuda.sm90.flash_decode import FlashDecodeSm90"]
+        for symbol, spec in flash_specs.items():
+            tile_n = flash_tile_n(attention_staging_bytes, int(spec["head_dim"]))
+            if tile_n < 64:
+                raise UnsupportedCodegen(
+                    "flash decode needs at least 64 keys per K/V stage of lent shared memory"
+                )
+            arguments = ", ".join(f"{key}={value!r}" for key, value in spec.items())
+            flash_lines.append(f"{symbol} = FlashDecodeSm90({arguments}, tile_n={tile_n})")
+        flash_import = flash_lines[0] + "\n"
+        flash_definitions = "\n".join(flash_lines[1:]) + "\n"
     gemm_scratch = (
         (
             "    _gemm_scratch = cutlass.utils.SmemAllocator().allocate(\n"
@@ -2157,6 +2201,7 @@ from megabake.runtime import (
 {gemm_import}
 {chr(10).join(epilogue_definitions)}
 {chr(10).join(gemm_definitions)}
+{flash_import}{flash_definitions}
 
 # Shared bytes decode attention may stage rows in (the ring's B slots).
 {ATTENTION_STAGING_SYMBOL} = {attention_staging_bytes}
@@ -2208,7 +2253,7 @@ def megabake_kernel(
     dynamic_slot_table: cute.Tensor,
     phase_floats: cute.Tensor,
     phase_counters: cute.Tensor,
-{gemm_kernel_arguments}):
+{gemm_kernel_arguments}{flash_kernel_arguments}):
     _, _, _block = cute.arch.block_idx()
     _thread, _, _ = cute.arch.thread_idx()
     # Every CTA reads the call counter before the first barrier; block 0
@@ -2262,7 +2307,7 @@ def launch(
     phase_counters: cute.Tensor,
 {gemm_launch_arguments}    stream: cuda.CUstream,
 ):
-{gemm_prepare}    megabake_kernel(
+{gemm_prepare}{flash_prepare}    megabake_kernel(
         ready,
         workers,
         addresses,
@@ -2272,7 +2317,7 @@ def launch(
         dynamic_slot_table,
         phase_floats,
         phase_counters,
-{gemm_kernel_call}    ).launch(
+{gemm_kernel_call}{flash_kernel_call}    ).launch(
         grid=[1, 1, workers],
         block=[{launch_threads}, 1, 1],
         cooperative=True,
@@ -2519,9 +2564,10 @@ def _weight_stream_schedule(
 _ROLE_SPLIT = "    # MEGABAKE_ROLE_SPLIT\n"
 
 
-# setmaxnreg budgets (X1.1): 256 body threads x 224 + 128 producer x 64 =
-# all 65,536 registers of the SM (the producer starves at 40).
-BODY_REGISTERS = 224
+# setmaxnreg budgets (X1.1): 256 body threads x 216 + 128 producer x 64 =
+# 63,488, leaving headroom in the 65,536-register file. 224 exactly filled
+# it and ptxas dropped the setmaxnreg pair, hanging the FlashAttention body.
+BODY_REGISTERS = 216
 PRODUCER_REGISTERS = 64
 
 
