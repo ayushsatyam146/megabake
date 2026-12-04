@@ -95,14 +95,51 @@ def layer_types(model: torch.nn.Module) -> list[str]:
     )
 
 
+# cuDNN's sublibraries in dependency order: graph first, ops before cnn/adv.
+_CUDNN_SUBLIBRARIES = (
+    "graph", "ops", "engines_precompiled", "engines_runtime_compiled",
+    "engines_tensor_ir", "heuristic", "cnn", "adv", "ext",
+)
+
+
+def _pin_wheel_cudnn() -> list[str]:
+    """Load every cuDNN sublibrary from the directory PyTorch's own
+    ``libcudnn.so.9`` came from, by absolute path, before cuDNN first runs.
+
+    cuDNN dlopens its sublibraries by soname, and ``LD_LIBRARY_PATH`` wins
+    over the wheel's RUNPATH. A system toolkit on that path (a CUDA 12.8 image
+    puts ``/usr/local/cuda/lib64``, with cuDNN 9.25 for CUDA 12, there) then
+    supplies sublibraries of another cuDNN build, and every cuDNN SDPA call
+    fails with ``CUDNN_STATUS_SUBLIBRARY_LOADING_FAILED``. A soname already
+    loaded is reused, so loading the wheel's copies first keeps the set whole.
+    Returns the libraries loaded; empty when PyTorch's cuDNN is not a wheel's."""
+    import ctypes
+
+    torch.backends.cudnn.version()  # loads PyTorch's libcudnn.so.9
+    with open("/proc/self/maps") as maps:
+        paths = {line.split()[-1] for line in maps if line.rstrip().endswith("/libcudnn.so.9")}
+    if len(paths) != 1:
+        return []
+    directory = Path(paths.pop()).parent
+    loaded = []
+    for name in _CUDNN_SUBLIBRARIES:
+        library = directory / f"libcudnn_{name}.so.9"
+        if library.exists():
+            ctypes.CDLL(str(library), mode=ctypes.RTLD_GLOBAL)
+            loaded.append(library.name)
+    return loaded
+
+
 @cache
 def _probe_cudnn_sdp() -> tuple[bool, str | None]:
     """Whether cuDNN's SDPA runs here: one ``[1, 4, 16, 64]`` BF16 call under
-    ``SDPBackend.CUDNN_ATTENTION``. It stays enabled when it works and is
-    disabled (SDPA then takes flash or memory-efficient attention) when its
-    sublibraries fail to load."""
+    ``SDPBackend.CUDNN_ATTENTION``, after ``_pin_wheel_cudnn``. It stays
+    enabled when it works and is disabled (SDPA then takes flash or
+    memory-efficient attention) when its sublibraries fail to load."""
     from torch.nn.attention import SDPBackend, sdpa_kernel
 
+    if sys.platform == "linux" and torch.backends.cudnn.is_available():
+        _pin_wheel_cudnn()
     try:
         query = torch.randn(1, 4, 16, 64, device="cuda", dtype=torch.bfloat16)
         with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
@@ -110,6 +147,14 @@ def _probe_cudnn_sdp() -> tuple[bool, str | None]:
         torch.cuda.synchronize()
     except Exception as error:  # noqa: BLE001 - any failure means cuDNN SDPA is unusable
         torch.backends.cuda.enable_cudnn_sdp(False)
+        # Inductor's FX-graph and AOTAutograd cache keys omit the SDPA backend
+        # flags, so a graph traced without cuDNN (memory-efficient attention)
+        # would be served to later runs that have it. Neither read nor write.
+        from torch._functorch import config as functorch_config
+        from torch._inductor import config as inductor_config
+
+        inductor_config.fx_graph_cache = False
+        functorch_config.enable_autograd_cache = False
         return False, f"{type(error).__name__}: {str(error).splitlines()[0][:300]}"
     torch.backends.cuda.enable_cudnn_sdp(True)
     return True, None
