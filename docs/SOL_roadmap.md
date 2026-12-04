@@ -13,9 +13,9 @@ Grid barriers are not the problem. Their release time is ~56 µs per token, and 
 
 Fixing the items below in order could take this cell to roughly **1,750–1,800 µs (85–88% of SOL)**. That figure is modelled from measured parts, not measured; see [the target](#what-the-fixes-add-up-to).
 
-## Status: rank 1 landed for SDPA (2026-12-03)
+## Status: rank 1 landed for SDPA (2026-12-03) and flex_attention (2026-12-04)
 
-Decode attention now runs FlashAttention's CuTe-DSL Hopper kernel inside the megakernel when the captured numerics are PyTorch SDPA's:
+Decode attention now runs FlashAttention's CuTe-DSL Hopper kernel inside the megakernel when the captured numerics are PyTorch SDPA's or flex_attention's (`FLASH_NUMERICS`):
 - **Provider:** `flash_decode`, in `bodies/cuda/sm90/flash_attention.py`.
 - **Kernel:** `bodies/cuda/sm90/flash_decode.py`, built on the upstream `flash-attn-4` release (`flash_attn.cute.flash_fwd_sm90`).
 
@@ -43,8 +43,18 @@ That is **−237 µs per token**. FlashAttention alone, standalone on the same s
 - **No wgmma serialization side effect:** the GEMM intervals are unchanged within 1 µs.
 
 **Scope**
-- **SDPA numerics only.** HF eager rounds scores to BF16. flex_attention rounds *normalized* probabilities. FlashAttention rounds the unnormalized `exp(s − m)` it feeds to P·V, so those policies stay on the `attention` provider.
-- The flex_attention cell this document measures is therefore still on the old body. Running the model with SDPA gets the new one.
+- **SDPA and flex_attention numerics only** (`flash_attention.FLASH_NUMERICS`, an explicit set; any other policy is refused, even one field away).
+  - flex_attention's uncompiled reference rounds *normalized* probabilities to BF16, FlashAttention the unnormalized `exp(s − m)` it feeds to P·V. Scores, statistics and accumulator are FP32 in both. Compiled flex (Inductor's `flex_attention`/`flex_decoding` templates, the baseline) rounds as FlashAttention does, so flex is admitted (2026-12-04).
+  - HF eager rounds scores to BF16 and stays on the `attention` provider.
+  - Windows, flex `score_mod`/`mask_mod` and bound masks are still refused by the other checks in `_flash_rejection`.
+- The flex_attention cell this document measures (decode check passing, untimed, 2026-12-04, cuDNN SDPA on):
+
+| Build | Kernel | vs Inductor flex (2,437 µs) | Attention interval (`--cta`, 16 layers) |
+|---|---|---|---|
+| Previous body (`attention_stateful_decode_rows`) | 2,611 µs | 0.93× | 1,038 µs, 44% of SOL |
+| FlashAttention body | **2,387–2,406 µs** (3 runs) | **1.01–1.02×** | **927 µs, 50% of SOL** |
+
+  The previous body also failed the decode check by one near-tie token (fp32 gap 0.1866 against a 0.1795 limit); the FlashAttention body passes.
 
 **Still open in attention**
 - Rank 2's wave tail: 256 items on 60 SMs, so 16 CTAs run a fifth item.
@@ -56,7 +66,7 @@ Ranked by **time saved per token** on this cell. **Ease runs from 1 to 10, where
 
 | Rank | What is going wrong | Est. saving | Ease (10 = easy) | Depends on |
 |---|---|---|---|---|
-| **1** | [Attention reads KV at ~55% of the per-SM rate](#1-attention-reads-kv-at-55-of-the-per-sm-rate) — **done for SDPA: −237 µs measured** | **280–370 µs** | **3** | — |
+| **1** | [Attention reads KV at ~55% of the per-SM rate](#1-attention-reads-kv-at-55-of-the-per-sm-rate) — **done for SDPA (−237 µs) and flex (−205 to −224 µs), measured** | **280–370 µs** | **3** | — |
 | **2** | [Attention: 256 items on 60 SMs = 5 passes where 4.27 would do](#2-attention-wave-quantization-256-items-on-60-sms) | **~170 µs** | **4** | new chunk/merge structure (shared with rank 1) |
 | **3** | [MLP work split: down is one 1 MB tile per CTA, gate_up is 2.13 waves](#3-mlp-work-split-down-unsplit-gate_up-in-213-waves) | **~150 µs** | **4** | U1 |
 | **4** | [Single-tile GEMMs (o_proj, q/k/v) are dominated by fixed per-tile cost](#4-single-tile-gemms-are-dominated-by-fixed-cost) | **~130 µs** | **5** | partly U1 |

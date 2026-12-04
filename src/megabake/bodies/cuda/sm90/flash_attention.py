@@ -18,11 +18,11 @@ The body around it is MegaBake's:
    Q/O tiles and pipeline barriers in the phase's shared scratch, the output
    stored straight to the attention output.
 
-Numerics are PyTorch SDPA's fused kernels' (``ops.attention.SDPA_NUMERICS``):
-FP32 scores and softmax, the unnormalized ``exp(s - max)`` rounded to BF16 as
-the P V operand, normalization last. Other policies (HF eager's BF16 scores,
-flex_attention's rounded normalized probabilities) stay on the ``attention``
-provider, as do windows, flex mods and bound masks.
+Numerics are FlashAttention's: FP32 scores and softmax, the unnormalized
+``exp(s - max)`` rounded to BF16 as the P V operand, normalization last. It
+serves the captured policies in ``FLASH_NUMERICS`` only (SDPA's and
+flex_attention's, see there); others (HF eager's BF16 scores) stay on the
+``attention`` provider, as do windows, flex mods and bound masks.
 
 MEGABAKE_FLASH_DECODE=0 (read when candidates are listed) turns it off.
 """
@@ -36,7 +36,13 @@ from dataclasses import replace
 from typing import Any
 
 from ....graph import Region
-from ....ops.attention import SDPA_NUMERICS, Attention, absorbed_kv_scatters
+from ....ops.attention import (
+    FLEX_NUMERICS,
+    SDPA_NUMERICS,
+    Attention,
+    NumericalPolicy,
+    absorbed_kv_scatters,
+)
 from ...interface import (
     BodyConfig,
     CandidateSet,
@@ -70,6 +76,34 @@ FLASH_MAX_TILE_N = 208
 FLASH_MIN_TILE_N = 64
 
 
+# The captured numerics policies FlashDecodeSm90 may serve. It keeps Q K^T,
+# the softmax statistics and the P V accumulator in FP32, and rounds only the
+# P V operand, the unnormalized exp(s - max), to BF16; normalization is last.
+# - SDPA_NUMERICS: PyTorch's fused SDPA kernels round exactly so.
+# - FLEX_NUMERICS: the same FP32 scores, statistics and accumulator; only the
+#   P V operand differs. flex's uncompiled reference rounds the normalized
+#   probability to BF16, while compiled flex (Inductor's flex_attention and
+#   flex_decoding templates: ``tl.dot(p.to(MATMUL_PRECISION), v)`` then
+#   ``acc / l_i``) rounds the unnormalized exp(s - max) as FlashAttention does.
+#   One BF16 rounding of a value in [0, 1] either way, so the error is the same
+#   size; decode is checked against an FP32 truth (backend_compare.py).
+# A policy outside this set is refused even where FlashAttention would be at
+# least as precise (HF eager's BF16 scores): admitting one means adding it here
+# with its reason, not loosening the comparison.
+FLASH_NUMERICS: frozenset[NumericalPolicy] = frozenset({SDPA_NUMERICS, FLEX_NUMERICS})
+
+
+def flash_numerics_rejection(numerics: NumericalPolicy) -> str | None:
+    """Why FlashDecodeSm90's rounding cannot stand in for ``numerics``, or None."""
+    if numerics in FLASH_NUMERICS:
+        return None
+    return (
+        "FlashAttention decode serves PyTorch SDPA's and flex_attention's numerics only "
+        f"(captured: scores {numerics.score_dtype}, statistics {numerics.statistics_dtype}, "
+        f"probabilities {numerics.probability_dtype}, accumulator {numerics.accumulator_dtype})"
+    )
+
+
 def flash_decode_enabled() -> bool:
     return os.environ.get("MEGABAKE_FLASH_DECODE", "1") == "1"
 
@@ -95,8 +129,9 @@ def _flash_rejection(program: Any, attention: Attention, policy: SelectionPolicy
     )
     if not policy.table_launch:
         return "FlashAttention decode runs in the table launch only"
-    if attention.numerics != SDPA_NUMERICS:
-        return "FlashAttention decode rounds as PyTorch SDPA's fused kernels only"
+    numerics = flash_numerics_rejection(attention.numerics)
+    if numerics is not None:
+        return numerics
     if program.store.dtype != "torch.bfloat16" or any(
         loads[load_id].dtype != "torch.bfloat16" for load_id in ("attention:q", "attention:k", "attention:v")
     ):

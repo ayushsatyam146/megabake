@@ -148,7 +148,9 @@ def test_static_cache_decode_absorbs_scatters_and_rope(shape, attention, ragged)
     assert compiled_kernel.generated.launch.launch_policy == "megabake_cooperative_table"
     assert not [phase.region_id for phase in phases if "index_put" in phase.region_id]
     assert not [phase.region_id for phase in phases if phase.region_id.endswith(":rope")]
-    expected_provider = "flash_decode" if attention == "sdpa" else "attention"
+    # FlashAttention serves SDPA's and flex_attention's numerics; HF eager's
+    # BF16 scores stay on the attention provider.
+    expected_provider = "flash_decode" if attention in {"sdpa", "flex_attention"} else "attention"
     attention_phases = [phase for phase in phases if phase.body.provider == expected_provider]
     assert len(attention_phases) == LAYERS
     assert not [
