@@ -49,22 +49,32 @@ def table_launch(monkeypatch):
     monkeypatch.setenv("MEGABAKE_GEMV", "0")
 
 
+def _quack() -> bool:
+    """MEGABAKE_QUACK_GEMM=1 runs the table GEMMs on quack's Hopper GEMM, which
+    has no producer ring, split-K, weight streaming or norm folding: tests of
+    those G0 features check only their numerics under it."""
+    return os.environ.get("MEGABAKE_QUACK_GEMM") == "1"
+
+
 def _assert_tuned_table_projections(backend) -> None:
     compiled = backend.megabake_last_compiled
     launch = compiled.generated.launch
     assert launch.launch_policy == "megabake_cooperative_table"
-    gemm_phases = [phase for phase in compiled.plan.phases if phase.body.provider == "g0_range"]
+    quack = _quack()
+    provider, prefix = ("quack_sm90", "quack") if quack else ("g0_range", "g0_range")
+    gemm_phases = [phase for phase in compiled.plan.phases if phase.body.provider == provider]
     assert len(gemm_phases) == PROJECTIONS
     assert not any(phase.body.name == "generic_contraction" for phase in compiled.plan.phases)
     assert len(launch.gemm_table) == PROJECTIONS
     # O and down add the residual in their epilogues; gate and up run as one
     # paired GEMM whose epilogue applies SiLU and the product.
     names = [phase.body.name for phase in gemm_phases]
-    assert names.count("g0_range_swapab_16x64_epilogue") == 2 * LAYERS
-    assert names.count("g0_range_swapab_16x64_paired_epilogue") == LAYERS
+    assert names.count(f"{prefix}_swapab_16x64_epilogue") == 2 * LAYERS
+    assert names.count(f"{prefix}_swapab_16x64_paired_epilogue") == LAYERS
     # Equal shapes share one variant whatever their epilogues: Q/O, K/V,
-    # gate/up, down, and vocabulary.
-    assert len(launch.gemm_template_phases) == 5
+    # gate/up, down, and vocabulary. quack loads O's residual as its C
+    # operand, which makes O a variant of its own.
+    assert len(launch.gemm_template_phases) == (6 if quack else 5)
     assert compiled.plan.launch.grid_size == compiled.resources.max_cooperative_workers
     assert compiled.resources.local_memory_bytes_per_thread <= 64
     trace = backend.megabake_last_trace[-1]
@@ -177,6 +187,8 @@ def test_forced_split_k_ring_takes_wide_token_tiles(tmp_path, table_launch, monk
         exact = exact_model(input_ids, mask).logits
     error = (actual - exact).norm() / exact.norm()
     assert error <= 1.25 * (expected - exact).norm() / exact.norm() + 1e-3
+    if _quack():
+        return
     compiled = backend.megabake_last_compiled
     names = [phase.body.name for phase in compiled.plan.phases if phase.body.provider == "g0_range"]
     assert len(names) == PROJECTIONS
@@ -193,6 +205,8 @@ def test_table_launch_streams_weights_in_stateful_decode(tmp_path, table_launch,
     backend = _run_stateful_decode(tmp_path)
 
     _assert_tuned_table_projections(backend)
+    if _quack():
+        return
     generated = backend.megabake_last_compiled.generated
     # Every barrier before a GEMM interval streams, and every variant streams
     # somewhere: Q/O, K/V, gate/up, down and the vocabulary projection.
@@ -305,6 +319,8 @@ def test_forced_split_k_decode_matches_fp32_like_eager(tmp_path, table_launch, m
         runs = [_decode_steps(optimized, model, exact_model, 6)[0] for _ in range(2)]
     for first, second in zip(*runs, strict=True):
         assert torch.equal(first, second)
+    if _quack():
+        return
     names = [phase.body.name for phase in backend.megabake_last_compiled.plan.phases if phase.body.provider == "g0_range"]
     assert len(names) == PROJECTIONS
     assert all("_k" in name for name in names), names
@@ -335,7 +351,8 @@ def test_spread_split_k_matches_fixed_owner(tmp_path, table_launch, monkeypatch)
                 outputs.append(
                     optimized(torch.tensor([[token]], device="cuda"), torch.tensor([[position]], device="cuda"), *state).clone()
                 )
-        assert ("split_spread=True" in backend.megabake_last_compiled.generated.source) == (spread == "1")
+        if not _quack():
+            assert ("split_spread=True" in backend.megabake_last_compiled.generated.source) == (spread == "1")
         results[spread] = (outputs, [tensor.clone() for tensor in state])
     for first, second in zip(results["0"][0], results["1"][0], strict=True):
         assert torch.equal(first, second)
@@ -363,6 +380,8 @@ def test_folded_norms_decode_as_close_to_fp32_as_eager(tmp_path, table_launch, m
         runs = [_decode_steps(optimized, model, exact_model, 6)[0] for _ in range(2)]
     for first, second in zip(*runs, strict=True):
         assert torch.equal(first, second)
+    if _quack():
+        return
     compiled = backend.megabake_last_compiled
     assert sum(bool(phase.folded) for phase in compiled.plan.phases) == 2 * LAYERS
     assert "fold=True" in compiled.generated.source

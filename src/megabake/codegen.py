@@ -1019,6 +1019,13 @@ def _emit_table_module(
                 for load in fused_loads
             )
             gemm_scratch_bytes.add(phase.body.scratch.size_bytes)
+            # quack loads an output-indexed epilogue operand (a residual) as
+            # its C operand: variants differ by which operand that is.
+            c_operand = (
+                gemm_impl.c_operand_index(fused_loads, fused_layouts, rows, columns, paired)
+                if fused and hasattr(gemm_impl, "c_operand_index")
+                else None
+            )
             gemm_key = (
                 tile,
                 phase.body.scratch.size_bytes,
@@ -1028,6 +1035,7 @@ def _emit_table_module(
                 splits,
                 bias,
                 paired,
+                c_operand,
             )
             if gemm_key not in gemm_variants:
                 gemm_variant = len(gemm_variants)
@@ -1054,6 +1062,8 @@ def _emit_table_module(
                     "swap_ab": swap_ab,
                     "bias": bias,
                     "paired": paired,
+                    "c_operand": c_operand,
+                    "mnk": gemm_shapes[gemm_variant][:3],
                 }
             gemm_variant = gemm_variants[gemm_key]
             epilogue_kind = 0
@@ -1570,6 +1580,8 @@ def _emit_table_module(
     token_rows = {tile[1] for tile in gemm_kernel_tiles.values()}
     producer = (
         has_gemm
+        # quack GEMMs (bodies/cuda/sm90/quack_table.py) do not use the ring.
+        and (gemm_impl is None or getattr(gemm_impl, "USES_PRODUCER_RING", True))
         and not streaming
         and producer_warp_enabled()
         and plan.launch.threads_per_block % 128 == 0
@@ -1633,7 +1645,31 @@ def _emit_table_module(
         raise UnsupportedCodegen(
             "counted GEMMs wait in the ring-mode B loader; set MEGABAKE_COUNTED_GEMM=0"
         )
-    launch_threads = plan.launch.threads_per_block + (128 if producer else 0)
+    # quack GEMMs share one stage buffer sized to the shared memory the other
+    # bodies leave (quack_table.shared_capacity); decode attention borrows it
+    # outside GEMM phases. The producer warpgroup stays in the CTA, idle, so
+    # the role split's register budget (216/64) holds as with G0's ring.
+    quack_capacity = None
+    if gemm_impl is not None and hasattr(gemm_impl, "shared_capacity"):
+        target = plan.selection.target
+        budget = target.max_shared_memory_per_cta if target is not None else 227 * 1024
+        generic_bytes = _generic_scratch_bytes(
+            _representative_scratch_plan(plan, representative_phases), scratch_elements
+        )
+        try:
+            quack_capacity = gemm_impl.shared_capacity(budget - generic_bytes - 1024)
+        except ValueError as error:
+            raise UnsupportedCodegen(str(error)) from error
+        for spec in gemm_variant_specs.values():
+            spec["capacity"] = quack_capacity
+    role_split = producer or (
+        quack_capacity is not None
+        and gemm_impl.keeps_producer_warpgroup()
+        and producer_warp_enabled()
+        and plan.launch.threads_per_block % 128 == 0
+        and plan.launch.threads_per_block <= 256
+    )
+    launch_threads = plan.launch.threads_per_block + (128 if role_split else 0)
     for gemm_variant, spec in gemm_variant_specs.items():
         kinds = variant_epilogues.get(gemm_variant, [])
         epilogues = "".join(
@@ -1748,6 +1784,20 @@ def _emit_table_module(
                 ),
                 *epilogue_state,
                 *(
+                    [
+                        "                prefetch=(",
+                        "                    addresses[phase_table[phase, __QUACK_PREFETCH_COLUMN__]],",
+                        "                    phase_table[phase, __QUACK_PREFETCH_COLUMN__ + 1],",
+                        "                    phase_table[phase, __QUACK_PREFETCH_COLUMN__ + 2],",
+                        "                    phase_table[phase, __QUACK_PREFETCH_COLUMN__ + 3],",
+                        "                ),",
+                    ]
+                    if gemm_impl is not None
+                    and getattr(gemm_impl, "RUN_TABLE_PREFETCH", False)
+                    and gemm_impl.prefetch_enabled()
+                    else []
+                ),
+                *(
                     ["                stream_tag=phase_table[phase, 6] + 1,"]
                     if gemm_variant in streamed_variants
                     else []
@@ -1783,6 +1833,16 @@ def _emit_table_module(
             ],
         )
 
+    # Cross-phase weight prefetch for table GEMMs (quack): one trailing
+    # phase-table tuple per phase with the next table GEMM's A address slot,
+    # M, row stride in bytes, and row bytes to prefetch (0 when none).
+    gemm_prefetch = _next_table_gemm_prefetch(
+        plan,
+        gemm_of_phase,
+        gemm_rows,
+        gemm_shapes,
+        row_bytes=int(os.environ.get("MEGABAKE_QUACK_PREFETCH_ROW_BYTES", "512")),
+    )
     width = max(len(row) for row in phase_rows)
     # Barriers of one call get dense ordinals: the address barrier, the GEMM
     # descriptor barrier, then each phase barrier in order. Column 1 of a
@@ -1808,6 +1868,49 @@ def _emit_table_module(
     prefetch_column = fold_column + (3 if fold_rows else 0)
     # Then, with partitioned intervals, each phase's worker cap (0: all).
     cap_column = prefetch_column + (len(_NO_PREFETCH) if prefetch_rows else 0)
+    # Trailing quack cross-phase prefetch columns (see _next_table_gemm_prefetch).
+    gemm_prefetch_column = (
+        width
+        + 1
+        + (1 if streaming else 0)
+        + 1
+        + (2 if split_waits else 0)
+        + (3 if fold_rows else 0)
+        + (len(_NO_PREFETCH) if prefetch_rows else 0)
+        + (1 if partitions else 0)
+    )
+    # Opt-in strided CTA mapping for a lone table GEMM in its interval whose
+    # units are less than half the grid. Active CTAs are item*stride instead
+    # of 0..units-1, spreading them over GPCs/L2 partitions.
+    stride_column = gemm_prefetch_column + 4
+    stride_columns: dict[int, int] = {}
+    if os.environ.get(
+        "MEGABAKE_STRIDED_PHASES",
+        "1" if os.environ.get("MEGABAKE_QUACK_GEMM", "0") == "1" else "0",
+    ) == "1":
+        workers = plan.launch.grid_size
+        group: list[Any] = []
+
+        def _close_stride(group: list[Any]) -> None:
+            if len(group) != 1:
+                return
+            phase = group[0]
+            units = phase_units[phase.index]
+            if (
+                phase.index in gemm_of_phase
+                and not phase.recompute
+                and phase.index not in partitions
+                and units > 0
+                and units * 2 < workers
+            ):
+                stride_columns[phase.index] = workers // units
+
+        for phase in plan.phases:
+            group.append(phase)
+            if phase.barrier is not None:
+                _close_stride(group)
+                group = []
+        _close_stride(group)
     phase_table = tuple(
         row
         + (0,) * (width - len(row))
@@ -1830,6 +1933,8 @@ def _emit_table_module(
         + (fold_rows.get(plan.phases[index].index, (0, 0, 0)) if fold_rows else ())
         + (prefetch_rows.get(index, _NO_PREFETCH) if prefetch_rows else ())
         + ((partitions.get(plan.phases[index].index, (0, 0))[0],) if partitions else ())
+        + gemm_prefetch[plan.phases[index].index]
+        + (stride_columns.get(plan.phases[index].index, 0),)
         for index, row in enumerate(phase_rows)
     )
     # Resolved slot addresses: the slot behind each phase's tensor column
@@ -1886,9 +1991,11 @@ def _emit_table_module(
         # union of every variant's buffers.
         shared_memory_bytes = (
             (
+                gemm_impl.shared_bytes(quack_capacity)
+                if quack_capacity is not None
                 # Ring: mbarriers in the first KiB, then the A pages, B slots
                 # and the epilogue stages.
-                1024 + ring_pages * ring_page_bytes + ring_epilogue_bytes
+                else 1024 + ring_pages * ring_page_bytes + ring_epilogue_bytes
                 if ring_pages
                 else table_gemm_shared_bytes(
                     tuple(gemm_kernel_tiles.values()), next(iter(gemm_scratch_bytes))
@@ -1916,7 +2023,9 @@ def _emit_table_module(
         for runner_id, _, lines in runner_variants.values()
     ).replace(_HEAD_PUBLISH_COLUMN, str(head_publish_column)).replace(
         _SPLIT_WAIT_COLUMN, str(split_wait_column)
-    ).replace(_FOLD_COLUMN, str(fold_column))
+    ).replace(_FOLD_COLUMN, str(fold_column)).replace(
+        _QUACK_PREFETCH_COLUMN, str(gemm_prefetch_column)
+    )
     # Per-call boundary addresses arrive through a host-mapped ring of
     # buffers whose base never changes; the call counter selects this call's
     # entry, whose first word repeats the counter. The first CTA checks it and
@@ -2019,6 +2128,9 @@ def _emit_table_module(
         if attention_staging_bytes
         else "    _attention_staging = None\n"
     )
+    if quack_capacity is not None:
+        attention_staging_bytes = quack_capacity
+        attention_staging = f"    _attention_staging = {gemm_impl.staging_pointer()}\n"
     if not attention_staging_bytes and staged_head_dim:
         # No ring to lend from (every decode projection a warp-row
         # contraction): staged attention gets a buffer of its own, as many
@@ -2059,7 +2171,8 @@ def _emit_table_module(
             + "".join(f"_gemm_{variant}, " for variant in range(len(gemm_shapes)))
             + "))\n"
             "    )\n"
-            if paired_variants or ring_pages
+            if (paired_variants or ring_pages) and quack_capacity is None
+            # quack variants of one launch share one storage struct.
             else "    _gemm_scratch = cutlass.utils.SmemAllocator().allocate(_gemm_0.shared_storage)\n"
         )
         if has_gemm
@@ -2080,6 +2193,13 @@ def _emit_table_module(
         + (
             f"                    addresses[gemm_table[gemm, {GEMM_SECOND_A_COLUMN}] - 1],\n"
             if variant in paired_variants
+            else ""
+        )
+        + (
+            # The C operand: fused slot c_operand of the GEMM row.
+            "                    epilogue_c_address=addresses[gemm_table[gemm, "
+            f"{GEMM_SECOND_A_COLUMN + 2 + gemm_variant_specs[variant]['c_operand']}]],\n"
+            if gemm_variant_specs[variant].get("c_operand") is not None
             else ""
         )
         + "                )"
@@ -2109,7 +2229,7 @@ def _emit_table_module(
             # Descriptors are published: release the producer warp.
             f"    cute.arch.barrier_arrive(barrier_id={PRODUCER_START_BARRIER}, "
             f"number_of_threads={plan.launch.threads_per_block + 32})\n"
-            if producer
+            if role_split
             else ""
         )
         if has_gemm
@@ -2262,7 +2382,7 @@ def megabake_kernel(
     _ordinal = _call * cutlass.Int32({barrier_epochs})
     # Stall records (X0.3) go to the pinned tail of the dynamic-address ring.
     _stall_base = dynamic_addresses + cutlass.Int64({DYNAMIC_ADDRESS_RING * ring_words * 8})
-{_prelude_allocations(scratch_prelude) + gemm_scratch + attention_staging + _ROLE_SPLIT + _prelude_rest(scratch_prelude) if producer else scratch_prelude + chr(10) + gemm_scratch + attention_staging}
+{_prelude_allocations(scratch_prelude) + gemm_scratch + attention_staging + _ROLE_SPLIT + _prelude_rest(scratch_prelude) if role_split else scratch_prelude + chr(10) + gemm_scratch + attention_staging}
 {"".join(body_definitions)}
     # Publish this call's boundary addresses before any phase reads them.
     if _block == 0:
@@ -2284,7 +2404,15 @@ def megabake_kernel(
         _units = cute.arch.make_warp_uniform(phase_table[phase, {width}])
 {_cta_timer_stamp(f"{1 + 2 * len(plan.phases)} + phase", "        ") if 3 * len(plan.phases) + 1 <= CTA_TIMER_STRIDE else ""}        _rotated = (_block + workers - _rotation) % workers
         _workers = workers
-{_partition_source(cap_column) if partitions else ""}        if _rotation < 0:
+{_partition_source(cap_column) if partitions else ""}        _stride = phase_table[phase, {stride_column}]
+        if _stride > 1:
+            _strided = _block // _stride
+            _rotated = _units
+            if (_block % _stride) == 0:
+                if _strided < _units:
+                    _rotated = _strided
+            _workers = workers
+        if _rotation < 0:
             # A recompute phase: this CTA runs every tile itself.
             _rotated = cutlass.Int32(0)
             _workers = cutlass.Int32(1)
@@ -2324,6 +2452,14 @@ def launch(
 {launch_smem}        stream=stream,
     )
 """
+    if role_split and not producer:
+        # quack launches: the producer warpgroup only meets the handshake.
+        source = _split_roles(
+            source,
+            plan.launch.threads_per_block // 32,
+            f"            cute.arch.barrier(barrier_id={PRODUCER_START_BARRIER}, "
+            f"number_of_threads={plan.launch.threads_per_block + 32})\n",
+        )
     if producer:
         source = _split_roles(
             source,
@@ -2387,7 +2523,7 @@ def launch(
         gemm_splits=tuple(gemm_splits),
         phase_float_elements=float_elements,
         phase_counter_count=counter_count,
-        producer_warp=producer,
+        producer_warp=role_split,
         ring_pages=ring_pages,
     )
     return source, launch_metadata, _source_map(source, plan, phase_records)
@@ -2396,6 +2532,7 @@ def launch(
 # Placeholder in runner lines for the phase table's head-publish column,
 # whose index is known only once every row is.
 _HEAD_PUBLISH_COLUMN = "__HEAD_PUBLISH_COLUMN__"
+_QUACK_PREFETCH_COLUMN = "__QUACK_PREFETCH_COLUMN__"
 _SPLIT_WAIT_COLUMN = "__SPLIT_WAIT_COLUMN__"
 _FOLD_COLUMN = "__FOLD_COLUMN__"
 
@@ -2504,6 +2641,36 @@ def _balanced_interval_starts(
         for position, size in enumerate(units):
             load[(best + position) % workers] += size
     return starts
+
+
+def _next_table_gemm_prefetch(
+    plan: KernelPlan,
+    gemm_of_phase: Mapping[int, int],
+    gemm_rows: Sequence[tuple[int, ...]],
+    gemm_shapes: Sequence[tuple[int, int, int, bool]],
+    row_bytes: int = 2048,
+) -> dict[int, tuple[int, int, int, int]]:
+    """{phase index: (A slot, M, row stride bytes, row bytes to prefetch)}
+    for the next table GEMM after that phase. A quack phase's otherwise idle
+    warps prefetch those weight rows into L2 while it runs; the tile rows are
+    the CTA's first-wave tile, so collectively CTAs cover the first
+    ``workers`` tiles. (0, 0, 0, 0) when there is no later table GEMM."""
+    gemm_phases = sorted(gemm_of_phase)
+    rows: dict[int, tuple[int, int, int, int]] = {}
+    next_gemm = len(gemm_phases)
+    for phase in reversed(plan.phases):
+        info = (0, 0, 0, 0)
+        while next_gemm > 0 and gemm_phases[next_gemm - 1] > phase.index:
+            next_gemm -= 1
+        if next_gemm < len(gemm_phases):
+            gemm = gemm_of_phase[gemm_phases[next_gemm]]
+            row = gemm_rows[gemm]
+            shape = gemm_shapes[row[0]]
+            stride = shape[2] * 2
+            width = min(row_bytes, stride) // 128 * 128
+            info = (row[1], shape[0], stride, width)
+        rows[phase.index] = info
+    return rows
 
 
 def _weight_stream_schedule(

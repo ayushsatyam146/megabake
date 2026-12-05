@@ -86,6 +86,18 @@ def make_plan_key(
         "stall_timeout_ns": stall_timeout_ns(),
         "stall_inject": stall_inject_phase(),
         "producer_warp": producer_warp_enabled(),
+        # quack GEMM bodies (bodies/cuda/sm90/quack_gemm.py) and their shell knobs.
+        "quack_gemm": (
+            os.environ.get("MEGABAKE_QUACK_GEMM", "0"),
+            os.environ.get("MEGABAKE_QUACK_SHARED_BYTES"),
+            os.environ.get("MEGABAKE_QUACK_PRODUCER", "1"),
+            os.environ.get("MEGABAKE_QUACK_PREFETCH", "1"),
+            os.environ.get("MEGABAKE_QUACK_PREFETCH_ROW_BYTES", "512"),
+            os.environ.get(
+                "MEGABAKE_STRIDED_PHASES",
+                "1" if os.environ.get("MEGABAKE_QUACK_GEMM", "0") == "1" else "0",
+            ),
+        ),
         # The ring with split-K and wide token tiles changes splits and the producer.
         "ring_split": os.environ.get("MEGABAKE_RING_SPLIT", "1"),
         # The spread split-K fixup changes every split GEMM's kernel.

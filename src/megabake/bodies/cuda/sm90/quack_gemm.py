@@ -1,0 +1,899 @@
+"""quack's Hopper GEMM (``quack.gemm_sm90.GemmSm90``) as a MegaBake table-GEMM body.
+
+quack's kernel is a whole kernel: it allocates its shared memory, launches its
+own persistent grid, splits registers with ``setmaxnreg``, schedules tiles
+through a shared-memory scheduler pipeline fed by ``blockIdx.z``, and carries
+its TMA descriptors as kernel parameters. Inside the persistent megakernel
+none of that holds: a GEMM phase runs on the 256 body threads of a CTA that
+also holds MegaBake's producer warpgroup, borrows shared memory, gets its
+tiles as ``block, block + workers, ...``, and reads per-phase TMA descriptors
+from a global table (one launch holds a hundred GEMM phases, far past the
+4 KB parameter limit).
+
+``QuackGemmSm90`` keeps quack's machinery and replaces only the kernel shell,
+the pattern of ``flash_decode.FlashDecodeSm90``:
+
+- ``prepare`` (host, inside ``launch``): ``GemmSm90.__call__`` up to the
+  launch: attributes, stage counts (within the lent capacity), shared-memory
+  layouts and TMA atom templates for A, B and D.
+- ``build_quack_table_descriptors``: one warp writes a phase's A/B/D (and
+  second A) descriptors into MegaBake's descriptor table from those templates.
+- ``run_table`` (device, per phase): ``GemmSm90.kernel``'s structure on the
+  lent shared memory: quack's ``load_tma`` (copies naming the table
+  descriptors through ``tma_desc_ptr``), ``mma``, its AB pipeline and its
+  R2S + TMA-store ``epilogue``, unchanged. Differences: no ``SmemAllocator``,
+  no ``setmaxnreg``, no PDL, no cluster, mbarriers initialised per phase, and
+  ``MegakernelTileScheduler`` over the phase's tile range instead of the
+  shared-memory scheduler pipeline.
+
+MegaBake's fused epilogues (residual, SiLU*up, any graph ``post``) run in
+quack's ``epi_visit_subtile`` hook on the accumulator fragment, one generated
+function call per output element, exactly as G0 evaluates them. A paired GEMM
+(gate/up) stacks 64 rows of each weight in a 128-row A stage (two TMA copies
+per stage), so one MMA warpgroup holds both accumulators of an output in one
+thread; its epilogue combines the two 64-row halves into one 64-row D tile.
+
+quack is Apache-2.0 (Copyright (c) 2025-2026, QuACK team); nothing here
+modifies or monkeypatches it: this module subclasses ``GemmDefaultSm90`` and
+calls its methods.
+"""
+
+
+import os
+from functools import partial
+
+import cutlass
+import cutlass.cute as cute
+import cutlass.pipeline as pipeline
+from cutlass import BFloat16, Boolean, Float32, Int32, Int64, const_expr
+from cutlass.cute.nvgpu import cpasync
+from cutlass.utils import LayoutEnum
+
+from quack import copy_utils
+from quack import sm90_utils as quack_sm90_utils
+from quack.gemm_default_epi import GemmDefaultSm90
+from quack.pipeline import PipelineTmaAsync, make_pipeline_state
+from quack.sm90_utils import partition_for_epilogue
+from quack.tile_scheduler import WorkTileInfo
+
+from ....runtime import trap_if
+from .gemm import table_descriptor
+
+# Named barrier the 256 body threads meet at after the per-phase mbarrier
+# init and again before the phase returns. The megakernel uses 0 (CTA sync)
+# and 7 (producer start); quack's epilogue barrier is 1 and FlashAttention's
+# are 1-6, all completed within their phase.
+PHASE_BARRIER = 8
+BODY_THREADS = 256
+# mbarrier slots at the head of the shared storage: full + empty per stage.
+MAX_STAGES = 48
+
+# Shared memory a quack GEMM phase takes when codegen does not size it.
+QUACK_TABLE_SHARED_BYTES = int(os.environ.get("MEGABAKE_QUACK_SHARED_BYTES", 160 * 1024))
+
+
+def quack_gemm_enabled() -> bool:
+    """MEGABAKE_QUACK_GEMM=1 routes table-launched Hopper GEMMs to this body."""
+    return os.environ.get("MEGABAKE_QUACK_GEMM", "0") == "1"
+
+
+def quack_shared_storage(capacity: int):
+    """The shared storage every quack variant of one launch shares: the
+    mbarriers, then ``capacity`` bytes (1024-aligned) that each variant
+    carves into its epilogue, A and B stages."""
+
+    @cute.struct
+    class QuackSharedStorage:
+        mbar: cute.struct.MemRange[Int64, 2 * MAX_STAGES]
+        data: cute.struct.Align[cute.struct.MemRange[cutlass.Int8, capacity], 1024]
+
+    return QuackSharedStorage
+
+
+def _round_up(value: int, alignment: int = 1024) -> int:
+    return -(-value // alignment) * alignment
+
+
+class MegakernelTileScheduler:
+    """quack's tile-scheduler interface over a megakernel phase's tile range:
+    a CTA takes tiles ``first, first + stride, ...`` below ``total``; tile
+    ``t`` is output tile ``(t % tiles_m, t // tiles_m)``. Every warp walks the
+    range itself, so quack's shared-memory scheduler pipeline is not used."""
+
+    def __init__(
+        self,
+        tile_idx: Int32,
+        num_tiles_executed: Int32,
+        total: Int32,
+        stride: Int32,
+        tiles_m: Int32,
+        *,
+        loc=None,
+        ip=None,
+    ):
+        self._tile_idx = tile_idx
+        self.num_tiles_executed = num_tiles_executed
+        self._total = total
+        self._stride = stride
+        self._tiles_m = tiles_m
+        self._loc = loc
+
+    @staticmethod
+    def create(first: Int32, total: Int32, stride: Int32, tiles_m: Int32):
+        return MegakernelTileScheduler(Int32(first), Int32(0), Int32(total), Int32(stride), Int32(tiles_m))
+
+    def initial_work_tile_info(self, *, loc=None, ip=None) -> WorkTileInfo:
+        return self.get_current_work()
+
+    def get_current_work(self, *, loc=None, ip=None) -> WorkTileInfo:
+        pid_n = self._tile_idx // self._tiles_m
+        pid_m = self._tile_idx - pid_n * self._tiles_m
+        return WorkTileInfo((pid_m, pid_n, None, Int32(0)), self._tile_idx < self._total)
+
+    def advance_to_next_work(self, is_scheduler_warp=False, *, advance_count: int = 1, loc=None, ip=None):
+        self._tile_idx += self._stride * advance_count
+        self.num_tiles_executed += Int32(advance_count)
+
+    def get_split_k_tile_range(self, k_tile_total, split_idx, *, loc=None, ip=None):
+        return Int32(0), k_tile_total
+
+    def producer_tail(self):
+        pass
+
+    def __extract_mlir_values__(self):
+        values = []
+        for value in (self._tile_idx, self.num_tiles_executed, self._total, self._stride, self._tiles_m):
+            values += cutlass.extract_mlir_values(value)
+        return values
+
+    def __new_from_mlir_values__(self, values):
+        fields = [self._tile_idx, self.num_tiles_executed, self._total, self._stride, self._tiles_m]
+        rebuilt = []
+        for field in fields:
+            count = len(cutlass.extract_mlir_values(field))
+            rebuilt.append(cutlass.new_from_mlir_values(field, values[:count]))
+            values = values[count:]
+        return MegakernelTileScheduler(*rebuilt, loc=self._loc)
+
+
+class _Element:
+    """A tensor binding of the generated epilogue that reads one value: the
+    C register of the output element being finished."""
+
+    def __init__(self, value):
+        self.value = value
+
+    def __getitem__(self, coord):
+        return self.value
+
+
+class QuackGemmSm90(GemmDefaultSm90):
+    """quack's SM90 GEMM in a MegaBake table launch: BF16, FP32 accumulation,
+    swapAB (A = weight rows on M, B = token rows on N, D = the transposed
+    output, M-major), one MMA warpgroup (tile_m 64, or 128 = 64 + 64 for a
+    paired GEMM), cluster 1, no pingpong, split-K 1."""
+
+    def __init__(
+        self,
+        tile_n: int = 32,
+        *,
+        paired: bool = False,
+        bias_features: int = 0,
+        epilogues=(),
+        c_operand: int | None = None,
+        capacity: int = QUACK_TABLE_SHARED_BYTES,
+        mnk: tuple[int, int, int] | None = None,
+    ):
+        tile_m = 128 if paired else 64
+        super().__init__(
+            Float32,
+            BFloat16,
+            (tile_m, tile_n, 64),
+            (1, 1, 1),
+            pingpong=False,
+            is_persistent=True,
+            use_pdl=False,
+            split_k=1,
+        )
+        if paired:
+            # One warpgroup computes both 64-row halves: the WGMMA atom
+            # repeats along M, so a thread holds row r of the gate and of the
+            # up product (the MegaBake paired-epilogue contract).
+            self.atom_layout_mnk = (1, 1, 1)
+            self.mma_warp_groups = 1
+            self.threads_per_cta = 2 * self.num_threads_per_warp_group
+            self.num_epi_warps = 4
+            self.epilogue_barrier = pipeline.NamedBarrier(
+                barrier_id=int(self.epilogue_barrier.barrier_id), num_threads=128
+            )
+            self.ab_load_warp_id = 4
+        assert self.mma_warp_groups == 1 and self.threads_per_cta == BODY_THREADS
+        self.paired = paired
+        self.bias_features = bias_features
+        self.epilogues = tuple(epilogues)
+        # Index, in every epilogue kind's tensors, of the operand read at the
+        # output coordinates (the residual): loaded as quack's C operand.
+        assert c_operand is None or (epilogues and not paired)
+        self.c_operand = c_operand
+        self.capacity = capacity
+        # Problem shape (M features, N tokens, K). Given, the TMA templates
+        # get static layouts: shapes, tile counts and offsets are then
+        # constants instead of kernel parameters the phase loop keeps live.
+        self.mnk = mnk
+        self.shared_storage = quack_shared_storage(capacity)
+        # Rows of one output (D) tile: a paired tile's halves make one.
+        self.out_tile_m = 64
+
+    # ---------------------------------------------------------------- setup
+    def _compute_stages(self, *args, **kwargs):
+        """quack's stage heuristic within the lent capacity (its smem budget
+        argument is the device's; the mbarriers live outside ``data``)."""
+        args = list(args)
+        args[7] = self.capacity + 1024
+        return GemmDefaultSm90._compute_stages.__func__(type(self), *args, **kwargs)
+
+    def _configure(self):
+        """``GemmSm90.__call__``'s static setup for the swapAB decode GEMM.
+        Layouts and copies are IR values, so ``prepare`` (host) and
+        ``run_table`` (device) each build their own."""
+        self.a_dtype = self.b_dtype = self.d_dtype = BFloat16
+        self.c_dtype = BFloat16 if self.c_operand is not None else None
+        self.sf_dtype = None
+        self.a_smem_dtype = self.b_smem_dtype = BFloat16
+        self.a_tma_internal_dtype = self.b_tma_internal_dtype = None
+        self.a_layout = LayoutEnum.ROW_MAJOR  # K-major weight
+        self.b_layout = LayoutEnum.ROW_MAJOR  # K-major activation
+        self.d_layout = LayoutEnum.COL_MAJOR  # swapAB: D = output^T, M-major
+        # C (the residual) is the output's layout: output^T, M-major.
+        self.c_layout = LayoutEnum.COL_MAJOR if self.c_operand is not None else None
+        self.varlen_m = self.varlen_k = False
+        epilogue_args = self.EpilogueArguments()
+        self._setup_attributes(epilogue_args)
+        assert self.ab_stage + self.epi_c_stage <= MAX_STAGES
+        self.epilogue_params = self.epi_to_underlying_arguments(epilogue_args)
+        self.epi_load_bytes_per_stage = (
+            cute.size_in_bytes(BFloat16, cute.slice_(self.epi_c_smem_layout_staged, (None, None, 0)))
+            if self.c_operand is not None
+            else 0
+        )
+        a_bytes = cute.size_in_bytes(BFloat16, cute.slice_(self.a_smem_layout_staged, (None, None, 0)))
+        b_bytes = cute.size_in_bytes(BFloat16, cute.slice_(self.b_smem_layout_staged, (None, None, 0)))
+        self.num_tma_load_bytes = a_bytes + b_bytes
+        # Byte offsets in the lent ``data``: D stages, C stages, A, then B.
+        self.d_offset = 0
+        self.c_offset = _round_up(cute.cosize(self.epi_smem_layout_staged) * 2)
+        self.a_offset = self.c_offset + (
+            _round_up(cute.cosize(self.epi_c_smem_layout_staged) * 2) if self.c_operand is not None else 0
+        )
+        self.b_offset = self.a_offset + _round_up(cute.cosize(self.a_smem_layout_staged) * 2)
+        used = self.b_offset + cute.cosize(self.b_smem_layout_staged) * 2
+        assert used <= self.capacity, (used, self.capacity)
+        # TMA writes A in 64-row boxes. A paired stage s is half-stages 2s
+        # (gate) and 2s + 1 (up) of a 64-row layout over the same memory: the
+        # swizzle atoms stack along M, so rows 64-127 of a stage start where
+        # the next 64-row stage would.
+        self.a_tma_smem_layout_staged = (
+            self._make_smem_layouts(
+                (64, *self.cta_tile_shape_mnk[1:]),
+                self.epi_tile,
+                BFloat16,
+                self.a_layout,
+                BFloat16,
+                self.b_layout,
+                2 * self.ab_stage,
+                BFloat16,
+                self.d_layout,
+                self.epi_stage,
+                None,
+                None,
+                0,
+            )[0]
+            if self.paired
+            else self.a_smem_layout_staged
+        )
+        if self.paired:
+            # D tiles hold 64 outputs: row r of both products.
+            self.epi_tile = (64, self.epi_tile[1])
+
+    @cute.jit
+    def prepare(self, a: cute.Tensor, b: cute.Tensor, c: cute.Tensor, max_active_clusters):
+        """TMA atom templates for A (weight, (M, K, 1)), B (activation,
+        (N, K, 1)) and D (output^T, (M, N, 1), M-major); descriptors are
+        rewritten per phase by ``build_quack_table_descriptors``."""
+        self._configure()
+        if const_expr(self.mnk is not None):
+            m, n, k = self.mnk
+            # Build the atom with an N at least one TMA box wide: a static
+            # one-token (N=1) layout yields a degenerate tensormap. The
+            # descriptor is updated to the real (possibly 1) shape per phase.
+            n_atom = max(n, 16)
+            a = cute.make_tensor(a.iterator, cute.make_layout((m, k, 1), stride=(k, 1, m * k)))
+            b = cute.make_tensor(
+                b.iterator, cute.make_layout((n_atom, k, 1), stride=(k, 1, n_atom * k))
+            )
+            c = cute.make_tensor(
+                c.iterator, cute.make_layout((m, n_atom, 1), stride=(1, m, m * n_atom))
+            )
+        a_smem_layout = cute.slice_(self.a_tma_smem_layout_staged, (None, None, 0))
+        b_smem_layout = cute.slice_(self.b_smem_layout_staged, (None, None, 0))
+        tma_atom_a, tma_tensor_a = self._make_tma_atoms_and_tensors(
+            a, a_smem_layout, (64, self.cta_tile_shape_mnk[2]), 1
+        )
+        tma_atom_b, tma_tensor_b = self._make_tma_atoms_and_tensors(
+            b, b_smem_layout, (self.cta_tile_shape_mnk[1], self.cta_tile_shape_mnk[2]), 1
+        )
+        tma_atom_d, tma_tensor_d = self._make_tma_epi_atoms_and_tensors(
+            c, self.epi_smem_layout_staged, self.epi_tile, op_type="store"
+        )
+        prepared = (tma_atom_a, tma_tensor_a, tma_atom_b, tma_tensor_b, tma_atom_d, tma_tensor_d)
+        if const_expr(self.c_operand is not None):
+            # C is read where D is written (same shape and layout).
+            tma_atom_c, tma_tensor_c = self._make_tma_epi_atoms_and_tensors(
+                c, self.epi_c_smem_layout_staged, self.epi_tile, op_type="load"
+            )
+            prepared = (*prepared, tma_atom_c, tma_tensor_c)
+        return prepared
+
+    # ----------------------------------------------------------- pipelines
+    def make_ab_pipeline_on(self, tiled_mma, barrier_storage):
+        """``GemmTmaBase.make_ab_pipeline`` (cluster 1, no gather) with its
+        mbarriers in the lent storage instead of allocator-reserved smem."""
+        producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, 1)
+        consumer_group = pipeline.CooperativeGroup(
+            pipeline.Agent.Thread, tiled_mma.size // cute.arch.WARP_SIZE
+        )
+        return pipeline.PipelineTmaAsync.create(
+            num_stages=self.ab_stage,
+            producer_group=producer_group,
+            consumer_group=consumer_group,
+            tx_count=self.num_tma_load_bytes,
+            barrier_storage=barrier_storage,
+            cta_layout_vmnk=cute.make_layout((1, 1, 1, 1)),
+            defer_sync=True,
+        )
+
+    def make_epi_pipeline_on(self, barrier_storage):
+        """``GemmBase.make_epi_pipeline`` (the C-load pipeline: one TMA
+        producer, one arrive per epilogue warp) with its mbarriers in the lent
+        storage."""
+        return PipelineTmaAsync.create(
+            num_stages=self.epi_c_stage,
+            producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
+            consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, self.num_epi_warps),
+            tx_count=self.epi_load_bytes_per_stage,
+            barrier_storage=barrier_storage,
+            defer_sync=True,
+            elect_one_release=True,
+            syncwarp_before_release=True,
+        )
+
+    # ------------------------------------------------------------- epilogue
+    @cute.jit
+    def epi_begin(
+        self,
+        params,
+        epi_smem_tensors,
+        epi_tile,
+        tiled_copy_t2r,
+        tiled_copy_r2s,
+        tile_coord_mnkl,
+        varlen_manager,
+        epilogue_barrier,
+        tidx,
+        tRS_rD_layout=None,
+    ):
+        results = super().epi_begin(
+            params,
+            epi_smem_tensors,
+            epi_tile,
+            tiled_copy_t2r,
+            tiled_copy_r2s,
+            tile_coord_mnkl,
+            varlen_manager,
+            epilogue_barrier,
+            tidx,
+            tRS_rD_layout,
+        )
+        if const_expr(self._has_element_epilogue()):
+            # Each D register's (m, n) in the CTA tile, in tRS_rD order.
+            tDcD = partition_for_epilogue(
+                cute.make_identity_tensor(self.cta_tile_shape_mnk[:2]),
+                epi_tile,
+                tiled_copy_r2s,
+                tidx,
+                True,
+            )
+            results = {**results, "_megabake": (tDcD, tile_coord_mnkl, self._phase_epilogue())}
+        return results
+
+    def epi_begin_loop(self, params, epi_tensors, epi_coord):
+        loop = super().epi_begin_loop(params, epi_tensors, epi_coord)
+        if const_expr(self._has_element_epilogue()):
+            tDcD, tile_coord_mnkl, state = epi_tensors["_megabake"]
+            loop = {
+                **loop,
+                "_megabake": (
+                    tDcD[None, None, None, epi_coord[0], epi_coord[1]],
+                    tile_coord_mnkl,
+                    state,
+                ),
+            }
+        return loop
+
+    @cute.jit
+    def epi_visit_subtile(self, params, epi_loop_tensors, tRS_rD, tRS_rC=None):
+        # C is MegaBake's epilogue operand, not quack's ``D = AB + C``.
+        outs = super().epi_visit_subtile(params, epi_loop_tensors, tRS_rD, None)
+        if const_expr(self._has_element_epilogue()):
+            tDcD, tile_coord_mnkl, state = epi_loop_tensors["_megabake"]
+            for i in cutlass.range_constexpr(cute.size(tRS_rD)):
+                coord = tDcD[i]
+                feature = tile_coord_mnkl[0] * self.cta_tile_shape_mnk[0] + coord[0]
+                token = tile_coord_mnkl[1] * self.cta_tile_shape_mnk[1] + coord[1]
+                element_state = state
+                if const_expr(self.c_operand is not None):
+                    element_state = self._with_c(state, tRS_rC[i])
+                tRS_rD[i] = self._finish(tRS_rD[i], Float32(0.0), token, feature, element_state)
+        return outs
+
+    def _with_c(self, state, value):
+        """``state`` with every kind's C operand replaced by this element's
+        value of the C tile (the generated epilogue reads ``tensors[c][o0,
+        o1]`` at this element's output coordinates)."""
+        kind, tensors, bias, extent_m, extent_n = state
+        tensors = tuple(
+            tuple(_Element(value) if j == self.c_operand else t for j, t in enumerate(kind_tensors))
+            for kind_tensors in tensors
+        )
+        return kind, tensors, bias, extent_m, extent_n
+
+    def _has_element_epilogue(self) -> bool:
+        return len(self.epilogues) > 0 or self.bias_features > 0
+
+    def _phase_epilogue(self):
+        """This phase's (kind, tensors, bias, extents) for ``_finish``."""
+        kind, tensors = Int32(0), ()
+        if const_expr(len(self.epilogues) > 0):
+            kind, tensors = self._epilogue_state()
+        bias = None
+        if const_expr(self.bias_features > 0):
+            bias = cute.make_tensor(
+                cute.make_ptr(BFloat16, self._bias_address, cute.AddressSpace.gmem, assumed_align=2),
+                cute.make_layout(self.bias_features),
+            )
+        return kind, tensors, bias, self._extent_m, self._extent_n
+
+    @cute.jit
+    def _finish(self, accumulator, accumulator_1, token, feature, state):
+        """MegaBake's epilogue of one output element, as FP32 for quack's
+        store convert (exact: the generated epilogue already rounded it):
+        the bias added in FP32 (addmm), or epilogue ``kind``'s expression
+        at output (token, feature) (``HopperWgmmaGemmPersistentKernel.
+        _apply_epilogue``)."""
+        kind, tensors, bias, extent_m, extent_n = state
+        value = accumulator
+        if const_expr(self.bias_features > 0):
+            if feature < extent_m:
+                value = accumulator + bias[feature].to(Float32)
+        # The generated epilogues guard their own loads; the TMA store clips
+        # what they compute outside the output.
+        for index in cutlass.range_constexpr(len(self.epilogues)):
+            if kind == index + 1:
+                value = (
+                    self.epilogues[index](value, accumulator_1, token, feature, tensors[index])
+                    .to(BFloat16)
+                    .to(Float32)
+                )
+        return value
+
+    @cute.jit
+    def _paired_epilogue(
+        self,
+        acc,
+        tiled_mma,
+        sD,
+        copy_D,
+        epi_store_pipeline,
+        tile_coord_mnkl,
+        tile_scheduler,
+        tidx,
+        is_tma_warp,
+    ):
+        """One 64-row D tile from a 128-row paired accumulator: quack's
+        epilogue steps (R2S, fence, barrier, TMA store) per (64, epi_n)
+        subtile, whose values are ``post(gate row r, up row r)``: subtile
+        (0, n) of the accumulator is the gate's, (1, n) the up's."""
+        tiled_copy_r2s, tRS_rD, tRS_sD = self.epilog_smem_store_and_partition(
+            tiled_mma, self.d_layout, self.d_dtype, sD, tidx
+        )
+        tRS_rAcc = self.epi_retile_acc(acc, tRS_rD, tiled_copy_r2s)
+        r_up = cute.make_rmem_tensor_like(tRS_rD)
+        r_out = cute.make_rmem_tensor_like(tRS_rD, self.d_dtype)
+        tDcD = partition_for_epilogue(
+            cute.make_identity_tensor((64, self.cta_tile_shape_mnk[1])),
+            self.epi_tile,
+            tiled_copy_r2s,
+            tidx,
+            True,
+        )
+        state = self._phase_epilogue()
+        epi_n = self.cta_tile_shape_mnk[1] // self.epi_tile[1]
+        for n in cutlass.range_constexpr(epi_n):
+            self.epi_load_acc_subtile(tRS_rAcc, tRS_rD, (0, n))
+            self.epi_load_acc_subtile(tRS_rAcc, r_up, (1, n))
+            tDcD_n = tDcD[None, None, None, 0, n]
+            for i in cutlass.range_constexpr(cute.size(tRS_rD)):
+                coord = tDcD_n[i]
+                feature = tile_coord_mnkl[0] * 64 + coord[0]
+                token = tile_coord_mnkl[1] * self.cta_tile_shape_mnk[1] + coord[1]
+                tRS_rD[i] = self._finish(tRS_rD[i], r_up[i], token, feature, state)
+            r_out.store(tRS_rD.load().to(self.d_dtype))
+            epi_buffer = (tile_scheduler.num_tiles_executed * epi_n + n) % self.epi_stage
+            if is_tma_warp:
+                epi_store_pipeline.producer_acquire()
+            self.epilogue_barrier.arrive_and_wait()
+            cute.copy(tiled_copy_r2s, r_out, tRS_sD[None, None, None, epi_buffer])
+            cute.arch.fence_view_async_shared()
+            self.epilogue_barrier.arrive_and_wait()
+            if is_tma_warp:
+                copy_D(src_idx=epi_buffer, dst_idx=(0, n))
+                epi_store_pipeline.producer_commit()
+
+    # ---------------------------------------------------------------- shell
+    @cute.jit
+    def _prefetch_weights(self, prefetch, tidx, first_warp):
+        """Warm the next table GEMM's first-wave weight rows into L2. Every
+        CTA prefetches rows of tile ``block`` (its first-wave tile in the
+        next phase), so collectively the CTAs cover tiles 0..workers-1."""
+        base, extent_m, row_stride, row_bytes = prefetch
+        if row_bytes > 0:
+            _, _, block = cute.arch.block_idx()
+            row0 = block * 64
+            if row0 < extent_m:
+                lines = row_bytes // 128
+                if lines > 0:
+                    threads = (self.threads_per_cta // 32 - first_warp) * 32
+                    lane_tidx = tidx - first_warp * 32
+                    for i in cutlass.range(lane_tidx, 64 * lines, threads, unroll=1):
+                        row = row0 + i // lines
+                        if row < extent_m:
+                            pointer = cute.make_ptr(
+                                cutlass.Int8,
+                                cutlass.Int64(base)
+                                + cutlass.Int64(row) * cutlass.Int64(row_stride)
+                                + cutlass.Int64(i % lines) * 128,
+                                cute.AddressSpace.gmem,
+                            )
+                            cute.arch.prefetch(pointer.llvm_ptr, cache_level="L2")
+
+    @cute.jit
+    def run_table(
+        self,
+        prepared,
+        storage,
+        descriptors,
+        rotated_block,
+        split_state=None,
+        bias_address=None,
+        c_address=None,
+        epilogue_state=None,
+        publish=None,
+        prefetch=None,
+    ):
+        """One table-launched GEMM phase on the 256 body threads: warps 0-3
+        run quack's MMA and epilogue, warp 4 its TMA loads. ``descriptors``
+        are this phase's (A, B, D, second A) table descriptors (generic
+        pointers); ``storage`` is the launch's ``quack_shared_storage``.
+        ``split_state`` and ``c_address`` (G0's) are unused: quack variants
+        are unsplit and store D through its descriptor. ``publish`` is
+        codegen's per-phase counter mode, passed to every unsplit variant
+        once some phase of the launch publishes; quack phases declare no
+        counters (``SyncContract()``), so their mode is always 0.
+        ``prefetch`` is codegen's next-table-GEMM descriptor (A slot address,
+        M, row stride bytes, row bytes); this phase's idle warps warm those
+        weight rows into L2 while the mainloop runs."""
+        if const_expr(publish is not None):
+            trap_if(publish[1] != 0)
+        tma_atom_a, mA_mkl, tma_atom_b, mB_nkl, tma_atom_d, mD_mnl = prepared[:6]
+        has_c = const_expr(self.c_operand is not None)
+        self._configure()
+        self._epilogue_state = epilogue_state
+        self._bias_address = bias_address
+        self._extent_m = cute.size(mD_mnl, mode=[0])
+        self._extent_n = cute.size(mD_mnl, mode=[1])
+        # Slot 3 is the second A of a paired GEMM, C of one with a C operand.
+        desc_a, desc_b, desc_d, desc_a2 = descriptors
+        desc_c = desc_a2
+        tiled_mma = self.tiled_mma
+        epilogue_params = self.epilogue_params
+        warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+        tidx, _, _ = cute.arch.thread_idx()
+        _, _, workers = cute.arch.grid_dim()
+
+        # The lent shared memory: per-phase mbarriers, D, A and B stages.
+        data = storage.data.data_ptr()
+        sD = cute.make_tensor(
+            cute.recast_ptr(data + self.d_offset, self.epi_smem_layout_staged.inner, dtype=BFloat16),
+            self.epi_smem_layout_staged.outer,
+        )
+        sA = cute.make_tensor(
+            cute.recast_ptr(data + self.a_offset, self.a_smem_layout_staged.inner, dtype=BFloat16),
+            self.a_smem_layout_staged.outer,
+        )
+        sA_tma = cute.make_tensor(
+            cute.recast_ptr(data + self.a_offset, self.a_tma_smem_layout_staged.inner, dtype=BFloat16),
+            self.a_tma_smem_layout_staged.outer,
+        )
+        sB = cute.make_tensor(
+            cute.recast_ptr(data + self.b_offset, self.b_smem_layout_staged.inner, dtype=BFloat16),
+            self.b_smem_layout_staged.outer,
+        )
+        ab_pipeline = self.make_ab_pipeline_on(tiled_mma, storage.mbar.data_ptr())
+        sC, epi_pipeline = None, None
+        if const_expr(has_c):
+            sC = cute.make_tensor(
+                cute.recast_ptr(data + self.c_offset, self.epi_c_smem_layout_staged.inner, dtype=BFloat16),
+                self.epi_c_smem_layout_staged.outer,
+            )
+            epi_pipeline = self.make_epi_pipeline_on(storage.mbar.data_ptr() + 2 * self.ab_stage)
+        cute.arch.mbarrier_init_fence()
+        cute.arch.barrier(barrier_id=PHASE_BARRIER, number_of_threads=BODY_THREADS)
+
+        tiles_m = cute.ceil_div(cute.size(mA_mkl, mode=[0]), 64)
+        tiles_n = cute.ceil_div(cute.size(mB_nkl, mode=[0]), self.cta_tile_shape_mnk[1])
+        TileSchedulerCls = partial(
+            MegakernelTileScheduler.create, rotated_block, tiles_m * tiles_n, workers, tiles_m
+        )
+        k_tile_cnt = cute.ceil_div(cute.size(mB_nkl, mode=[1]), self.cta_tile_shape_mnk[2])
+        # Subtile order of quack's epilogue (``GemmBase.epilogue``).
+        epi_tile_shape = cute.zipped_divide(
+            cute.make_layout((self.out_tile_m, self.cta_tile_shape_mnk[1])), self.epi_tile
+        ).shape[1]
+        epi_tile_layout = cute.make_ordered_layout(
+            epi_tile_shape, order=(0, 1) if const_expr(self.epi_m_major) else (1, 0)
+        )
+        epi_tile_num = cute.size(epi_tile_shape)
+
+        if warp_idx >= self.ab_load_warp_id:
+            if warp_idx == self.ab_load_warp_id:
+                cpasync.fence_tma_desc_acquire(desc_a)
+                cpasync.fence_tma_desc_acquire(desc_b)
+                if const_expr(self.paired):
+                    cpasync.fence_tma_desc_acquire(desc_a2)
+                # Earlier phases wrote the activation with generic stores
+                # before the grid barrier; order them before TMA reads.
+                cute.arch.fence_proxy("async.global")
+                tile_scheduler = TileSchedulerCls()
+                work_tile = tile_scheduler.initial_work_tile_info()
+                ab_producer_state = make_pipeline_state(pipeline.PipelineUserType.Producer, self.ab_stage)
+                while work_tile.is_valid_tile:
+                    tile_coord_mnkl = work_tile.tile_idx
+                    # (64, bK, RestK) weight rows of this tile
+                    gA_mk = cute.local_tile(
+                        mA_mkl[None, None, 0], (64, self.cta_tile_shape_mnk[2]), (tile_coord_mnkl[0], None)
+                    )
+                    copy_A = copy_utils.tma_get_block_copy_fn(
+                        tma_atom_a, src_tensor=gA_mk, dst_tensor=sA_tma, tma_desc_ptr=desc_a
+                    )
+                    copy_A2 = None
+                    if const_expr(self.paired):
+                        copy_gate = copy_A
+                        copy_up = copy_utils.tma_get_block_copy_fn(
+                            tma_atom_a, src_tensor=gA_mk, dst_tensor=sA_tma, tma_desc_ptr=desc_a2
+                        )
+
+                        def copy_A(src_idx, dst_idx, **kwargs):
+                            copy_gate(src_idx, 2 * dst_idx, **kwargs)
+
+                        def copy_A2(src_idx, dst_idx, **kwargs):
+                            copy_up(src_idx, 2 * dst_idx + 1, **kwargs)
+
+                    gB_nk = cute.local_tile(
+                        mB_nkl[None, None, 0],
+                        (self.cta_tile_shape_mnk[1], self.cta_tile_shape_mnk[2]),
+                        (tile_coord_mnkl[1], None),
+                    )
+                    copy_B = copy_utils.tma_get_block_copy_fn(
+                        tma_atom_b, src_tensor=gB_nk, dst_tensor=sB, tma_desc_ptr=desc_b
+                    )
+                    ab_producer_state = self.load_tma(
+                        ab_pipeline, ab_producer_state, [copy_A, copy_A2, copy_B], k_tile_cnt
+                    )
+                    tile_scheduler.advance_to_next_work()
+                    work_tile = tile_scheduler.get_current_work()
+                ab_pipeline.producer_tail(ab_producer_state)
+            if const_expr(has_c):
+                if warp_idx == self.ab_load_warp_id + 1:
+                    # The C-load warp: quack's epilogue C loads (copy_C) moved
+                    # ahead of the mainloop, so a tile's residual is in shared
+                    # memory by the time its epilogue waits on epi_pipeline.
+                    tma_atom_c, mC_mnl = prepared[6:]
+                    cpasync.fence_tma_desc_acquire(desc_c)
+                    cute.arch.fence_proxy("async.global")
+                    tile_scheduler = TileSchedulerCls()
+                    work_tile = tile_scheduler.initial_work_tile_info()
+                    epi_producer_state = make_pipeline_state(
+                        pipeline.PipelineUserType.Producer, self.epi_c_stage
+                    )
+                    while work_tile.is_valid_tile:
+                        tile_coord_mnkl = work_tile.tile_idx
+                        gC = cute.local_tile(
+                            mC_mnl[None, None, 0],
+                            (self.out_tile_m, self.cta_tile_shape_mnk[1]),
+                            (tile_coord_mnkl[0], tile_coord_mnkl[1]),
+                        )
+                        copy_C_fn, _, _ = copy_utils.tma_get_copy_fn(
+                            tma_atom_c,
+                            cta_coord=0,
+                            cta_layout=cute.make_layout(1),
+                            src_tensor=cute.zipped_divide(gC, self.epi_tile),
+                            dst_tensor=sC,
+                            tma_desc_ptr=desc_c,
+                        )
+                        copy_C = copy_utils.tma_producer_copy_fn(copy_C_fn, epi_pipeline)
+                        for epi_idx in cutlass.range_constexpr(epi_tile_num):
+                            epi_pipeline.producer_acquire(epi_producer_state)
+                            copy_C(
+                                src_idx=epi_tile_layout.get_hier_coord(epi_idx),
+                                producer_state=epi_producer_state,
+                            )
+                            epi_pipeline.producer_commit(epi_producer_state)
+                            epi_producer_state.advance()
+                        tile_scheduler.advance_to_next_work()
+                        work_tile = tile_scheduler.get_current_work()
+                    epi_pipeline.producer_tail(epi_producer_state)
+            if const_expr(prefetch is not None):
+                first_prefetch_warp = self.ab_load_warp_id + (
+                    2 if self.c_operand is not None else 1
+                )
+                if warp_idx >= first_prefetch_warp:
+                    self._prefetch_weights(prefetch, tidx, first_prefetch_warp)
+
+        if warp_idx < self.ab_load_warp_id:
+            is_tma_warp = Boolean(warp_idx == 0)
+            thr_mma = tiled_mma.get_slice(0)  # one MMA warpgroup (quack: per-warpgroup slice)
+            acc, tCrA, tCrB = quack_sm90_utils.partition_fragment_ABC(
+                thr_mma, self.cta_tile_shape_mnk, sA, sB
+            )
+            mma_fn = partial(quack_sm90_utils.gemm_w_idx, tiled_mma, acc, tCrA, tCrB)
+            if is_tma_warp:
+                cpasync.fence_tma_desc_acquire(desc_d)
+            ab_read_state = make_pipeline_state(pipeline.PipelineUserType.Consumer, self.ab_stage)
+            epi_store_pipeline = self.make_epi_store_pipeline()
+            epi_read_state = make_pipeline_state(pipeline.PipelineUserType.Consumer, self.epi_c_stage)
+            epi_producer_state = make_pipeline_state(pipeline.PipelineUserType.Producer, self.epi_c_stage)
+            tile_scheduler = TileSchedulerCls()
+            work_tile = tile_scheduler.initial_work_tile_info()
+            while work_tile.is_valid_tile:
+                tile_coord_mnkl = work_tile.tile_idx
+                ab_read_state = self.mma(
+                    ab_pipeline, ab_read_state, mma_fn, acc, None, k_tile_cnt, Int32(0)
+                )
+                # D tile of this work tile (64 output rows), stored by TMA
+                # through the phase's D descriptor.
+                gD = cute.local_tile(
+                    mD_mnl[None, None, 0],
+                    (self.out_tile_m, self.cta_tile_shape_mnk[1]),
+                    (tile_coord_mnkl[0], tile_coord_mnkl[1]),
+                )
+                copy_D, _, _ = copy_utils.tma_get_copy_fn(
+                    tma_atom_d,
+                    cta_coord=0,
+                    cta_layout=cute.make_layout(1),
+                    src_tensor=sD,
+                    dst_tensor=cute.zipped_divide(gD, self.epi_tile),
+                    tma_desc_ptr=desc_d,
+                )
+                if const_expr(self.paired):
+                    self._paired_epilogue(
+                        acc,
+                        tiled_mma,
+                        sD,
+                        copy_D,
+                        epi_store_pipeline,
+                        tile_coord_mnkl,
+                        tile_scheduler,
+                        tidx,
+                        is_tma_warp,
+                    )
+                else:
+                    tiled_copy_r2s, tRS_rD, tRS_sD = self.epilog_smem_store_and_partition(
+                        tiled_mma, self.d_layout, self.d_dtype, sD, tidx
+                    )
+                    tRS_rAcc = self.epi_retile_acc(acc, tRS_rD, tiled_copy_r2s)
+                    load_acc_subtile = partial(self.epi_load_acc_subtile, tRS_rAcc)
+                    tiled_copy_s2r, tRS_rC, tSR_rC, tSR_sC = None, None, None, None
+                    if const_expr(has_c):
+                        tiled_copy_s2r, tRS_rC, tSR_rC, tSR_sC = self.epilog_smem_load_and_partition(
+                            tiled_mma, self.c_layout, self.c_dtype, sC, tRS_rD.layout, tidx
+                        )
+                    # With epi_pipeline and no copy_C, quack's epilogue waits
+                    # for C loaded by the C-load warp.
+                    epi_read_state, epi_producer_state = self.epilogue(
+                        epilogue_params,
+                        {},
+                        epi_pipeline,
+                        epi_store_pipeline,
+                        epi_read_state,
+                        epi_producer_state,
+                        self.epi_tile,
+                        load_acc_subtile,
+                        tRS_rD=tRS_rD,
+                        tRS_rC=tRS_rC,
+                        tiled_copy_t2r=None,
+                        tiled_copy_r2s=tiled_copy_r2s,
+                        tRS_sD=tRS_sD,
+                        tiled_copy_s2r=tiled_copy_s2r,
+                        tSR_rC=tSR_rC,
+                        tSR_sC=tSR_sC,
+                        copy_D=copy_D,
+                        copy_C=None,
+                        tile_coord_mnkl=tile_coord_mnkl,
+                        varlen_manager=None,
+                        epilogue_barrier=self.epilogue_barrier,
+                        tile_scheduler=tile_scheduler,
+                        tidx=tidx,
+                        is_tma_warp=is_tma_warp,
+                    )
+                tile_scheduler.advance_to_next_work()
+                work_tile = tile_scheduler.get_current_work()
+            if is_tma_warp:
+                epi_store_pipeline.producer_tail()
+                # The tail only waits until shared memory has been read. Other
+                # CTAs read D after the enclosing grid barrier: wait for the
+                # global writes and order them with the generic proxy.
+                cute.arch.cp_async_bulk_wait_group(0, read=False)
+                cute.arch.fence_proxy("async.global")
+        # Every body thread is done with the mbarriers and stages before the
+        # next phase re-initialises or borrows them.
+        cute.arch.barrier(barrier_id=PHASE_BARRIER, number_of_threads=BODY_THREADS)
+
+
+@cute.jit
+def build_quack_table_descriptors(
+    prepared,
+    descriptors: cute.Tensor,
+    gemm: Int32,
+    a_address: Int64,
+    b_address: Int64,
+    c_address: Int64,
+    mnk: cutlass.Constexpr,
+    c_m_major: cutlass.Constexpr = True,
+    splits: cutlass.Constexpr = 1,
+    a2_address=None,
+    epilogue_c_address=None,
+):
+    """Write one GEMM phase's A, B, D (and second A, or C) descriptors from its
+    variant's templates into MegaBake's descriptor table (``gemm.
+    table_descriptor`` slots 0-3). Warp-collective; the caller publishes the
+    writes with ``fence_tma_desc_release`` before the grid barrier."""
+    m, n, k = mnk
+    tma_atom_a, _, tma_atom_b, _, tma_atom_d, _ = prepared[:6]
+
+    def bf16(address, shape, stride):
+        return cute.make_tensor(
+            cute.make_ptr(BFloat16, address, cute.AddressSpace.gmem, assumed_align=16),
+            cute.make_layout(shape, stride=stride),
+        )
+
+    atoms = (tma_atom_a, tma_atom_b, tma_atom_d)
+    tensors = (
+        bf16(a_address, (m, k, 1), (k, 1, m * k)),
+        bf16(b_address, (n, k, 1), (k, 1, n * k)),
+        # swapAB writes D = output^T, M-major.
+        bf16(c_address, (m, n, 1), (1, m, m * n)),
+    )
+    if const_expr(a2_address is not None):
+        atoms = (*atoms, tma_atom_a)
+        tensors = (*tensors, bf16(a2_address, (m, k, 1), (k, 1, m * k)))
+    if const_expr(epilogue_c_address is not None):
+        # The fused epilogue's output-indexed operand, read as D is written.
+        atoms = (*atoms, prepared[6])
+        tensors = (*tensors, bf16(epilogue_c_address, (m, n, 1), (1, m, m * n)))
+    for operand in cutlass.range_constexpr(len(atoms)):
+        pointer = table_descriptor(descriptors, gemm, operand, cute.AddressSpace.gmem)
+        with cute.arch.elect_one():
+            cpasync.copy_tensormap(atoms[operand], pointer)
+        cute.arch.sync_warp()
+        cpasync.update_tma_descriptor(atoms[operand], tensors[operand], pointer)
+        cute.arch.sync_warp()

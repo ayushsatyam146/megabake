@@ -45,8 +45,13 @@ def provider(name: str) -> BodyProvider:
 
 
 def table_gemm(name: str):
-    """SM100 table helpers; Hopper retains its existing GEMM path."""
-    return sm100.table if name == sm100.table.PROVIDER_NAME else None
+    """The table-GEMM codegen helpers of provider ``name``: SM100's, or
+    quack's on Hopper; None for G0, which codegen emits itself."""
+    if name == sm100.table.PROVIDER_NAME:
+        return sm100.table
+    if name == sm90.quack_table.PROVIDER_NAME:
+        return sm90.quack_table
+    return None
 
 
 def is_table_gemm(name: str) -> bool:

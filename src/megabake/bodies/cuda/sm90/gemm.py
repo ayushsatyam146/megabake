@@ -401,6 +401,74 @@ class G0RangeBodyProvider:
         )
 
 
+class QuackGemmBodyProvider:
+    """quack's Hopper GEMM (``quack_gemm.QuackGemmSm90``) for the GEMMs G0
+    would run in a swapAB table launch, behind MEGABAKE_QUACK_GEMM=1.
+
+    It offers G0's own candidate under its name, unsplit (quack variants run
+    split-K 1), so it wins exactly the regions G0 would: listed first, its
+    config ties G0's in the planner's order. Regions it rejects keep G0, but
+    a launch with any quack phase emits every table GEMM through quack
+    (``bodies/cuda/sm90/quack_table.py``)."""
+
+    provider_name = "quack_sm90"
+
+    def emit(self, program: TensorProgram, config: BodyConfig, *, workers: int | None = None):
+        raise NotImplementedError("quack GEMMs are emitted with the kernel module")
+
+    def widen(self, program: TensorProgram, config: BodyConfig, threads: int) -> BodyConfig:
+        return config
+
+    def get_candidates(
+        self, region: Region, target: TargetFacts, policy: SelectionPolicy
+    ) -> CandidateSet:
+        from .quack_gemm import quack_gemm_enabled
+
+        def reject(reason: str) -> CandidateSet:
+            return CandidateSet((), (ProviderRejection(self.provider_name, reason),))
+
+        if not quack_gemm_enabled():
+            return reject("MEGABAKE_QUACK_GEMM=0")
+        if not policy.table_launch or not launch_options_of(policy).swap_ab:
+            return reject("quack GEMM bodies run in swapAB table launches")
+        from ....schedule import norm_fold_enabled
+
+        if norm_fold_enabled():
+            return reject("quack GEMMs do not implement G0's folded-norm epilogue")
+        base = G0RangeBodyProvider().get_candidates(region, target, policy)
+        if not base.configurations:
+            return CandidateSet(
+                (),
+                tuple(
+                    ProviderRejection(self.provider_name, rejection.reason)
+                    for rejection in base.rejections
+                ),
+            )
+        config = base.configurations[0]
+        if not config.name.startswith("g0_range_swapab_"):
+            return reject("quack GEMM bodies are swapAB only")
+        if config.tiles.cta_shape[1] != 64 or config.tiles.cta_shape[0] not in (16, 32, 64):
+            return reject("quack GEMM tiles are 64 features x 16/32/64 tokens")
+        name = "quack_" + re.sub(r"_k\d+(?=_|$)", "", config.name[len("g0_range_") :])
+        return CandidateSet(
+            (
+                replace(
+                    config,
+                    provider=self.provider_name,
+                    name=name,
+                    # No counters: the phase ends at its grid barrier.
+                    sync=SyncContract(),
+                    tiles=replace(config.tiles, work_partition="persistent range of output tiles"),
+                    evidence=replace(
+                        config.evidence,
+                        source="quack 0.6.5 quack/gemm_sm90.py via bodies/cuda/sm90/quack_gemm.py",
+                    ),
+                ),
+            ),
+            (),
+        )
+
+
 # Mirage's linear_swapAB_hopper: with 1-16 token rows, a 64-row activation
 # tile is mostly padding, so each pipeline stage carries little weight data.
 # Swapping the operands puts 64 weight rows on WGMMA's M side and the tokens

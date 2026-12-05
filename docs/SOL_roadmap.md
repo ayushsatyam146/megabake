@@ -60,6 +60,127 @@ That is **−237 µs per token**. FlashAttention alone, standalone on the same s
 - Rank 2's wave tail: 256 items on 60 SMs, so 16 CTAs run a fifth item.
 - FlashAttention's split-KV + combine measured slower standalone (3 splits: 108.8 µs + 2 µs), so the tail needs the key-range work list below, not upstream's split.
 
+## Status: quack Hopper GEMM body landed behind `MEGABAKE_QUACK_GEMM` (2026-12-05)
+
+The table-launch Hopper GEMM body is now quack 0.6.5's `GemmSm90` in a
+MegaBake-owned shell (`bodies/cuda/sm90/quack_gemm.py`, provider
+`quack_sm90`), off by default:
+- **Kept:** the work-item ranges, gmem TMA descriptor table, lent shared
+  memory, grid barriers, fused epilogues (residual as quack's C operand,
+  bias, paired SiLU·up) and the 256 body + 128 producer-thread layout.
+- **Changed:** quack's mainloop, pipeline, R2S + TMA-store epilogue instead
+  of G0's ring/direct store; unsplit (quack split-K is not implemented).
+- **One-token decode:** a static N=1 TMA atom is degenerate, so the atom is
+  built one box wide (N≥16) and the descriptor is updated to the real shape.
+- **Residual matching:** a `(tokens, 1, hidden)` fused operand (Llama's
+  residual layout) is now loaded as quack's C operand by TMA.
+
+Measurements below are on the current machine, which reports **132 SMs**, not
+the 60-SM MIG slice used by the rest of this document. Do not compare absolute
+numbers across the two without re-running on the same slice.
+
+**Per GEMM phase, `tools/quack_poc/g0_stack.py`** (16 distinct linears, batch 32,
+cold weights, kernel time, residual-add epilogue included):
+
+| shape (M,K,N) | G0 µs/phase | quack µs/phase | speedup |
+|---|---|---|---|
+| o_proj 32,2048,2048 | 12.06 | 7.03 | 1.72× |
+| qkv 32,2048,3072 | 12.14 | 7.38 | 1.64× |
+| gate_up 32,2048,16384 | 28.95 | 20.81 | 1.39× |
+| down 32,8192,2048 | 33.31 | 16.02 | 2.08× |
+
+**Full model, `benchmarks/backend_compare.py`** (Llama-3.2-1B, decode,
+batch 32, context 1024, flex_attention, cold weights per token). Median of
+three runs each, with the unmodified `HEAD` tree as the true A/B baseline
+(this shared GPU drifts ~1–2% between runs):
+
+| build | kernel_time_us | pipelined_call_us | synced_call_us | % of SOL (pipelined) |
+|---|---|---|---|---|
+| `HEAD` (no changes) | 1697.6 | 1737.8 | 2141.1 | 46.5% |
+| current tree, quack off (G0) | 1698.0 | 1740.1 | 2137.4 | 46.4% |
+| current tree, quack on (before prefetch) | **1670.9** | **1713.9** | **2090.0** | **47.1%** |
+
+So the separate-process table puts the quack body at **−26.7 µs of kernel time
+(−1.6%) versus `HEAD`** (−51.1 µs, −2.4%, on the synchronized call). The default
+G0 path is unchanged within noise. Individual runs ranged 1640–1673 µs for
+quack and 1693–1710 µs for G0; separate processes drift ~1–2%, so the
+controlled interleaved measurements below are the reliable deltas.
+
+**Cross-phase prefetch and strided CTA mapping (2026-12-05).** The quack shell
+warm the next table GEMM's first-wave weight rows into L2 from otherwise idle
+body warps (`MEGABAKE_QUACK_PREFETCH`, 512 B/row). A lone table GEMM with fewer
+units than half the grid can map its active CTAs as `item * stride`
+(`MEGABAKE_STRIDED_PHASES`, on by default for the quack path) so they spread
+over GPCs/L2 partitions. A single-process four-way A/B, rotating the build
+order over five profiled rounds, gives the authoritative result:
+
+| build (median kernel time) | µs | vs G0 |
+|---|---:|---:|
+| G0 | 1322.3 | — |
+| prefetch only | 1327.4 | +5.0 µs (+0.4%) |
+| strided only | 1319.9 | −2.4 µs (−0.2%) |
+| **prefetch + strided** | **1314.0** | **−8.3 µs (−0.6%)** |
+
+The individual knobs are not additive and sit inside run-to-run noise; only the
+combined build trends positive, at about **−0.6% kernel time**. An isolated
+stack still shows prefetch helping o_proj 7.05 → 6.90 µs and down 16.03 → 15.62
+µs, with gate_up neutral. Larger prefetch prefixes (8–16 KB) hurt gate_up.
+
+**Absolute-time gap is clocks, not cache position.** The 1,314 vs 1,654 µs
+readings are not comparable across runs on this shared GPU. In one process at
+1980 MHz SM clock: CUDA-graph build 1426.7/1426.8/1427.0 µs for fixed
+position 0, fixed position 80 and advancing position; direct build
+1438.0/1434.2/1436.0. Cache position changes <1 µs and CUDA graphs ~10 µs. The
+GPU starts at 345 MHz idle and boosts to 1980 MHz under load, while the other
+tenant changes the effective rate, so only interleaved A/B deltas are valid.
+The integrated paired gate/up has **128 active output tiles** (`tiles_m =
+8192/64 = 128`, `tiles_n = 1`) with a 128-row MMA tile (64 gate + 64 up),
+atom `(1,1,1)`, one MMA warpgroup, not 64.
+
+**Other 132-SM checks (same day).**
+- **Attention is not the regression.** `light_132sm_quack.json` ran
+  `attention_flash_decode` (not the old `attention_stateful_decode_rows`):
+  486.9 µs/call = 30.4 µs/layer. Standalone `flash_attn.cute` on this GPU is
+  32.9 µs/layer, so the integrated attention is already at standalone speed.
+  The "15.2 µs/item / 60% slower" premise does not hold here.
+- **Split-K `PARALLEL` does not help.** At `(64,32)`: o_proj 5.57/7.91/7.56/7.58
+  µs for split 1/2/3/4; qkv 6.07/8.45/10.27/9.92; down 14.02/15.08/14.16/13.74.
+- **TMA hardware ADD** (`add_to_output=True`, split 1): o_proj 5.57 → 4.69 µs,
+  down 14.02 → 13.26 µs (split 4: 12.0). It is only valid when D aliases the
+  residual buffer; MegaBake's fused residual writes a distinct output, so
+  integrating it would need an extra copy.
+- **16×32×128 / 128-CTA tile proxy** (Triton, same cold shapes): o_proj 9.03 µs
+  and down 29.54 µs vs quack 5.4/13.7. The tiny-tile hypothesis is not
+  supported; a full CuTe TMA prototype was not worth writing.
+- **RMSNorm fold was not enabled.** It is 85.5 µs (5.2%) in 33 standalone
+  phases, but this repo already measured norm folding slower
+  (`decode-dataflow-plan.md` §8.9), so it needs a new vectorized design, not a
+  config flip.
+
+The gain is much smaller than the per-GEMM table because this 132-SM machine
+spends most of the decode time in attention and norms, not the GEMM phases.
+The isolated stack isolates the bodies; the integrated kernel only exposes the
+delta that survives overlap. Per-category timings from `phase_profile.py` move
+between overlapping intervals and are not a reliable attribution here.
+
+Correctness holds for the same cell: both builds pass eager logits and greedy
+token checks, and the quack build passes the fp32 teacher-forced cache/logit
+check (`decode_check.passed`) when it is enabled.
+
+Correctness on the current H200: `tests/gpu/test_quack_gemm.py` (plain, bias,
+residual, paired SiLU·up, forced split-K, tokens 8/32/40/64, plus one-token
+decode), `test_table_gemm.py`, `test_gemm_range_body.py`,
+`test_static_cache_decode.py`, `test_task29_transformer_block.py` and
+`test_task31_full_model.py` all pass with `MEGABAKE_QUACK_GEMM=1`; `tests/unit`
+passes except the pre-existing `test_task31_norm_loads_its_weight_before_the_reduction`
+failure that also fails on `HEAD`.
+
+Still open for this body:
+- quack split-K (the variants are forced to one split; G0 keeps split regimes);
+- re-measure on the 60-SM slice, where GEMMs are a larger share of the gap;
+- the smem ring/prefetch in the barrier gap (section 3 of the integration doc
+  measured it as second order).
+
 ## Priority list
 
 Ranked by **time saved per token** on this cell. **Ease runs from 1 to 10, where 10 is easiest** (small, local, low-risk) and 1 is hardest (new body or runtime, wide blast radius). Savings overlap somewhat, so do not add them up exactly.
