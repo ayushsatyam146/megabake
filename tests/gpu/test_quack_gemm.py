@@ -91,7 +91,12 @@ def test_quack_table_gemms_match_fp32(tmp_path, quack_launch, tokens):
     # one-token residual squeezes to 1-D, indistinguishable from a bias
     # operand, so it stays a per-element load.
     if tokens > 1:
-        assert "c_operand=" in source and "epilogue_c_address=" in source
+        # A workspace residual is aliased with D and accumulated by the TMA
+        # reduce-add atom; a non-aliased residual arrives as quack's C operand.
+        assert (
+            "add_to_output=True" in source
+            or ("c_operand=" in source and "epilogue_c_address=" in source)
+        )
     assert ".produce_table(" not in source
 
 

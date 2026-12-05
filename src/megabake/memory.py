@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
 from .bodies.interface import TargetFacts
 from .graph import DTYPE_BYTES, ComputeGraph
+from .ir import Accumulator, Binary, Cast, Load
 from .plan import (
     BodySelectionPlan,
     TensorBufferLayout,
@@ -149,11 +151,50 @@ def assign_storage(plan: PhaseSchedule, *, reuse_workspace: bool = True) -> Kern
 
     consumers = _consumers(selection)
     output_roots = _output_storage_roots(selection.graph)
+    boundary_ids = _direct_boundary_ids(selection.graph)
+    alias_pairs = (
+        _residual_alias_pairs(selection, boundary_ids)
+        if os.environ.get(
+            "MEGABAKE_ADD_RESIDUAL",
+            "1" if os.environ.get("MEGABAKE_QUACK_GEMM", "0") == "1" else "0",
+        )
+        == "1"
+        else {}
+    )
+
+    def alias_root(value_id: str) -> str:
+        seen: set[str] = set()
+        while value_id in alias_pairs and value_id not in seen:
+            seen.add(value_id)
+            value_id = alias_pairs[value_id]
+        return value_id
+
+    alias_roots = {output: alias_root(output) for output in alias_pairs}
+    alias_readers: dict[str, list[str]] = {}
+    for output, root in alias_roots.items():
+        alias_readers.setdefault(root, []).extend(consumers.get(output, ()))
     for selected in selection.selections:
         for value_id in selected.outputs:
             if value_id in selection.graph.outputs or _aliases_boundary(
-                value_id, selection.graph, _direct_boundary_ids(selection.graph)
+                value_id, selection.graph, boundary_ids
             ):
+                continue
+            if value_id in alias_roots:
+                # The GEMM output is D = A @ B + residual, and residual's
+                # workspace dies at this phase. Write D with the TMA reduce-add
+                # atom into the residual's bytes; no extra copy or buffer.
+                bindings.append(
+                    TensorBinding(
+                        value_id=value_id,
+                        storage_id=alias_roots[value_id],
+                        kind="workspace",
+                        layout=_value_shaped(
+                            tile_maps[selected.region_id].output_layout,
+                            selection.graph.values[value_id],
+                        ),
+                        region_ids=(selected.region_id, *consumers.get(value_id, ())),
+                    )
+                )
                 continue
             if value_id in output_roots:
                 # A graph output views this value, so it must not share
@@ -191,13 +232,14 @@ def assign_storage(plan: PhaseSchedule, *, reuse_workspace: bool = True) -> Kern
                     if candidate_id == value_id
                 )
             )
+            readers = (*consumers.get(value_id, ()), *alias_readers.get(value_id, ()))
             workspace_requests.append(
                 _make_workspace_request(
                     value_id,
                     value_id,
                     selected.region_id,
                     (source_layout, *consumer_layouts),
-                    consumers.get(value_id, ()),
+                    readers,
                     plan.phases,
                 )
             )
@@ -470,6 +512,51 @@ def _aliases_boundary(
         _aliases_boundary(alias, graph, boundary_ids, seen)
         for alias in value.storage_relation.aliases
     )
+
+
+def _pure_residual_add(program: Any) -> str | None:
+    """The input value of a ``residual + acc`` post expression, else None."""
+    post = program.post
+    if not isinstance(post, Binary) or post.operator != "add":
+        return None
+
+    def accumulator(expr: Any) -> bool:
+        return isinstance(expr, Accumulator) or (
+            isinstance(expr, Cast) and isinstance(expr.operand, Accumulator)
+        )
+
+    if accumulator(post.lhs) and isinstance(post.rhs, Load):
+        load_id = post.rhs.load_id
+    elif accumulator(post.rhs) and isinstance(post.lhs, Load):
+        load_id = post.lhs.load_id
+    else:
+        return None
+    for load in program.loads:
+        if load.id == load_id:
+            return load.value_id
+    return None
+
+
+def _residual_alias_pairs(
+    selection: BodySelectionPlan, boundary_ids: frozenset[str]
+) -> dict[str, str]:
+    """{GEMM output -> residual workspace} for a pure residual-add epilogue."""
+    graph = selection.graph
+    pairs: dict[str, str] = {}
+    for selected in selection.selections:
+        program = selected.program
+        if program.family != "contraction":
+            continue
+        output = program.store.value_id
+        residual = _pure_residual_add(program)
+        if residual is None or output in graph.outputs or residual in graph.outputs:
+            continue
+        if output in boundary_ids or _aliases_boundary(output, graph, boundary_ids):
+            continue
+        if _aliases_boundary(residual, graph, boundary_ids):
+            continue
+        pairs[output] = residual
+    return pairs
 
 
 @dataclass(frozen=True)

@@ -181,6 +181,7 @@ class QuackGemmSm90(GemmDefaultSm90):
         bias_features: int = 0,
         epilogues=(),
         c_operand: int | None = None,
+        add_to_output: bool = False,
         capacity: int = QUACK_TABLE_SHARED_BYTES,
         mnk: tuple[int, int, int] | None = None,
     ):
@@ -214,7 +215,9 @@ class QuackGemmSm90(GemmDefaultSm90):
         # Index, in every epilogue kind's tensors, of the operand read at the
         # output coordinates (the residual): loaded as quack's C operand.
         assert c_operand is None or (epilogues and not paired)
+        assert not (add_to_output and c_operand is not None)
         self.c_operand = c_operand
+        self.add_to_output = add_to_output
         self.capacity = capacity
         # Problem shape (M features, N tokens, K). Given, the TMA templates
         # get static layouts: shapes, tile counts and offsets are then
@@ -247,7 +250,7 @@ class QuackGemmSm90(GemmDefaultSm90):
         # C (the residual) is the output's layout: output^T, M-major.
         self.c_layout = LayoutEnum.COL_MAJOR if self.c_operand is not None else None
         self.varlen_m = self.varlen_k = False
-        epilogue_args = self.EpilogueArguments()
+        epilogue_args = self.EpilogueArguments(add_to_output=self.add_to_output)
         self._setup_attributes(epilogue_args)
         assert self.ab_stage + self.epi_c_stage <= MAX_STAGES
         self.epilogue_params = self.epi_to_underlying_arguments(epilogue_args)
@@ -323,7 +326,10 @@ class QuackGemmSm90(GemmDefaultSm90):
             b, b_smem_layout, (self.cta_tile_shape_mnk[1], self.cta_tile_shape_mnk[2]), 1
         )
         tma_atom_d, tma_tensor_d = self._make_tma_epi_atoms_and_tensors(
-            c, self.epi_smem_layout_staged, self.epi_tile, op_type="store"
+            c,
+            self.epi_smem_layout_staged,
+            self.epi_tile,
+            op_type="add" if self.add_to_output else "store",
         )
         prepared = (tma_atom_a, tma_tensor_a, tma_atom_b, tma_tensor_b, tma_atom_d, tma_tensor_d)
         if const_expr(self.c_operand is not None):

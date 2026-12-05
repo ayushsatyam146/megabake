@@ -25,6 +25,8 @@ USES_PRODUCER_RING = False
 # The shell uses otherwise idle body warps to prefetch the next table GEMM's
 # weights into L2 while this phase runs (quack_gemm.run_table).
 RUN_TABLE_PREFETCH = True
+# The shell can store D through quack's TMA reduce-add atom instead of C.
+RUN_TABLE_ADD = True
 
 
 def prefetch_enabled() -> bool:
@@ -159,6 +161,7 @@ def table_definition(spec, tile, epilogues):
         f"    bias_features={spec['bias_features']},\n"
         + (f"    epilogues=({epilogues}),\n" if epilogues else "")
         + (f"    c_operand={spec['c_operand']},\n" if spec.get("c_operand") is not None else "")
+        + ("    add_to_output=True,\n" if spec.get("add_to_output") else "")
         + f"    capacity={spec.get('capacity', QUACK_TABLE_SHARED_BYTES)},\n"
         + (f"    mnk={tuple(spec['mnk'])!r},\n" if spec.get("mnk") else "")
         + ")"

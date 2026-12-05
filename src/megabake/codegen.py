@@ -1026,6 +1026,33 @@ def _emit_table_module(
                 if fused and hasattr(gemm_impl, "c_operand_index")
                 else None
             )
+            add_to_output = False
+            if (
+                c_operand is not None
+                and getattr(gemm_impl, "RUN_TABLE_ADD", False)
+                and os.environ.get(
+                    "MEGABAKE_ADD_RESIDUAL",
+                    "1" if os.environ.get("MEGABAKE_QUACK_GEMM", "0") == "1" else "0",
+                )
+                == "1"
+            ):
+                residual = fused_loads[c_operand].value_id
+                residual_slot = _tensor_argument_index(
+                    tensor_arguments,
+                    _tensor_name(tensor_arguments, residual, phase.region_id, "input"),
+                )
+                output_slot = _tensor_argument_index(
+                    tensor_arguments,
+                    _tensor_name(tensor_arguments, selection.outputs[0], phase.region_id, "output"),
+                )
+                if tensor_arguments[residual_slot].storage_id == tensor_arguments[output_slot].storage_id:
+                    # Storage alias (memory.py): D is the residual's bytes, so
+                    # the TMA reduce-add epilogue needs no C load and no copy.
+                    add_to_output = True
+                    fused = False
+                    c_operand = None
+                    fused_loads = ()
+                    fused_layouts = ()
             gemm_key = (
                 tile,
                 phase.body.scratch.size_bytes,
@@ -1036,6 +1063,7 @@ def _emit_table_module(
                 bias,
                 paired,
                 c_operand,
+                add_to_output,
             )
             if gemm_key not in gemm_variants:
                 gemm_variant = len(gemm_variants)
@@ -1063,6 +1091,7 @@ def _emit_table_module(
                     "bias": bias,
                     "paired": paired,
                     "c_operand": c_operand,
+                    "add_to_output": add_to_output,
                     "mnk": gemm_shapes[gemm_variant][:3],
                 }
             gemm_variant = gemm_variants[gemm_key]

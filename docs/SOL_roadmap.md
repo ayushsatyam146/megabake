@@ -145,10 +145,17 @@ atom `(1,1,1)`, one MMA warpgroup, not 64.
   The "15.2 µs/item / 60% slower" premise does not hold here.
 - **Split-K `PARALLEL` does not help.** At `(64,32)`: o_proj 5.57/7.91/7.56/7.58
   µs for split 1/2/3/4; qkv 6.07/8.45/10.27/9.92; down 14.02/15.08/14.16/13.74.
-- **TMA hardware ADD** (`add_to_output=True`, split 1): o_proj 5.57 → 4.69 µs,
-  down 14.02 → 13.26 µs (split 4: 12.0). It is only valid when D aliases the
-  residual buffer; MegaBake's fused residual writes a distinct output, so
-  integrating it would need an extra copy.
+- **TMA hardware ADD is now shipped.** `memory._residual_alias_pairs` gives the
+  o_proj/down output the residual workspace's bytes when the epilogue is a pure
+  `residual + acc` and the residual is dead after that phase; quack then stores
+  D with `CopyReduceBulkTensorTileS2GOp(ADD)` and skips the C TMA load.
+  `MEGABAKE_ADD_RESIDUAL` defaults on for the quack path. Standalone ADD is
+  o_proj 5.57 → 4.69 µs and down 14.02 → 13.26 µs (split 4: 12.0). A 30-second
+  fresh-process A/B at ctx1024: quack without ADD 1666.7 µs, with ADD
+  **1587.2 µs** (−79.5 µs, −4.8% within quack); versus G0 the total moves
+  −135.3 → **−226.9 µs (−12.5%)**. Plan output L2 is 0.01516, the decode cache
+  check passes, and the quack/table GPU tests pass. Multi-split ADD was tested
+  standalone only: the shell still forces split 1.
 - **16×32×128 / 128-CTA tile proxy** (Triton, same cold shapes): o_proj 9.03 µs
   and down 29.54 µs vs quack 5.4/13.7. The tiny-tile hypothesis is not
   supported; a full CuTe TMA prototype was not worth writing.

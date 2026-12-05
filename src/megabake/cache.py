@@ -97,6 +97,10 @@ def make_plan_key(
                 "MEGABAKE_STRIDED_PHASES",
                 "1" if os.environ.get("MEGABAKE_QUACK_GEMM", "0") == "1" else "0",
             ),
+            os.environ.get(
+                "MEGABAKE_ADD_RESIDUAL",
+                "1" if os.environ.get("MEGABAKE_QUACK_GEMM", "0") == "1" else "0",
+            ),
         ),
         # The ring with split-K and wide token tiles changes splits and the producer.
         "ring_split": os.environ.get("MEGABAKE_RING_SPLIT", "1"),

@@ -266,8 +266,22 @@ class _TeacherForcedCheck:
             relation = getattr(value, "storage_relation", None)
             return getattr(relation, "storage_id", None) or value_id
 
+        # A residual workspace aliased with a later GEMM output is
+        # deliberately overwritten in place (memory._residual_alias_pairs);
+        # its old intermediate value no longer exists to compare.
+        aliased_values = {
+            binding.value_id
+            for binding in plan.storage.bindings
+            if binding.storage_id != binding.value_id
+        }
+        aliased_storage = {
+            binding.storage_id
+            for binding in plan.storage.bindings
+            if binding.storage_id != binding.value_id
+        }
+        hidden |= aliased_values
         # Views of the folded output (a consumer's reshaped activation) too.
-        hidden_storage = {storage_of(value_id) for value_id in hidden}
+        hidden_storage = {storage_of(value_id) for value_id in hidden} | aliased_storage
         values = {
             key: value
             for key, value in values.items()
