@@ -14,9 +14,16 @@ from pathlib import Path
 from typing import Any
 
 from .bodies.catalog import is_table_gemm, provider, table_gemm
+from .bodies.cuda.contraction import (
+    interval_warp_row_columns,
+    is_warp_row_body,
+    warp_row_counted_stages,
+    warp_row_prefetch_geometry,
+    warp_row_with_columns,
+)
 from .bodies.cuda.generic import emit_map_body
-from .bodies.cuda.sm90.cutlass_gemm import STREAM_TAG_SLOT
 from .bodies.cuda.sm90.attention import ATTENTION_STAGING_SYMBOL
+from .bodies.cuda.sm90.cutlass_gemm import STREAM_TAG_SLOT, gemm_stamp_address
 from .bodies.cuda.sm90.gemm import (
     TABLE_DESCRIPTORS_PER_GEMM,
     HopperWgmmaGemmPersistentKernel,
@@ -30,14 +37,6 @@ from .bodies.cuda.sm90.gemm import (
     split_k,
     table_gemm_shared_bytes,
 )
-from .bodies.cuda.sm90.cutlass_gemm import gemm_stamp_address
-from .bodies.cuda.contraction import (
-    interval_warp_row_columns,
-    is_warp_row_body,
-    warp_row_counted_stages,
-    warp_row_prefetch_geometry,
-    warp_row_with_columns,
-)
 from .bodies.cuda.sm90.gemv import gemv_interval_rows_enabled, gemv_with_rows, interval_gemv_rows
 from .bodies.interface import (
     BodyConfig,
@@ -46,7 +45,10 @@ from .bodies.interface import (
 )
 from .graph import DTYPE_BYTES
 from .ir import (
+    Accumulator,
     AxisPredicate,
+    Binary,
+    Cast,
     IndexedLoad,
     IterationDomain,
     Load,
@@ -54,7 +56,7 @@ from .ir import (
     TensorStore,
 )
 from .memory import _round_up, verify_plan
-from .plan import ConversionBody, TensorBufferLayout, KernelPlan, SelectedBody
+from .plan import ConversionBody, KernelPlan, SelectedBody, TensorBufferLayout
 from .runtime import (
     CTA_TIMER,
     CTA_TIMER_PHASES,
@@ -68,11 +70,11 @@ from .runtime import (
     WEIGHT_STREAM_STAGES,
     call_counter_offset,
     producer_ring_pages,
-    ring_split_enabled,
-    split_spread_enabled,
-    ring_token_rows,
-    ring_pages_forced,
     producer_warp_enabled,
+    ring_pages_forced,
+    ring_split_enabled,
+    ring_token_rows,
+    split_spread_enabled,
     stall_inject_phase,
     stall_timeout_ns,
 )
@@ -1053,6 +1055,7 @@ def _emit_table_module(
                     c_operand = None
                     fused_loads = ()
                     fused_layouts = ()
+            colvec_rank = _simple_scale_rank(program, fused_loads) if fused else None
             gemm_key = (
                 tile,
                 phase.body.scratch.size_bytes,
@@ -1064,6 +1067,7 @@ def _emit_table_module(
                 paired,
                 c_operand,
                 add_to_output,
+                colvec_rank,
             )
             if gemm_key not in gemm_variants:
                 gemm_variant = len(gemm_variants)
@@ -1092,6 +1096,8 @@ def _emit_table_module(
                     "paired": paired,
                     "c_operand": c_operand,
                     "add_to_output": add_to_output,
+                    "colvec_scale": colvec_rank is not None,
+                    "colvec_rank": colvec_rank or 0,
                     "mnk": gemm_shapes[gemm_variant][:3],
                 }
             gemm_variant = gemm_variants[gemm_key]
@@ -2175,7 +2181,11 @@ def _emit_table_module(
         # No ring to lend from (every decode projection a warp-row
         # contraction): staged attention gets a buffer of its own, as many
         # stages as fit next to the other bodies' shared memory.
-        from .bodies.cuda.attention_common import DECODE_STAGED_KEYS, DECODE_STAGED_MAX, DECODE_STAGED_MIN
+        from .bodies.cuda.attention_common import (
+            DECODE_STAGED_KEYS,
+            DECODE_STAGED_MAX,
+            DECODE_STAGED_MIN,
+        )
 
         stage_bytes = DECODE_STAGED_KEYS * staged_head_dim * 2
         budget = target.max_shared_memory_per_cta if target is not None else 227 * 1024
@@ -3278,6 +3288,39 @@ def _value_layout(plan: KernelPlan, value_id: str) -> TensorBufferLayout | None:
         # Unused non-tensor inputs such as flags keep an empty slot.
         return None
     return TensorBufferLayout(value.dtype, value.shape, value.strides, DTYPE_BYTES[value.dtype])
+
+
+def _simple_scale_rank(program: TensorProgram, fused_loads) -> int | None:
+    """Rank of a fused operand that only multiplies the FP32 accumulator
+    (an absorbed RMSNorm's rstd). quack applies it as a multiplicative
+    column-vector scale instead of a generated per-element epilogue."""
+    if len(fused_loads) != 1:
+        return None
+    load = fused_loads[0]
+    if load.dtype != "torch.float32" or not load.axes or load.axes[0] != "o0":
+        return None
+
+    def is_accumulator(expression) -> bool:
+        if isinstance(expression, Accumulator):
+            return True
+        return isinstance(expression, Cast) and is_accumulator(expression.operand)
+
+    def is_load(expression) -> bool:
+        return isinstance(expression, Load) and expression.load_id == load.id
+
+    def matches(expression) -> bool:
+        if isinstance(expression, Cast):
+            return matches(expression.operand)
+        return (
+            isinstance(expression, Binary)
+            and expression.operator == "mul"
+            and (
+                (is_accumulator(expression.lhs) and is_load(expression.rhs))
+                or (is_load(expression.lhs) and is_accumulator(expression.rhs))
+            )
+        )
+
+    return len(load.axes) if matches(program.post) else None
 
 
 def _layout_key(layout: Any) -> tuple[Any, ...]:

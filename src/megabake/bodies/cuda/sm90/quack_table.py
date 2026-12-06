@@ -170,6 +170,11 @@ def table_definition(spec, tile, epilogues):
         + (f"    epilogues=({epilogues}),\n" if epilogues else "")
         + (f"    c_operand={spec['c_operand']},\n" if spec.get("c_operand") is not None else "")
         + ("    add_to_output=True,\n" if spec.get("add_to_output") else "")
+        + (
+            f"    colvec_scale=True,\n    colvec_rank={spec['colvec_rank']},\n"
+            if spec.get("colvec_scale")
+            else ""
+        )
         + f"    capacity={spec.get('capacity', QUACK_TABLE_SHARED_BYTES)},\n"
         + (f"    mnk={tuple(spec['mnk'])!r},\n" if spec.get("mnk") else "")
         + (f"    split_k={spec['splits']},\n" if spec.get("splits", 1) > 1 else "")

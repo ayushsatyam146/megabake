@@ -22,9 +22,10 @@ replays are not seen there (as with Inductor's freezing).
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import os
-from typing import Any, Callable, Sequence
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from typing import Any
 
 import torch
 import torch.fx
@@ -136,6 +137,21 @@ def hoist_parameter_work(
             return True
         return any(computes(item) for item in node.all_input_nodes)
 
+    def absorbed_ancestor(node: torch.fx.Node) -> torch.fx.Node | None:
+        """The nearest absorbed RMSNorm weight under a view chain."""
+        pending = list(node.all_input_nodes)
+        seen: set[torch.fx.Node] = set()
+        while pending:
+            parent = pending.pop()
+            if parent in seen:
+                continue
+            seen.add(parent)
+            if parent.meta.get("megabake_absorbed_weight"):
+                return parent
+            if _is_view(parent):
+                pending.extend(parent.all_input_nodes)
+        return None
+
     frontier = [
         node
         for node in graph.graph.nodes
@@ -143,15 +159,27 @@ def hoist_parameter_work(
         and node not in parameter_nodes
         and any(user not in constant for user in node.users)
         and computes(node)
+        and not (_is_view(node) and absorbed_ancestor(node) is not None)
     ]
+    # The absorbed compute feeds only a view; hoist it instead of the view so
+    # the rewritten graph keeps the view's own strides.
+    for node in graph.graph.nodes:
+        ancestor = absorbed_ancestor(node) if _is_view(node) else None
+        if ancestor is not None and ancestor not in frontier:
+            frontier.append(ancestor)
+
     budget = _max_bytes()
     chosen: list[torch.fx.Node] = []
     for node in frontier:
         value = _example(node)
         size = value.numel() * value.element_size()
-        if size <= budget:
+        # Absorbed RMSNorm weights replace a parameter in the running graph;
+        # dropping them would leave the scaled-weight expression in the
+        # megakernel, so they are exempt from the derived-value budget.
+        if node.meta.get("megabake_absorbed_weight") or size <= budget:
             chosen.append(node)
-            budget -= size
+            if not node.meta.get("megabake_absorbed_weight"):
+                budget -= size
     if not chosen:
         return None
 

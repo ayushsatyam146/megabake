@@ -1,8 +1,7 @@
 from __future__ import annotations
 
-import contextlib
-
 import collections
+import contextlib
 import copy
 import functools
 import os
@@ -22,10 +21,10 @@ from torch.utils import _pytree as pytree
 
 from .bodies import SelectionPolicy, TargetFacts
 from .bodies.catalog import is_table_gemm, launch_options, table_gemm
-from .device import device_tree
 from .bodies.cuda.sm90.gemm import TABLE_DESCRIPTORS_PER_GEMM, cute_gemm_tensors, is_swap_ab
 from .cache import PlanCache, make_plan_key
 from .codegen import GEMM_SECOND_A_COLUMN, GeneratedCuTeModule, emit_cute
+from .device import device_tree
 from .diagnostics import CompilerDiagnostic, CompilerError
 from .frontend import CaptureContext, PreparedFX
 from .graph import ComputeGraph, import_fx
@@ -45,19 +44,19 @@ from .platform import cuda, cute, cutlass, from_dlpack
 from .regions import form_regions
 from .runtime import (
     DYNAMIC_ADDRESS_RING,
-    consumer_cta_sync,
-    register_stall_region,
-    stall_region_words,
     EventRuntimeAdmission,
     RuntimeAdmission,
     _stream_is_capturing,
     admit_event_runtime,
     admit_runtime,
+    consumer_cta_sync,
     execute_event_plan,
     execute_phase_plan,
     make_ready,
     plan_with_tree,
+    register_stall_region,
     reset_ready,
+    stall_region_words,
 )
 from .schedule import (
     EventSchedule,
@@ -209,6 +208,10 @@ def _uses_table_launch(graph: ComputeGraph) -> bool:
 # from an fp32 reference, so those graphs use the 2% model-level tolerance.
 _PLAN_RELATIVE_L2_LIMIT = 0.01
 _TABLE_PLAN_RELATIVE_L2_LIMIT = 0.02
+# Absorbing an RMSNorm into its consumer weights re-rounds each weight once
+# in BF16. That is within the teacher-forced decode check's tolerance (its
+# logits limit is 8%), but above the generic plan model's 1-2%.
+_ABSORBED_PLAN_RELATIVE_L2_LIMIT = 0.08
 # A candidate outside these limits can still be exact: deep models amplify
 # bf16 rounding-order differences. On SmolLM-1.7B's first decode call every
 # region matches PyTorch on its own inputs (GEMMs to 3e-4, everything else
@@ -280,6 +283,17 @@ class _TeacherForcedCheck:
             if binding.storage_id != binding.value_id
         }
         hidden |= aliased_values
+        nodes = list(self.prepared.graph.graph.nodes)
+        by_name = {node.name: node for node in nodes}
+        # An absorbed RMSNorm's GEMM writes the unscaled ``h @ (W * gamma)``;
+        # its consumer multiplies by rstd (the reference has the norm applied
+        # before the GEMM, so this intermediate is deliberately different).
+        unscaled_absorbed = {
+            node.name
+            for node in nodes
+            if node.meta.get("megabake_unscaled_absorbed")
+        }
+        hidden |= {f"value:{name}" for name in unscaled_absorbed}
         # Views of the folded output (a consumer's reshaped activation) too.
         hidden_storage = {storage_of(value_id) for value_id in hidden} | aliased_storage
         values = {
@@ -288,7 +302,6 @@ class _TeacherForcedCheck:
             if key not in hidden and storage_of(key) not in hidden_storage
         }
         originals = {id(private): original for private, original in self.snapshot.pairs}
-        nodes = list(self.prepared.graph.graph.nodes)
         placeholders = [node.name for node in nodes if node.op == "placeholder"]
         inputs = {
             name: originals.get(id(value), value)
@@ -297,10 +310,20 @@ class _TeacherForcedCheck:
         state = {
             name for name, value in inputs.items() if any(value is o for o in originals.values())
         }
-        by_name = {node.name: node for node in nodes}
+        def all_outputs_hidden(selected) -> bool:
+            return bool(selected.outputs) and all(
+                value_id in hidden or storage_of(value_id) in hidden_storage
+                for value_id in selected.outputs
+            )
+
         order = {node.name: index for index, node in enumerate(nodes)}
         for selected in plan.selection.selections:
-            if selected.region_id in folded:
+            if selected.region_id in folded or all_outputs_hidden(selected):
+                continue
+            if (
+                len(selected.source_op_ids) == 1
+                and selected.source_op_ids[0].removeprefix("op:") in unscaled_absorbed
+            ):
                 continue
             reason = _region_failure(
                 selected, values, inputs, state, by_name, order, self.prepared.graph
@@ -399,8 +422,14 @@ def _outputs_identical(expected: Any, actual: Any) -> bool:
 
 
 def _plan_relative_l2_limit(plan: KernelPlan) -> float:
-    if plan.graph is not None and _uses_table_launch(plan.graph):
-        return _TABLE_PLAN_RELATIVE_L2_LIMIT
+    if plan.graph is not None:
+        if any(
+            node.meta.get("megabake_unscaled_absorbed")
+            for node in plan.graph.source_nodes.values()
+        ):
+            return _ABSORBED_PLAN_RELATIVE_L2_LIMIT
+        if _uses_table_launch(plan.graph):
+            return _TABLE_PLAN_RELATIVE_L2_LIMIT
     return _PLAN_RELATIVE_L2_LIMIT
 
 

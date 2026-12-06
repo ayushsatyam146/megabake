@@ -837,6 +837,9 @@ def make_backend(**options: Any) -> Callable[..., Any]:
             options_override={**merged_options, "mode": inferred_mode},
         )
         original_context = prepared.context
+        from .prepare import absorb_rms_norms
+
+        prepared, _absorbed_norms = absorb_rms_norms(prepared)
         hoisted = None
         if parameter_names:
             from .hoist import hoist_prepared, hoisting_enabled

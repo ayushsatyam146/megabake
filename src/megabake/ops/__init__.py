@@ -24,12 +24,12 @@ from .attention import (
 from .elementwise import ScalarChain
 from .flex_mod import RAW_SCORE
 from .gemm import GemmEpilogue, ViewPlusGemm
-from .norm import RMSNorm
+from .norm import RMSNorm, Rstd
 from .prologue import ReductionPrologue
 from .rope import Rope
 
 # The descriptor a region or fusion candidate carries, if any.
-Semantics = Attention | GemmEpilogue | ReductionPrologue | RMSNorm | Rope | ScalarChain | ViewPlusGemm
+Semantics = Attention | GemmEpilogue | ReductionPrologue | RMSNorm | Rstd | Rope | ScalarChain | ViewPlusGemm
 
 __all__ = [
     "FLEX_NUMERICS",
@@ -43,6 +43,7 @@ __all__ = [
     "NumericalPolicy",
     "Prologue",
     "RMSNorm",
+    "Rstd",
     "Rope",
     "ReductionPrologue",
     "SDPA_NUMERICS",

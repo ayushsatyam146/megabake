@@ -294,7 +294,19 @@ def test_task31_norm_loads_its_weight_before_the_reduction(monkeypatch, tmp_path
     source = emit_cute(plan, tmp_path, table=True).source
     body = source[source.index("One CTA tile per reduced row"):]
     body = body[: body.index("cute.arch.sync_threads()", body.index("warp_partial"))]
-    assert body.index("post_load_1_0 =") < body.index("for reduction_index in")
+    # Contiguous rows use the 128-bit vector body (the weight vector is
+    # loaded before the reduction); the scalar fallback names it post_load.
+    early = (
+        body.index("post_load_1_0 =")
+        if "post_load_1_0 =" in body
+        else body.index("_g1_vec_0 =")
+    )
+    later = (
+        body.index("for reduction_index in")
+        if "for reduction_index in" in body
+        else body.index("for _v in")
+    )
+    assert early < later
 
 
 def test_task31_partial_vector_norm_reads_register_fragments(monkeypatch, tmp_path):

@@ -1762,6 +1762,10 @@ def _fold_small_intervals(
             selected.body.provider != "generic"
             or program.family not in _FOLD_FAMILIES
             or program.absorbed_scatters
+            # An absorbed norm's rstd reduction reads the whole hidden row;
+            # recomputing it in every CTA is the L2-thrashing case the
+            # absorption exists to avoid.
+            or program.source_target == "rstd"
             or region_id in converted
             # Folded into its GEMMs instead (_fold_norms), which drops the
             # norm's work too.

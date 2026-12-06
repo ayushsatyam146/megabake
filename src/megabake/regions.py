@@ -95,6 +95,22 @@ def _fusion_candidates(graph: ComputeGraph) -> dict[str, tuple[RegionCandidate, 
         for operation_id in candidate.source_op_ids
     )
     chain_candidates = elementwise.candidates(graph, reserved)
+    # An absorbed norm's rstd reduction claims its whole sum-of-squares chain;
+    # a partial elementwise chain inside it would split the scalar from the
+    # reduction and run the result as a recompute phase.
+    rstd_sources = {
+        operation_id
+        for candidate in norm_candidates
+        if getattr(candidate.semantics, "width", None) is not None
+        and candidate.id.endswith(":rstd")
+        for operation_id in candidate.source_op_ids
+    }
+    if rstd_sources:
+        chain_candidates = tuple(
+            candidate
+            for candidate in chain_candidates
+            if not set(candidate.source_op_ids) & rstd_sources
+        )
     prologue_candidates = prologue.candidates(graph)
     candidates: dict[str, list[RegionCandidate]] = {}
     flex_cands = attention.flex_candidates(graph)

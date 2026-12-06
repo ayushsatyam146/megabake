@@ -12,8 +12,10 @@ from dataclasses import dataclass
 
 from ..graph import ComputeGraph, Op, RegionCandidate
 from ..ir import (
+    Accumulator,
     AxisPredicate,
     Binary,
+    Cast,
     Constant,
     IndexedLoad,
     IterationDomain,
@@ -21,6 +23,7 @@ from ..ir import (
     ScalarExpression,
     TensorProgram,
     TensorStore,
+    Unary,
 )
 from .matching import (
     external_inputs_of,
@@ -45,21 +48,139 @@ class RMSNorm:
     residual: str | None
 
 
+@dataclass(frozen=True)
+class Rstd:
+    """The scale of an absorbed RMSNorm: ``rsqrt(mean(h ** 2) + eps)``,
+    one FP32 scalar per token row (the consumers apply the weight)."""
+
+    width: int
+    epsilon: float
+
+
 def candidates(graph: ComputeGraph) -> tuple[RegionCandidate, ...]:
-    """An RMSNorm region at each ``mean`` that starts the norm's chain."""
+    """An RMSNorm region at each ``mean`` that starts the norm's chain, and
+    the ``[tokens]`` rstd reduction of an absorbed one."""
     candidates = []
     for operation in graph.ops.values():
         program = operation.tensor_program
-        if (
-            not isinstance(program, TensorProgram)
-            or program.family != "reduction"
-            or program.source_target != "aten.mean.dim"
-        ):
-            continue
-        candidate = _rms_norm_candidate(operation, graph)
-        if candidate is not None:
-            candidates.append(candidate)
+        if isinstance(program, TensorProgram) and program.family == "reduction":
+            candidate = _rms_norm_candidate(operation, graph)
+            if candidate is not None:
+                candidates.append(candidate)
+        elif operation.attributes.get("target") == "aten.rsqrt.default":
+            candidate = _rstd_candidate(operation, graph)
+            if candidate is not None:
+                candidates.append(candidate)
     return tuple(candidates)
+
+
+def _rstd_candidate(rsqrt: Op, graph: ComputeGraph) -> RegionCandidate | None:
+    """``rsqrt(mean(pow(x, 2), -1) + eps)`` with no weight or scale multiply:
+    the norm left behind by :mod:`megabake.prepare`."""
+    add = producer_of(rsqrt.operands[0], graph) if rsqrt.operands else None
+    if add is None or add.attributes.get("target") not in {"aten.add.Tensor", "aten.add.Scalar"}:
+        return None
+    mean = producer_of(add.operands[0], graph) if add.operands else None
+    if mean is None or mean.attributes.get("target") != "aten.mean.dim":
+        return None
+    mean_program = mean.tensor_program
+    if not isinstance(mean_program, TensorProgram) or len(mean_program.reduction_axes) != 1:
+        return None
+    pow_operation = producer_of(mean.operands[0], graph) if mean.operands else None
+    if pow_operation is None or pow_operation.attributes.get("target") != "aten.pow.Tensor_Scalar":
+        return None
+    x_id = pow_operation.operands[0]
+    cast = producer_of(x_id, graph)
+    if cast is not None and cast.attributes.get("target") == "prims.convert_element_type.default":
+        x_id = cast.operands[0]
+    x_value = graph.values[x_id]
+    result_value = graph.values[rsqrt.results[0]]
+    if (
+        x_value.shape is None
+        or x_value.dtype is None
+        or x_value.strides is None
+        or result_value.shape is None
+        or result_value.dtype is None
+    ):
+        return None
+    if len(x_value.shape) < 2 or x_value.shape[-1] <= 0:
+        return None
+    if not (
+        isinstance(add.tensor_program, TensorProgram)
+        and isinstance(add.tensor_program.combine, Binary)
+        and isinstance(add.tensor_program.combine.rhs, Constant)
+    ):
+        return None
+    epsilon = float(add.tensor_program.combine.rhs.value)
+    width = x_value.shape[-1]
+    output_domains = tuple(
+        IterationDomain(f"o{index}", size) for index, size in enumerate(result_value.shape)
+    )
+    reduction_domain = IterationDomain("r0", width)
+    output_axes = tuple(domain.axis for domain in output_domains)
+    dtype = x_value.dtype
+    load = IndexedLoad(
+        id="load:0",
+        value_id=x_id,
+        axes=(*output_axes[:-1], reduction_domain.axis),
+        strides=x_value.strides,
+        dtype=dtype,
+        source_shape=x_value.shape,
+    )
+    if dtype == "torch.float32":
+        load_expr: ScalarExpression = Load(load.id, dtype)
+    else:
+        load_expr = Cast(Load(load.id, dtype), "torch.float32", "exact")
+    squared = Binary("mul", load_expr, load_expr, "torch.float32")
+    accum = Accumulator("torch.float32")
+    combine = Binary("add", accum, squared, "torch.float32")
+    mean_value = Binary(
+        "div",
+        Accumulator("torch.float32"),
+        Constant(float(width), "torch.float32"),
+        "torch.float32",
+    )
+    shifted = Binary("add", mean_value, Constant(epsilon, "torch.float32"), "torch.float32")
+    post = Unary("rsqrt", shifted, "torch.float32")
+    program = TensorProgram(
+        family="reduction",
+        source_target="rstd",
+        decomposition="row sum of squares with rsqrt post",
+        iteration_domains=(*output_domains, reduction_domain),
+        reduction_axes=(reduction_domain.axis,),
+        loads=(load,),
+        init=Constant(0.0, "torch.float32"),
+        combine=combine,
+        post=post,
+        accumulator_dtype="torch.float32",
+        store=TensorStore(
+            result_value.id,
+            result_value.shape,
+            "torch.float32",
+            tuple(1 if index == len(result_value.shape) - 1 else 0 for index in range(len(result_value.shape)))
+            if result_value.strides is None
+            else result_value.strides,
+            True,
+        ),
+        predicates=tuple(
+            AxisPredicate(domain.axis, domain.size)
+            for domain in (*output_domains, reduction_domain)
+        ),
+    )
+    operations = tuple(
+        operation
+        for operation in (cast, pow_operation, mean, add, rsqrt)
+        if operation is not None
+    )
+    return RegionCandidate(
+        id=f"region:{rsqrt.id.removeprefix('op:')}:rstd",
+        source_op_ids=tuple(operation.id for operation in operations),
+        external_inputs=external_inputs_of(operations, graph),
+        live_outputs=(result_value.id,),
+        tensor_program=program,
+        semantics=Rstd(width, epsilon),
+        cost_bytes=sum(value_bytes(operation.results[0], graph) for operation in operations[:-1]),
+    )
 
 
 def _rms_norm_candidate(mean: Op, graph: ComputeGraph) -> RegionCandidate | None:

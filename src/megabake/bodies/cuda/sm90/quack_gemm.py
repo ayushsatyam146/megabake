@@ -212,6 +212,8 @@ class QuackGemmSm90(GemmDefaultSm90):
         epilogues=(),
         c_operand: int | None = None,
         add_to_output: bool = False,
+        colvec_scale: bool = False,
+        colvec_rank: int = 2,
         capacity: int = QUACK_TABLE_SHARED_BYTES,
         mnk: tuple[int, int, int] | None = None,
         split_k: int = 1,
@@ -252,6 +254,8 @@ class QuackGemmSm90(GemmDefaultSm90):
         assert not (add_to_output and c_operand is not None)
         self.c_operand = c_operand
         self.add_to_output = add_to_output
+        self.colvec_scale = colvec_scale
+        self.colvec_rank = colvec_rank
         self.capacity = capacity
         # Problem shape (M features, N tokens, K). Given, the TMA templates
         # get static layouts: shapes, tile counts and offsets are then
@@ -512,6 +516,17 @@ class QuackGemmSm90(GemmDefaultSm90):
         _apply_epilogue``)."""
         kind, tensors, bias, extent_m, extent_n = state
         value = accumulator
+        if const_expr(self.colvec_scale):
+            for index in cutlass.range_constexpr(len(self.epilogues)):
+                if kind == index + 1:
+                    scale = tensors[index][0]
+                    if const_expr(self.colvec_rank == 1):
+                        value = accumulator * scale[token].to(Float32)
+                    elif const_expr(self.colvec_rank == 2):
+                        value = accumulator * scale[token, 0].to(Float32)
+                    else:
+                        value = accumulator * scale[token, 0, 0].to(Float32)
+            return value
         if const_expr(self.bias_features > 0):
             if feature < extent_m:
                 value = accumulator + bias[feature].to(Float32)
