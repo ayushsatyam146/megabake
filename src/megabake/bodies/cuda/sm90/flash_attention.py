@@ -122,6 +122,12 @@ def flash_tile_n(lent_bytes: int, head_dim: int) -> int:
 FLASH_STAGE_COUNTS = (2, 3, 4)
 
 
+def forced_flash_stages() -> int | None:
+    """MEGABAKE_FLASH_STAGES fixes the K/V pipeline depth (an A/B knob)."""
+    value = os.environ.get("MEGABAKE_FLASH_STAGES")
+    return int(value) if value else None
+
+
 def flash_decode_knobs(
     lent_bytes: int, spec: dict, workers: int, tree: Any | None = None
 ) -> tuple[int, int]:
@@ -137,6 +143,10 @@ def flash_decode_knobs(
     default = flash_tile_n(lent_bytes, head_dim)
     if os.environ.get("MEGABAKE_FLASH_TILE_N"):
         return default, 2
+    forced_stages = forced_flash_stages()
+    if forced_stages is not None:
+        tile = min(FLASH_MAX_TILE_N, lent_bytes // (2 * forced_stages * head_dim * 2)) // 16 * 16
+        return (tile if tile >= FLASH_MIN_TILE_N else default), forced_stages
     if default < FLASH_MIN_TILE_N or tree is None or workers < 1:
         return default, 2
 
@@ -162,13 +172,12 @@ def flash_decode_knobs(
     latency = tree.mechanism().latency_s
     barrier = tree.barrier_s(workers)
 
+    from ....costmodel import stage_depth_seconds
+
     def seconds(tile: int, stages: int) -> float:
-        # ponytail: stage depth only shrinks tile_n here; there is no measured
-        # per-stage reuse benefit yet, so the two-stage widest tile stays.
-        # Let a calibrated stage rate (tools/plan_report.py --fit or a future
-        # calibrate_bodies.py) enter this term before choosing deeper stages.
         fill = ceil(keys / tile) * latency
-        return waves * (max(stream, compute) + fixed + fill) + barrier
+        depth = stage_depth_seconds(tree, stages)
+        return waves * (max(stream, compute) + fixed + fill + depth) + barrier
 
     from ....search import Candidate, ShapeClass, join
 

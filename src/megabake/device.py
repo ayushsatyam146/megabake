@@ -484,8 +484,11 @@ def with_measurements(tree: DeviceTree, machine: Any) -> DeviceTree:
         measured,
         sync=sync,
         bodies={
-            family: {**rates, **machine.body_rates.get(family, {})}
-            for family, rates in tree.bodies.items()
+            **tree.bodies,
+            **{
+                family: {**tree.bodies.get(family, {}), **rates}
+                for family, rates in machine.body_rates.items()
+            },
         },
         provenance={
             **tree.provenance,

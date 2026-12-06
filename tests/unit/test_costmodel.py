@@ -20,6 +20,8 @@ from megabake.costmodel import (
     generic_work,
     interval_time,
     plan_bounds,
+    split_fixup_seconds,
+    stage_depth_seconds,
 )
 from megabake.device import load_spec
 
@@ -205,3 +207,28 @@ def test_split_pays_only_where_the_edge_is_far_from_saturated():
     # splitting K puts four times the leaves on it.
     slow_leaves = replace(load_spec("mi300x"), bodies=TREE.bodies, sync=TREE.sync)
     assert gemm_seconds(slow_leaves, 576, 8192, 4) < 0.7 * gemm_seconds(slow_leaves, 576, 8192, 1)
+
+
+def test_serial_split_fixup_and_flash_stage_rates_enter_the_model():
+    rates = {
+        **TREE.bodies,
+        "gemm": {**TREE.body("gemm"), "split_fixup_s": 2e-6},
+        "flash_decode": {"stage_s": 3e-6},
+    }
+    tree = replace(TREE, bodies=rates)
+    assert split_fixup_seconds(tree, 4) == pytest.approx(3 * 2e-6)
+    assert stage_depth_seconds(tree, 4) == pytest.approx(2 * 3e-6)
+    split = gemm_work("gemm", tree, tiles=2, tile_bytes=1024, splits=4)
+    whole = gemm_work("gemm", tree, tiles=2, tile_bytes=1024)
+    # One fixup per tile, spread over the tile's four split items.
+    assert split.items == 8
+    assert split.item_fixed_s - whole.item_fixed_s == pytest.approx(
+        tree.body("gemm")["split_exchange_s"] + 3 * 2e-6 / 4
+    )
+    deep = attention_work(
+        "attention", tree, rows=1, chunks=1, keys=100, heads=1, head_dim=64, stages=4
+    )
+    shallow = attention_work(
+        "attention", tree, rows=1, chunks=1, keys=100, heads=1, head_dim=64, stages=2
+    )
+    assert deep.item_fixed_s - shallow.item_fixed_s == pytest.approx(2 * 3e-6)

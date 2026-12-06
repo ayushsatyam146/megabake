@@ -43,6 +43,8 @@ FITTED = (
     ("gemm", "start_s"),
     ("gemm", "staged_start_s"),
     ("gemm", "tile_s"),
+    ("gemm", "split_fixup_s"),
+    ("flash_decode", "stage_s"),
     ("generic", "start_s"),
     ("generic", "round_s"),
     ("sync", "interval_skew_s"),

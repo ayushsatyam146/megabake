@@ -93,6 +93,7 @@ def make_plan_key(
             os.environ.get("MEGABAKE_QUACK_PRODUCER", "1"),
             os.environ.get("MEGABAKE_QUACK_PREFETCH", "1"),
             os.environ.get("MEGABAKE_QUACK_PREFETCH_ROW_BYTES", "512"),
+            os.environ.get("MEGABAKE_QUACK_SPLIT_K", "1"),
             os.environ.get(
                 "MEGABAKE_STRIDED_PHASES",
                 "1" if os.environ.get("MEGABAKE_QUACK_GEMM", "0") == "1" else "0",
@@ -110,6 +111,8 @@ def make_plan_key(
         "sibling_splits": os.environ.get("MEGABAKE_SIBLING_SPLITS", "auto"),
         # Decode attention's load parallelism knobs change its body.
         "attention_loads": (
+            os.environ.get("MEGABAKE_FLASH_STAGES"),
+            os.environ.get("MEGABAKE_FLASH_TILE_N"),
             os.environ.get("MEGABAKE_ATTENTION_SCORE_UNROLL"),
             os.environ.get("MEGABAKE_ATTENTION_VALUE_VECTOR"),
             os.environ.get("MEGABAKE_ATTENTION_VALUE_UNROLL"),

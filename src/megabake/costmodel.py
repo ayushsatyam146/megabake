@@ -239,6 +239,18 @@ def estimate(intervals: Sequence[Interval], tree: DeviceTree, form: str = "full"
 # documented in megabake/devices/h100.yaml.
 
 
+def split_fixup_seconds(tree: DeviceTree, splits: int) -> float:
+    """Serial split-K's fixup cost per output tile: one turnstile wait and
+    partial hand-off for every split after the first."""
+    return max(0, splits - 1) * tree.body("gemm").get("split_fixup_s", 0.0)
+
+
+def stage_depth_seconds(tree: DeviceTree, num_stages: int) -> float:
+    """Extra per-item cost of running a flash-decode pipeline deeper than the
+    two-stage default (its K/V stages compete for shared memory and issue)."""
+    return max(0, num_stages - 2) * tree.body("flash_decode").get("stage_s", 0.0)
+
+
 def gemm_work(
     name: str,
     tree: DeviceTree,
@@ -268,6 +280,9 @@ def gemm_work(
     if splits > 1:
         # Each split stores FP32 partials and hands off through a counter.
         fixed += rates.get("split_exchange_s", tree.sync.counter_round_trip_s)
+        # A serial split fixes up every output tile after its last split;
+        # spread that per-tile cost over the tile's ``splits`` work items.
+        fixed += split_fixup_seconds(tree, splits) / splits
     return Work(
         name=name,
         items=tiles * splits,
@@ -299,11 +314,12 @@ def attention_key_seconds(tree: DeviceTree, heads: int, head_dim: int) -> float:
 
 
 def attention_item_seconds(
-    tree: DeviceTree, *, keys: int, chunks: int, heads: int, head_dim: int
+    tree: DeviceTree, *, keys: int, chunks: int, heads: int, head_dim: int, stages: int = 2
 ) -> float:
     """Time of one item of split-context decode attention: a fixed cost, its
     keys (at least one load round), and for a split row the statistics
-    exchange and value merge."""
+    exchange and value merge. ``stages`` is a flash-decode pipeline depth;
+    the split-context body's own pipeline does not use it."""
     rates = tree.body("attention_decode")
     work = max(
         rates.get("item_min_work_s", 0.0),
@@ -314,7 +330,12 @@ def attention_item_seconds(
         exchange = rates.get("exchange_s", 0.0) + chunks * (
             rates.get("merge_head_s", 0.0) * heads + rates.get("merge_dim_s", 0.0) * head_dim
         )
-    return rates.get("item_fixed_s", 0.0) + work + exchange
+    return (
+        rates.get("item_fixed_s", 0.0)
+        + work
+        + exchange
+        + stage_depth_seconds(tree, stages)
+    )
 
 
 def attention_work(
@@ -327,6 +348,7 @@ def attention_work(
     heads: int,
     head_dim: int,
     row_bytes: float = 0.0,
+    stages: int = 2,
 ) -> Work:
     """Decode attention over ``keys`` cached keys: ``rows`` query rows of
     ``heads`` packed heads, each split into ``chunks`` items."""
@@ -335,7 +357,7 @@ def attention_work(
         items=rows * chunks,
         item_bytes=row_bytes / chunks,
         item_fixed_s=attention_item_seconds(
-            tree, keys=keys, chunks=chunks, heads=heads, head_dim=head_dim
+            tree, keys=keys, chunks=chunks, heads=heads, head_dim=head_dim, stages=stages
         ),
         start_s=tree.body("attention_decode").get("pass_s", 0.0),
         # The body is issue-bound: its key work is already in ``fixed``.
@@ -402,14 +424,20 @@ def plan_intervals(
         traffic = phase_traffic(plan, phase, kv_valid_length)
         items = max(1, len(phase.work_items))
         moved = traffic.bytes_moved
-        if phase.body.provider == "g0_range":
+        if phase.body.provider in {"g0_range", "quack_sm90"}:
             from .bodies.cuda.sm90.gemm import split_k
+            from .bodies.cuda.sm90.quack_table import split_k as quack_split_k
             from .runtime import ring_split_enabled
 
+            splits = (
+                quack_split_k(phase.body)
+                if phase.body.provider == "quack_sm90"
+                else split_k(phase.body)
+            )
             view = einsum_view(program)
             bound = traffic_lower_bound_bytes(view, tree.leaf.capacity_bytes) + view.bytes_written()
             paged = "swapab" in phase.body.name and (
-                split_k(phase.body) == 1 or ring_split_enabled()
+                splits == 1 or ring_split_enabled()
             )
             # One stage or page holds a 64-wide K tile of 64 weight rows.
             stage_bytes = 64 * 64 * 2
@@ -422,7 +450,7 @@ def plan_intervals(
                     tiles=items,
                     tile_bytes=moved / items,
                     tile_flops=traffic.flops / items,
-                    splits=split_k(phase.body),
+                    splits=splits,
                     staged=staged and paged,
                     paged=paged,
                     depth_bytes=depth,
@@ -435,6 +463,11 @@ def plan_intervals(
             capacity = program.bounded_reads[0].capacity
             keys = capacity if kv_valid_length is None else min(kv_valid_length, capacity)
             split = decode_row_split(phase.body, workers, keys)
+            stages = 2
+            if phase.body.provider == "flash_decode":
+                from .bodies.cuda.sm90.flash_attention import forced_flash_stages
+
+                stages = forced_flash_stages() or 2
             work.append(
                 attention_work(
                     phase.region_id,
@@ -445,6 +478,7 @@ def plan_intervals(
                     heads=split.heads,
                     head_dim=split.head_dim,
                     row_bytes=moved / max(1, split.rows),
+                    stages=stages,
                 )
             )
         else:

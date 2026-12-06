@@ -1,3 +1,6 @@
+from dataclasses import replace
+
+from megabake.device import load_spec, with_measurements
 from megabake.machine import DeviceFingerprint, MachineModel
 
 
@@ -34,3 +37,17 @@ def test_speed_of_light_takes_the_binding_limit():
 def test_json_round_trip():
     model = _model()
     assert MachineModel.from_json(model.to_json()) == model
+
+
+def test_fitted_body_rates_reach_the_device_tree_including_new_families():
+    model = replace(
+        _model(),
+        body_rates={
+            "gemm": {"split_fixup_s": 3e-6},
+            "flash_decode": {"stage_s": 2e-6},
+        },
+    )
+    tree = with_measurements(load_spec("h100"), model)
+    assert tree.body("gemm")["split_fixup_s"] == 3e-6
+    # flash_decode is not in h100.yaml; a fitted rate still reaches the tree.
+    assert tree.body("flash_decode")["stage_s"] == 2e-6

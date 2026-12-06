@@ -181,6 +181,44 @@ def plain_contraction(program) -> bool:
     )
 
 
+def residual_add_input(program) -> str | None:
+    """The input value of a pure ``residual + accumulator`` post, else None.
+
+    Storage assignment aliases that value with the GEMM output and quack's
+    TMA reduce-add writes D into it. A serial split writes partials through
+    the same workspace, so such a GEMM must stay at split_k = 1.
+    """
+    from ....ir import Accumulator, Binary, Cast, Load
+
+    def uncast(expr):
+        while isinstance(expr, Cast):
+            expr = expr.operand
+        return expr
+
+    post = uncast(program.post)
+    if not isinstance(post, Binary) or post.operator != "add":
+        return None
+    left, right = uncast(post.lhs), uncast(post.rhs)
+    if isinstance(left, Accumulator) and isinstance(right, Load):
+        load_id = right.load_id
+    elif isinstance(right, Accumulator) and isinstance(left, Load):
+        load_id = left.load_id
+    else:
+        return None
+    return next((load.value_id for load in program.loads if load.id == load_id), None)
+
+
+def add_residual_enabled() -> bool:
+    """Whether quack residuals alias the GEMM output (``add_to_output``)."""
+    return (
+        os.environ.get(
+            "MEGABAKE_ADD_RESIDUAL",
+            "1" if os.environ.get("MEGABAKE_QUACK_GEMM") == "1" else "0",
+        )
+        == "1"
+    )
+
+
 def paired_contraction(program) -> bool:
     """Whether ``program`` multiplies one left operand by two right operands
     (loads 1 and 2), its post reading accumulator 1 for the second."""
@@ -451,15 +489,17 @@ class QuackGemmBodyProvider:
             return reject("quack GEMM tiles are 64 features x 16/32/64 tokens")
         program = region.tensor_programs[0]
         paired = paired_contraction(program)
+        residual = add_residual_enabled() and residual_add_input(program) is not None
         suffix = config.name[len("g0_range_") :]
-        # ponytail: quack split-K works, but its serial fixup has no calibrated
-        # cost in DeviceTree yet and measured slower on the 132-SM H200 cell.
-        # Auto-select stays off until a quack split rate is fitted; set
-        # MEGABAKE_QUACK_SPLIT_K=1 (or force splits) to opt in.
-        automatic_split = os.environ.get("MEGABAKE_QUACK_SPLIT_K") == "1" or os.environ.get(
+        # quack split-K is on by default; the fitted split fixup rate decides
+        # where it pays. MEGABAKE_QUACK_SPLIT_K=0 turns it off (or force splits
+        # with MEGABAKE_SPLIT_K_FORCE). Paired GEMMs are unsplit, and a
+        # residual-aliased output (quack's add_to_output) must stay at
+        # split_k = 1 so its workspace alias survives teacher-forced reruns.
+        automatic_split = os.environ.get("MEGABAKE_QUACK_SPLIT_K", "1") == "1" or os.environ.get(
             "MEGABAKE_SPLIT_K_FORCE"
         )
-        if paired or not automatic_split:
+        if paired or residual or not automatic_split:
             suffix = re.sub(r"_k\d+(?=_|$)", "", suffix)
         name = "quack_" + suffix
         return CandidateSet(
@@ -729,12 +769,17 @@ def launch_options(
         swap_ab_rows=rows,
         split_k=swap_ab and forced,
         splits=splits,
-        program_splits=sibling_splits(programs, device.workers, rows) if splits else (),
+        program_splits=(
+            sibling_splits(programs, device.workers, rows, device) if splits else ()
+        ),
     )
 
 
 def sibling_splits(
-    programs: Sequence[TensorProgram], workers: int, token_rows: int = 16
+    programs: Sequence[TensorProgram],
+    workers: int,
+    token_rows: int = 16,
+    tree: Any | None = None,
 ) -> tuple[tuple[str, int], ...]:
     """One K split for every plain GEMM of a group that reads the same
     activation (Llama's q, k and v): the largest whose items, summed over
@@ -778,6 +823,25 @@ def sibling_splits(
         groups.setdefault((program.loads[0].value_id, reduction // 64), []).append(
             (program.store.value_id, columns // 64)
         )
+
+    def seconds(members, k_tiles: int, splits: int) -> float:
+        from ....costmodel import Interval, gemm_work, interval_time
+
+        works = tuple(
+            gemm_work(
+                "gemm",
+                tree,
+                tiles=tiles,
+                tile_bytes=64 * k_tiles * 64 * 2
+                + (token_rows * k_tiles * 64 + token_rows * 64) * 2,
+                tile_flops=2.0 * token_rows * 64 * k_tiles * 64,
+                splits=splits,
+                staged=False,
+            )
+            for _, tiles in members
+        )
+        return interval_time(Interval(works, workers, "none"), tree).critical_s
+
     chosen: list[tuple[str, int]] = []
     for (_, k_tiles), members in groups.items():
         total = sum(tiles for _, tiles in members)
@@ -791,6 +855,10 @@ def sibling_splits(
             and k_tiles // count >= SPLIT_K_MIN_K_TILES
             and total * count <= workers
         )
+        if splits > 1 and tree is not None and seconds(members, k_tiles, splits) >= seconds(
+            members, k_tiles, 1
+        ):
+            continue
         chosen.extend((value_id, splits) for value_id, _ in members)
     return tuple(sorted(chosen))
 
