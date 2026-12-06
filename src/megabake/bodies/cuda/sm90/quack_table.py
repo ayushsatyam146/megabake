@@ -14,6 +14,7 @@ MEGABAKE_QUACK_PRODUCER=0 drops it.
 
 import inspect
 import os
+import re
 
 from . import gemm
 
@@ -62,6 +63,12 @@ def arrange_operands(activation, weights, output):
     return (*weights, activation, output.t())
 
 
+def split_k(body) -> int:
+    """K splits of a quack body name; paired GEMMs stay unsplit."""
+    match = re.search(r"_k(\d+)(?=_|$)", body.name)
+    return int(match.group(1)) if match else 1
+
+
 def codegen_config(body, program):
     """(tile, splits, bias, fused, paired, swap_ab) of a quack phase. The tile
     is quack's (M, N) = (64 weight rows, token tile); a paired GEMM's kernel
@@ -69,12 +76,13 @@ def codegen_config(body, program):
     rows, columns = body.tiles.cta_shape[:2]
     if columns != 64 or rows not in (16, 32, 64):
         raise ValueError(f"quack GEMM tile {body.tiles.cta_shape} is not 64 features x 16/32/64 tokens")
+    paired = gemm.paired_contraction(program)
     return (
         (columns, rows),
-        1,
+        1 if paired else split_k(body),
         gemm.has_bias(body),
         gemm.has_fused_epilogue(body),
-        gemm.paired_contraction(program),
+        paired,
         True,
     )
 
@@ -164,6 +172,7 @@ def table_definition(spec, tile, epilogues):
         + ("    add_to_output=True,\n" if spec.get("add_to_output") else "")
         + f"    capacity={spec.get('capacity', QUACK_TABLE_SHARED_BYTES)},\n"
         + (f"    mnk={tuple(spec['mnk'])!r},\n" if spec.get("mnk") else "")
+        + (f"    split_k={spec['splits']},\n" if spec.get("splits", 1) > 1 else "")
         + ")"
     )
 

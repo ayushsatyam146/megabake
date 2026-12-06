@@ -449,7 +449,19 @@ class QuackGemmBodyProvider:
             return reject("quack GEMM bodies are swapAB only")
         if config.tiles.cta_shape[1] != 64 or config.tiles.cta_shape[0] not in (16, 32, 64):
             return reject("quack GEMM tiles are 64 features x 16/32/64 tokens")
-        name = "quack_" + re.sub(r"_k\d+(?=_|$)", "", config.name[len("g0_range_") :])
+        program = region.tensor_programs[0]
+        paired = paired_contraction(program)
+        suffix = config.name[len("g0_range_") :]
+        # ponytail: quack split-K works, but its serial fixup has no calibrated
+        # cost in DeviceTree yet and measured slower on the 132-SM H200 cell.
+        # Auto-select stays off until a quack split rate is fitted; set
+        # MEGABAKE_QUACK_SPLIT_K=1 (or force splits) to opt in.
+        automatic_split = os.environ.get("MEGABAKE_QUACK_SPLIT_K") == "1" or os.environ.get(
+            "MEGABAKE_SPLIT_K_FORCE"
+        )
+        if paired or not automatic_split:
+            suffix = re.sub(r"_k\d+(?=_|$)", "", suffix)
+        name = "quack_" + suffix
         return CandidateSet(
             (
                 replace(
@@ -609,6 +621,62 @@ def swap_ab_rows(shapes: Sequence[tuple[int, int]]) -> int:
     return next(tile for tile in SWAP_AB_ROW_TILES if largest <= tile)
 
 
+def plan_token_tile(
+    programs: Sequence[TensorProgram], tree: Any, default: int
+) -> int:
+    """The swapAB token tile (quack's ``tile_n`` / G0's WGMMA N) for a launch.
+
+    Every legal tile that still covers the rows is a candidate; the calibrated
+    tree's wave and bandwidth model scores them and the default wins unless
+    another beats it by the search margin."""
+    if tree is None or not tree.measured:
+        return default
+    from ....costmodel import Interval, gemm_work, interval_time
+    from ....search import Joined, best_of
+
+    counts: dict[tuple[int, int, int], int] = {}
+    for program in programs:
+        rows, columns = program.store.shape[:2]
+        reduction = next(
+            domain.size
+            for domain in program.iteration_domains
+            if domain.axis in program.reduction_axes
+        )
+        if columns % 64 or reduction % 64:
+            return default
+        key = (columns // 64, reduction // 64, rows)
+        counts[key] = counts.get(key, 0) + 1
+    if not counts:
+        return default
+    largest = max(rows for _, _, rows in counts)
+    options = [tile for tile in SWAP_AB_ROW_TILES if tile >= largest]
+    if default not in options:
+        options.append(default)
+        options.sort()
+
+    def seconds(token: int) -> float:
+        total = 0.0
+        for (tiles, k_tiles, rows), count in counts.items():
+            output_tiles = tiles * -(-rows // token)
+            tile_bytes = (
+                64 * k_tiles * 64 * 2 + (token * k_tiles * 64 + token * 64) * 2
+            )
+            work = gemm_work(
+                "gemm",
+                tree,
+                tiles=output_tiles,
+                tile_bytes=tile_bytes,
+                tile_flops=2.0 * token * 64 * k_tiles * 64,
+                staged=False,
+            )
+            total += count * interval_time(
+                Interval((work,), tree.workers, "none"), tree
+            ).critical_s
+        return total
+
+    return best_of({token: Joined(seconds(token), {}, {}) for token in options})
+
+
 def wants_swap_ab(shapes: Sequence[tuple[int, int]]) -> bool:
     """Whether every ``(rows, columns)`` GEMM of a launch is small-M."""
     return bool(shapes) and all(rows <= SWAP_AB_MAX_ROWS for rows, _ in shapes)
@@ -646,7 +714,9 @@ def launch_options(
     programs = _contractions(graph)
     shapes = tuple(tuple(program.store.shape) for program in programs)
     swap_ab = table_launch and wants_swap_ab(shapes)
-    rows = swap_ab_rows(shapes) if swap_ab else 16
+    rows = (
+        plan_token_tile(programs, device, swap_ab_rows(shapes)) if swap_ab else 16
+    )
     forced = os.environ.get("MEGABAKE_SPLIT_K") == "1"
     # Only on a calibrated tree: a spec tree's rates are assumptions.
     splits = (

@@ -1150,12 +1150,20 @@ def _emit_table_module(
                 output_tiles = -(-gemm_shapes[gemm_variant][0] // tile[0]) * -(
                     -gemm_shapes[gemm_variant][1] // tile[1]
                 )
-                # FP32 partials of every split of every tile, one counter per tile.
-                # A paired tile holds both products' accumulators.
-                phase_scratch[phase.index] = (
-                    output_tiles * splits * tile[0] * tile[1] * (2 if paired else 1),
-                    output_tiles,
-                )
+                if phase.body.provider == "quack_sm90":
+                    # quack's serial split-K keeps one f32 partial region per
+                    # output tile plus that tile's completion flag.
+                    phase_scratch[phase.index] = (
+                        output_tiles * tile[0] * tile[1],
+                        output_tiles,
+                    )
+                else:
+                    # FP32 partials of every split of every tile, one counter per tile.
+                    # A paired tile holds both products' accumulators.
+                    phase_scratch[phase.index] = (
+                        output_tiles * splits * tile[0] * tile[1] * (2 if paired else 1),
+                        output_tiles,
+                    )
             runner_key = ("g0_range", gemm_variant)
             if runner_key not in runner_variants:
                 representative_phases.append(phase)
@@ -1464,6 +1472,9 @@ def _emit_table_module(
     for index, phase in enumerate(plan.phases):
         floats, counters = phase_scratch.get(phase.index, (0, 0))
         if floats or counters:
+            if floats:
+                # Split-K workspaces vector-copy f32 (16-byte alignment).
+                float_offset = _round_up(float_offset, 4)
             row = phase_rows[index]
             phase_rows[index] = (*row[:4], float_offset, counter_offset, *row[6:])
             float_offset += floats
@@ -2180,17 +2191,23 @@ def _emit_table_module(
     flash_import = ""
     flash_definitions = ""
     if flash_specs:
-        from .bodies.cuda.sm90.flash_attention import flash_tile_n
+        from .bodies.cuda.sm90.flash_attention import flash_decode_knobs
 
+        flash_tree = getattr(getattr(plan, "mapping", None), "tree", None)
         flash_lines = ["from megabake.bodies.cuda.sm90.flash_decode import FlashDecodeSm90"]
         for symbol, spec in flash_specs.items():
-            tile_n = flash_tile_n(attention_staging_bytes, int(spec["head_dim"]))
+            tile_n, num_stages = flash_decode_knobs(
+                attention_staging_bytes, spec, plan.launch.grid_size, flash_tree
+            )
             if tile_n < 64:
                 raise UnsupportedCodegen(
                     "flash decode needs at least 64 keys per K/V stage of lent shared memory"
                 )
             arguments = ", ".join(f"{key}={value!r}" for key, value in spec.items())
-            flash_lines.append(f"{symbol} = FlashDecodeSm90({arguments}, tile_n={tile_n})")
+            flash_lines.append(
+                f"{symbol} = FlashDecodeSm90({arguments}, tile_n={tile_n}, "
+                f"num_stages={num_stages})"
+            )
         flash_import = flash_lines[0] + "\n"
         flash_definitions = "\n".join(flash_lines[1:]) + "\n"
     gemm_scratch = (

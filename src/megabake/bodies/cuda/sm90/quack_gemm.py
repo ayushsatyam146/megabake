@@ -40,6 +40,7 @@ calls its methods.
 
 
 import os
+from dataclasses import replace
 from functools import partial
 
 import cutlass
@@ -51,6 +52,7 @@ from cutlass.utils import LayoutEnum
 
 from quack import copy_utils
 from quack import sm90_utils as quack_sm90_utils
+from quack.gemm_config import SplitKMode
 from quack.gemm_default_epi import GemmDefaultSm90
 from quack.pipeline import PipelineTmaAsync, make_pipeline_state
 from quack.sm90_utils import partition_for_epilogue
@@ -96,9 +98,10 @@ def _round_up(value: int, alignment: int = 1024) -> int:
 
 class MegakernelTileScheduler:
     """quack's tile-scheduler interface over a megakernel phase's tile range:
-    a CTA takes tiles ``first, first + stride, ...`` below ``total``; tile
-    ``t`` is output tile ``(t % tiles_m, t // tiles_m)``. Every warp walks the
-    range itself, so quack's shared-memory scheduler pipeline is not used."""
+    a CTA takes items ``first, first + stride, ...`` below ``total``. An item
+    is ``(output tile, split)``; split ``s`` reduces K tiles
+    ``[s*K/S, (s+1)*K/S)``. Every warp walks the range itself, so quack's
+    shared-memory scheduler pipeline is not used."""
 
     def __init__(
         self,
@@ -107,6 +110,7 @@ class MegakernelTileScheduler:
         total: Int32,
         stride: Int32,
         tiles_m: Int32,
+        split_k: Int32,
         *,
         loc=None,
         ip=None,
@@ -116,38 +120,64 @@ class MegakernelTileScheduler:
         self._total = total
         self._stride = stride
         self._tiles_m = tiles_m
+        self._split_k = split_k
         self._loc = loc
 
     @staticmethod
-    def create(first: Int32, total: Int32, stride: Int32, tiles_m: Int32):
-        return MegakernelTileScheduler(Int32(first), Int32(0), Int32(total), Int32(stride), Int32(tiles_m))
+    def create(first: Int32, total: Int32, stride: Int32, tiles_m: Int32, split_k: Int32):
+        return MegakernelTileScheduler(
+            Int32(first), Int32(0), Int32(total), Int32(stride), Int32(tiles_m), Int32(split_k)
+        )
 
     def initial_work_tile_info(self, *, loc=None, ip=None) -> WorkTileInfo:
         return self.get_current_work()
 
     def get_current_work(self, *, loc=None, ip=None) -> WorkTileInfo:
-        pid_n = self._tile_idx // self._tiles_m
-        pid_m = self._tile_idx - pid_n * self._tiles_m
-        return WorkTileInfo((pid_m, pid_n, None, Int32(0)), self._tile_idx < self._total)
+        # Split-major: every earlier split has a smaller item index, so a
+        # SERIAL turnstile wait is always on an item scheduled no later.
+        tiles = self._total // self._split_k
+        split = self._tile_idx // tiles
+        tile = self._tile_idx - split * tiles
+        pid_n = tile // self._tiles_m
+        pid_m = tile - pid_n * self._tiles_m
+        return WorkTileInfo(
+            (pid_m, pid_n, split, Int32(0)), self._tile_idx < self._total
+        )
 
     def advance_to_next_work(self, is_scheduler_warp=False, *, advance_count: int = 1, loc=None, ip=None):
         self._tile_idx += self._stride * advance_count
         self.num_tiles_executed += Int32(advance_count)
 
     def get_split_k_tile_range(self, k_tile_total, split_idx, *, loc=None, ip=None):
-        return Int32(0), k_tile_total
+        start = split_idx * k_tile_total // self._split_k
+        end = (split_idx + Int32(1)) * k_tile_total // self._split_k
+        return start, end - start
 
     def producer_tail(self):
         pass
 
     def __extract_mlir_values__(self):
         values = []
-        for value in (self._tile_idx, self.num_tiles_executed, self._total, self._stride, self._tiles_m):
+        for value in (
+            self._tile_idx,
+            self.num_tiles_executed,
+            self._total,
+            self._stride,
+            self._tiles_m,
+            self._split_k,
+        ):
             values += cutlass.extract_mlir_values(value)
         return values
 
     def __new_from_mlir_values__(self, values):
-        fields = [self._tile_idx, self.num_tiles_executed, self._total, self._stride, self._tiles_m]
+        fields = [
+            self._tile_idx,
+            self.num_tiles_executed,
+            self._total,
+            self._stride,
+            self._tiles_m,
+            self._split_k,
+        ]
         rebuilt = []
         for field in fields:
             count = len(cutlass.extract_mlir_values(field))
@@ -171,7 +201,7 @@ class QuackGemmSm90(GemmDefaultSm90):
     """quack's SM90 GEMM in a MegaBake table launch: BF16, FP32 accumulation,
     swapAB (A = weight rows on M, B = token rows on N, D = the transposed
     output, M-major), one MMA warpgroup (tile_m 64, or 128 = 64 + 64 for a
-    paired GEMM), cluster 1, no pingpong, split-K 1."""
+    paired GEMM), cluster 1, no pingpong, optional serial split-K."""
 
     def __init__(
         self,
@@ -184,7 +214,10 @@ class QuackGemmSm90(GemmDefaultSm90):
         add_to_output: bool = False,
         capacity: int = QUACK_TABLE_SHARED_BYTES,
         mnk: tuple[int, int, int] | None = None,
+        split_k: int = 1,
+        split_k_mode: int = SplitKMode.SERIAL,
     ):
+        assert not (paired and split_k > 1), "paired quack GEMMs are unsplit"
         tile_m = 128 if paired else 64
         super().__init__(
             Float32,
@@ -194,7 +227,8 @@ class QuackGemmSm90(GemmDefaultSm90):
             pingpong=False,
             is_persistent=True,
             use_pdl=False,
-            split_k=1,
+            split_k=split_k,
+            split_k_mode=split_k_mode,
         )
         if paired:
             # One warpgroup computes both 64-row halves: the WGMMA atom
@@ -546,6 +580,43 @@ class QuackGemmSm90(GemmDefaultSm90):
                 epi_store_pipeline.producer_commit()
 
     # ---------------------------------------------------------------- shell
+    def _split_epilogue_params(self, split_state, tiles_m, tiles_n):
+        """The epilogue params with this phase's split-K semaphore and f32
+        partial workspace laid over MegaBake's global phase scratch."""
+        floats, counters, float_base, counter_base = split_state
+        tile_elems = self.cta_tile_shape_mnk[0] * self.cta_tile_shape_mnk[1]
+        semaphore = cute.make_tensor(
+            cute.make_ptr(
+                Int32,
+                (counters.iterator + counter_base).toint(),
+                cute.AddressSpace.gmem,
+                assumed_align=4,
+            ),
+            cute.make_layout((tiles_m, tiles_n, 1), stride=(tiles_n, 1, tiles_m * tiles_n)),
+        )
+        workspace = cute.make_tensor(
+            cute.make_ptr(
+                Float32,
+                (floats.iterator + float_base).toint(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            cute.make_layout(
+                (tile_elems, tiles_m, tiles_n, 1),
+                stride=(
+                    1,
+                    tiles_n * tile_elems,
+                    tile_elems,
+                    tiles_m * tiles_n * tile_elems,
+                ),
+            ),
+        )
+        return replace(
+            self.epilogue_params,
+            split_k_semaphore=semaphore,
+            split_k_workspace=workspace,
+        )
+
     @cute.jit
     def _prefetch_weights(self, prefetch, tidx, first_warp):
         """Warm the next table GEMM's first-wave weight rows into L2. Every
@@ -590,8 +661,9 @@ class QuackGemmSm90(GemmDefaultSm90):
         run quack's MMA and epilogue, warp 4 its TMA loads. ``descriptors``
         are this phase's (A, B, D, second A) table descriptors (generic
         pointers); ``storage`` is the launch's ``quack_shared_storage``.
-        ``split_state`` and ``c_address`` (G0's) are unused: quack variants
-        are unsplit and store D through its descriptor. ``publish`` is
+        ``split_state`` is (FP32 partials, Int32 tile counters, this phase's
+        float offset, counter offset) for a split-K variant; ``c_address``
+        (G0's) is unused and D stores through its descriptor. ``publish`` is
         codegen's per-phase counter mode, passed to every unsplit variant
         once some phase of the launch publishes; quack phases declare no
         counters (``SyncContract()``), so their mode is always 0.
@@ -611,7 +683,6 @@ class QuackGemmSm90(GemmDefaultSm90):
         desc_a, desc_b, desc_d, desc_a2 = descriptors
         desc_c = desc_a2
         tiled_mma = self.tiled_mma
-        epilogue_params = self.epilogue_params
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         tidx, _, _ = cute.arch.thread_idx()
         _, _, workers = cute.arch.grid_dim()
@@ -648,9 +719,19 @@ class QuackGemmSm90(GemmDefaultSm90):
         tiles_m = cute.ceil_div(cute.size(mA_mkl, mode=[0]), 64)
         tiles_n = cute.ceil_div(cute.size(mB_nkl, mode=[0]), self.cta_tile_shape_mnk[1])
         TileSchedulerCls = partial(
-            MegakernelTileScheduler.create, rotated_block, tiles_m * tiles_n, workers, tiles_m
+            MegakernelTileScheduler.create,
+            rotated_block,
+            tiles_m * tiles_n * self.split_k,
+            workers,
+            tiles_m,
+            self.split_k,
         )
-        k_tile_cnt = cute.ceil_div(cute.size(mB_nkl, mode=[1]), self.cta_tile_shape_mnk[2])
+        k_tile_total = cute.ceil_div(cute.size(mB_nkl, mode=[1]), self.cta_tile_shape_mnk[2])
+        epilogue_params = (
+            self._split_epilogue_params(split_state, tiles_m, tiles_n)
+            if const_expr(self.split_k > 1)
+            else self.epilogue_params
+        )
         # Subtile order of quack's epilogue (``GemmBase.epilogue``).
         epi_tile_shape = cute.zipped_divide(
             cute.make_layout((self.out_tile_m, self.cta_tile_shape_mnk[1])), self.epi_tile
@@ -702,8 +783,15 @@ class QuackGemmSm90(GemmDefaultSm90):
                     copy_B = copy_utils.tma_get_block_copy_fn(
                         tma_atom_b, src_tensor=gB_nk, dst_tensor=sB, tma_desc_ptr=desc_b
                     )
+                    k_start, k_count = tile_scheduler.get_split_k_tile_range(
+                        k_tile_total, tile_coord_mnkl[2]
+                    )
                     ab_producer_state = self.load_tma(
-                        ab_pipeline, ab_producer_state, [copy_A, copy_A2, copy_B], k_tile_cnt
+                        ab_pipeline,
+                        ab_producer_state,
+                        [copy_A, copy_A2, copy_B],
+                        k_count,
+                        k_tile_start=k_start,
                     )
                     tile_scheduler.advance_to_next_work()
                     work_tile = tile_scheduler.get_current_work()
@@ -723,28 +811,31 @@ class QuackGemmSm90(GemmDefaultSm90):
                     )
                     while work_tile.is_valid_tile:
                         tile_coord_mnkl = work_tile.tile_idx
-                        gC = cute.local_tile(
-                            mC_mnl[None, None, 0],
-                            (self.out_tile_m, self.cta_tile_shape_mnk[1]),
-                            (tile_coord_mnkl[0], tile_coord_mnkl[1]),
-                        )
-                        copy_C_fn, _, _ = copy_utils.tma_get_copy_fn(
-                            tma_atom_c,
-                            cta_coord=0,
-                            cta_layout=cute.make_layout(1),
-                            src_tensor=cute.zipped_divide(gC, self.epi_tile),
-                            dst_tensor=sC,
-                            tma_desc_ptr=desc_c,
-                        )
-                        copy_C = copy_utils.tma_producer_copy_fn(copy_C_fn, epi_pipeline)
-                        for epi_idx in cutlass.range_constexpr(epi_tile_num):
-                            epi_pipeline.producer_acquire(epi_producer_state)
-                            copy_C(
-                                src_idx=epi_tile_layout.get_hier_coord(epi_idx),
-                                producer_state=epi_producer_state,
+                        if const_expr(self.split_k == 1) or (
+                            tile_coord_mnkl[2] == self.split_k - 1
+                        ):
+                            gC = cute.local_tile(
+                                mC_mnl[None, None, 0],
+                                (self.out_tile_m, self.cta_tile_shape_mnk[1]),
+                                (tile_coord_mnkl[0], tile_coord_mnkl[1]),
                             )
-                            epi_pipeline.producer_commit(epi_producer_state)
-                            epi_producer_state.advance()
+                            copy_C_fn, _, _ = copy_utils.tma_get_copy_fn(
+                                tma_atom_c,
+                                cta_coord=0,
+                                cta_layout=cute.make_layout(1),
+                                src_tensor=cute.zipped_divide(gC, self.epi_tile),
+                                dst_tensor=sC,
+                                tma_desc_ptr=desc_c,
+                            )
+                            copy_C = copy_utils.tma_producer_copy_fn(copy_C_fn, epi_pipeline)
+                            for epi_idx in cutlass.range_constexpr(epi_tile_num):
+                                epi_pipeline.producer_acquire(epi_producer_state)
+                                copy_C(
+                                    src_idx=epi_tile_layout.get_hier_coord(epi_idx),
+                                    producer_state=epi_producer_state,
+                                )
+                                epi_pipeline.producer_commit(epi_producer_state)
+                                epi_producer_state.advance()
                         tile_scheduler.advance_to_next_work()
                         work_tile = tile_scheduler.get_current_work()
                     epi_pipeline.producer_tail(epi_producer_state)
@@ -772,6 +863,9 @@ class QuackGemmSm90(GemmDefaultSm90):
             work_tile = tile_scheduler.initial_work_tile_info()
             while work_tile.is_valid_tile:
                 tile_coord_mnkl = work_tile.tile_idx
+                _, k_tile_cnt = tile_scheduler.get_split_k_tile_range(
+                    k_tile_total, tile_coord_mnkl[2]
+                )
                 ab_read_state = self.mma(
                     ab_pipeline, ab_read_state, mma_fn, acc, None, k_tile_cnt, Int32(0)
                 )
@@ -815,7 +909,8 @@ class QuackGemmSm90(GemmDefaultSm90):
                         )
                     # With epi_pipeline and no copy_C, quack's epilogue waits
                     # for C loaded by the C-load warp.
-                    epi_read_state, epi_producer_state = self.epilogue(
+                    epi_fn = partial(
+                        self.epilogue,
                         epilogue_params,
                         {},
                         epi_pipeline,
@@ -823,7 +918,6 @@ class QuackGemmSm90(GemmDefaultSm90):
                         epi_read_state,
                         epi_producer_state,
                         self.epi_tile,
-                        load_acc_subtile,
                         tRS_rD=tRS_rD,
                         tRS_rC=tRS_rC,
                         tiled_copy_t2r=None,
@@ -840,6 +934,20 @@ class QuackGemmSm90(GemmDefaultSm90):
                         tile_scheduler=tile_scheduler,
                         tidx=tidx,
                         is_tma_warp=is_tma_warp,
+                    )
+                    epi_read_state, epi_producer_state = self.epilogue_split_k(
+                        epilogue_params,
+                        epi_fn,
+                        load_acc_subtile,
+                        tRS_rD,
+                        self.epi_tile,
+                        epi_read_state,
+                        epi_producer_state,
+                        epi_store_pipeline,
+                        tile_coord_mnkl,
+                        self.epilogue_barrier,
+                        tidx,
+                        is_tma_warp,
                     )
                 tile_scheduler.advance_to_next_work()
                 work_tile = tile_scheduler.get_current_work()

@@ -32,11 +32,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import torch  # noqa: E402
 
 from tools import phase_profile  # noqa: E402  (turns the phase timer on at import)
-from megabake import make_backend  # noqa: E402
 from megabake.costmodel import interval_time, plan_bounds, plan_intervals  # noqa: E402
 from megabake.device import DeviceTree, device_tree, with_copy_latency  # noqa: E402
 from megabake.machine import cached_machine_model, save_machine_model  # noqa: E402
-from benchmarks.full_model import PROMPT, _load, decode_module  # noqa: E402
+from benchmarks.backend_compare import ATTENTIONS, PROMPT, _load, decode_setup  # noqa: E402
 from tests.fixtures import SMOLLM_MODEL_NAME, SMOLLM_REVISION  # noqa: E402
 
 # The rates --fit adjusts: (body family, rate). "sync" is the tree's own.
@@ -214,6 +213,8 @@ def main() -> None:
     parser.add_argument("--model", default=SMOLLM_MODEL_NAME)
     parser.add_argument("--revision")
     parser.add_argument("--mode", choices=("prefill", "decode"), default="decode")
+    parser.add_argument("--attention", choices=ATTENTIONS, default="sdpa")
+    parser.add_argument("--batch", type=int, default=1, help="decode batch size")
     parser.add_argument("--capacity", type=int, default=0, help="decode KV capacity (default: context + 156)")
     parser.add_argument("--context", type=int, default=100, help="decode: tokens already cached")
     parser.add_argument("--calls", type=int, default=9)
@@ -225,41 +226,30 @@ def main() -> None:
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
     revision = args.revision or (SMOLLM_REVISION if args.model == SMOLLM_MODEL_NAME else None)
-    model = _load(args.model, revision, "megabake")
-    backend = make_backend(mode=args.mode, compile_kernel=True, cache=False, scheduler="phase")
     capacity = args.capacity or args.context + 156
+    reset = None
+    if args.mode == "prefill":
+        model = _load(args.model, revision, args.attention)
+        ids = torch.tensor([PROMPT], device="cuda")
+        kwargs = {"input_ids": ids, "attention_mask": torch.ones_like(ids)}
+        target, valid = model, None
+    else:
+        setup = decode_setup(
+            args.model, revision, args.attention, args.context, capacity, args.batch,
+            calls=args.calls + 1,
+        )
+        target, kwargs, reset, valid = setup.model, setup.call_kwargs(0), setup.reset_counters, args.context
+        reset()
     with torch.no_grad():
-        if args.mode == "prefill":
-            ids = torch.tensor([PROMPT], device="cuda")
-            mask = torch.ones_like(ids)
-            compiled_model = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
-            run = lambda: compiled_model(ids, attention_mask=mask)  # noqa: E731
-            valid = None
-        else:
-            stateful, shapes = decode_module(model, capacity)
-            state = [torch.zeros(s, device="cuda", dtype=d) for layer in shapes for s, d in layer]
-            token = torch.tensor([[504]], device="cuda")
-            position = torch.tensor([[args.context]], device="cuda")
-            compiled_model = torch.compile(stateful, backend=backend, fullgraph=True, dynamic=False)
-            valid = args.context
-
-            def run():
-                # The same position every call: the length stays at --context.
-                for tensor in state:
-                    if tensor.dtype == torch.int32 and tensor.numel() == 1:
-                        tensor.fill_(args.context)
-                return compiled_model(token, position, *state)
-
-        run()
-        callable_ = backend.megabake_last_callable
-        compiled = backend.megabake_last_compiled
-        if callable_ is None or compiled is None:
-            raise SystemExit("MegaBake did not compile a kernel for this model")
+        megabake = phase_profile.CompiledMegaBake(target, kwargs)
+        compiled = megabake.compiled
         if compiled.generated.launch.launch_policy != "megabake_cooperative_table":
             raise SystemExit("phase timing needs a table launch")
+        run = phase_profile._Runner(megabake.module, kwargs, reset)
+        run()
         for _ in range(3):
             run()
-        spans = measured_intervals(callable_, compiled, run, args.calls)
+        spans = measured_intervals(megabake.callable, compiled, run, args.calls)
     plan = compiled.plan
     tree = plan.mapping.tree if plan.mapping is not None else device_tree(plan.target)
     result = {"model": args.model, "mode": args.mode, "context": args.context,

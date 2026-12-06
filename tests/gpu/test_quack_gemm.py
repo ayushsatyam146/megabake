@@ -100,9 +100,10 @@ def test_quack_table_gemms_match_fp32(tmp_path, quack_launch, tokens):
     assert ".produce_table(" not in source
 
 
-def test_quack_runs_forced_split_k_unsplit(tmp_path, quack_launch, monkeypatch):
-    """quack variants are unsplit: a forced split-K plan still runs (and
-    matches) with one split per GEMM."""
+def test_quack_runs_forced_split_k(tmp_path, quack_launch, monkeypatch):
+    """A forced split-K plan reaches quack's serial split-K path and matches."""
     monkeypatch.setenv("MEGABAKE_SPLIT_K_FORCE", "16,16:2;24,16:2;16,24:3")
     compiled = _run(32, tmp_path)
-    assert "QuackGemmSm90(" in compiled.generated.source
+    source = compiled.generated.source
+    assert "QuackGemmSm90(" in source
+    assert "split_k=2" in source or "split_k=3" in source

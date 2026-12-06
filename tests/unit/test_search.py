@@ -10,7 +10,13 @@ import pytest
 import torch
 
 from megabake.bodies import SelectionPolicy, TargetFacts
-from megabake.bodies.cuda.sm90.gemm import HopperLaunchOptions, plan_splits, split_variants
+from megabake.bodies.cuda.sm90.gemm import (
+    HopperLaunchOptions,
+    plan_splits,
+    plan_token_tile,
+    split_variants,
+    swap_ab_rows,
+)
 from megabake.costmodel import Interval, gemm_work, generic_work
 from megabake.device import load_spec, tree_for_target
 from megabake.frontend import prepare_fx_graph
@@ -215,3 +221,15 @@ def test_only_a_calibrated_tree_changes_the_kernel(monkeypatch):
     assert dict(launch_options(graph, True, calibrated).splits)[(9, 128)] > 1
     # No tree: as before the planner existed.
     assert launch_options(graph, True).splits == ()
+
+
+def test_token_tile_planner_keeps_the_smallest_legal_tile_on_any_hopper():
+    programs = (
+        [_program(32, 2048, 2048)] * 16
+        + [_program(32, 2048, 8192)] * 16
+        + [_program(32, 3072, 2048)] * 16
+    )
+    default = swap_ab_rows([tuple(program.store.shape) for program in programs])
+    assert default == 32
+    assert plan_token_tile(programs, TREE, default) == default
+    assert plan_token_tile(programs, load_spec("h100"), default) == default
