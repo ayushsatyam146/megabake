@@ -789,7 +789,10 @@ def _projected_shared_memory(plan: KernelPlan) -> int:
         for phase in plan.phases
         if is_table_gemm(phase.body.provider)
     }
-    g0_bytes = sum(variant[3] for variant in g0_variants)
+    if g0_variants and all(variant[0] == "quack_sm90" for variant in g0_variants):
+        g0_bytes = max(variant[3] for variant in g0_variants)
+    else:
+        g0_bytes = sum(variant[3] for variant in g0_variants)
     phase_sizes = {
         phase_layout.region_id: phase_layout.size_bytes
         for phase_layout in plan.storage.worker_scratch[0].phases
@@ -818,7 +821,10 @@ def _selection_projected_shared_memory(selection: BodySelectionPlan) -> int:
     }
     if not g0_variants:
         return 0
-    g0_bytes = sum(variant[3] for variant in g0_variants)
+    if all(variant[0] == "quack_sm90" for variant in g0_variants):
+        g0_bytes = max(variant[3] for variant in g0_variants)
+    else:
+        g0_bytes = sum(variant[3] for variant in g0_variants)
     generic_bytes = max(
         (
             selected.resources.shared_memory_bytes
