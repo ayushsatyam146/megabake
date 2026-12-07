@@ -138,7 +138,7 @@ def generate(n_gemm: int, prefetch: int) -> str:
 import cutlass
 import cutlass.cute as cute
 from cutlass import Int32, const_expr
-from megabake.runtime import counting_grid_arrive, counting_grid_wait
+from megabake.bodies.cuda.runtime_ops import counting_grid_arrive, counting_grid_wait
 import poc_sandbox as P
 import poc_chain as C
 

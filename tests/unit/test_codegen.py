@@ -114,7 +114,7 @@ def test_emit_cute_reuses_phase_runners_with_event_scheduling(tmp_path):
 
 @pytest.mark.parametrize("count", [1, 2])
 def test_event_worker_loop_emits_a_tuple_for_each_phase(count):
-    from megabake.codegen import _event_worker_loop
+    from megabake.bodies.cuda.codegen import _event_worker_loop
 
     phases = tuple(
         SimpleNamespace(index=index, region_id=f"r{index}", dependencies=())
@@ -328,7 +328,7 @@ def test_emit_cute_emits_explicit_layout_conversion(tmp_path, monkeypatch):
 def test_weight_stream_schedule_streams_each_ctas_first_gemm_of_the_next_interval():
     from types import SimpleNamespace
 
-    from megabake.codegen import _weight_stream_schedule
+    from megabake.bodies.cuda.codegen import _weight_stream_schedule
 
     # Phase 0 closes the first interval; the second runs a norm recomputed on
     # every CTA, then q, k and v GEMMs side by side on 4 CTAs (v wraps
@@ -363,7 +363,7 @@ def test_weight_stream_schedule_streams_each_ctas_first_gemm_of_the_next_interva
 
 
 def test_body_register_budget_leaves_room_for_the_producer_warp():
-    from megabake.codegen import BODY_REGISTERS, PRODUCER_REGISTERS
+    from megabake.bodies.cuda.codegen import BODY_REGISTERS, PRODUCER_REGISTERS
 
     # The table launch with a producer warp is 384 threads: eight 216-register
     # body warps plus four 64-register producer warps fit a 64K register file.

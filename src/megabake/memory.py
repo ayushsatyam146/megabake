@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
@@ -146,21 +145,14 @@ def assign_storage(plan: PhaseSchedule, *, reuse_workspace: bool = True) -> Kern
         raise InvalidStorage("phase schedule is missing its dependency plan")
 
     tile_maps = {tile_map.region_id: tile_map for tile_map in _tile_maps(selection)}
+    min_alignment = selection.target.min_buffer_alignment_bytes
     workspace_requests: list[_WorkspaceRequest] = []
     bindings: list[TensorBinding] = []
 
     consumers = _consumers(selection)
     output_roots = _output_storage_roots(selection.graph)
     boundary_ids = _direct_boundary_ids(selection.graph)
-    alias_pairs = (
-        _residual_alias_pairs(selection, boundary_ids)
-        if os.environ.get(
-            "MEGABAKE_ADD_RESIDUAL",
-            "1" if os.environ.get("MEGABAKE_QUACK_GEMM", "0") == "1" else "0",
-        )
-        == "1"
-        else {}
-    )
+    alias_pairs = _residual_alias_pairs(selection, boundary_ids)
 
     def alias_root(value_id: str) -> str:
         seen: set[str] = set()
@@ -241,6 +233,7 @@ def assign_storage(plan: PhaseSchedule, *, reuse_workspace: bool = True) -> Kern
                     (source_layout, *consumer_layouts),
                     readers,
                     plan.phases,
+                    min_alignment,
                 )
             )
             region_ids = (selected.region_id, *consumers.get(value_id, ()))
@@ -266,6 +259,7 @@ def assign_storage(plan: PhaseSchedule, *, reuse_workspace: bool = True) -> Kern
                         (conversion.target_layout,),
                         (conversion.target_region_id,),
                         plan.phases,
+                        min_alignment,
                     )
                 )
                 bindings.append(
@@ -282,7 +276,7 @@ def assign_storage(plan: PhaseSchedule, *, reuse_workspace: bool = True) -> Kern
     bindings = _deduplicate_bindings(bindings)
     worker_scratch = _worker_scratch(plan)
     offsets, _workspace_bytes = (
-        _allocate_workspace(workspace_requests)
+        _allocate_workspace(workspace_requests, min_alignment)
         if reuse_workspace
         else _allocate_distinct_workspace(workspace_requests)
     )
@@ -540,12 +534,14 @@ def _pure_residual_add(program: Any) -> str | None:
 def _residual_alias_pairs(
     selection: BodySelectionPlan, boundary_ids: frozenset[str]
 ) -> dict[str, str]:
-    """{GEMM output -> residual workspace} for a pure residual-add epilogue."""
+    """{GEMM output -> residual workspace} for a pure residual-add epilogue
+    whose body accumulates into its output in place
+    (``MemoryContract.inplace_output_accumulation``)."""
     graph = selection.graph
     pairs: dict[str, str] = {}
     for selected in selection.selections:
         program = selected.program
-        if program.family != "contraction":
+        if program.family != "contraction" or not selected.body.memory.inplace_output_accumulation:
             continue
         output = program.store.value_id
         residual = _pure_residual_add(program)
@@ -578,12 +574,13 @@ def _make_workspace_request(
     layouts: tuple[TensorBufferLayout, ...],
     reader_region_ids: tuple[str, ...],
     phases: tuple[ScheduledPhase, ...],
+    min_alignment: int = 128,
 ) -> _WorkspaceRequest:
     if not layouts:
         raise InvalidStorage(f"workspace value {value_id} has no layout")
     required_bytes = max(_layout_size_bytes(layout) for layout in layouts)
-    alignment_bytes = max(128, *(layout.alignment_bytes for layout in layouts))
-    size = _round_up(required_bytes, 128)
+    alignment_bytes = max(min_alignment, *(layout.alignment_bytes for layout in layouts))
+    size = _round_up(required_bytes, min_alignment)
     phase_by_region = {phase.region_id: phase for phase in phases}
     producer = phase_by_region.get(producer_region_id)
     if producer is None:
@@ -634,6 +631,7 @@ def _allocate_distinct_workspace(
 
 def _allocate_workspace(
     requests: Sequence[_WorkspaceRequest],
+    min_alignment: int = 128,
 ) -> tuple[Mapping[str, int], int]:
     events: list[tuple[int, int, str]] = []
     for request in requests:
@@ -680,7 +678,7 @@ def _allocate_workspace(
             offset = _round_up(peak, request.alignment_bytes)
             peak = offset + request.size_bytes
         offsets[storage_id] = offset
-    return offsets, _round_up(peak, 128)
+    return offsets, _round_up(peak, min_alignment)
 
 
 def _boundary_bindings(
@@ -849,14 +847,16 @@ def _scratch_phase(phase: ScheduledPhase) -> WorkerScratchPhase:
     body = phase.body
     offset = 0
     barrier_offsets: dict[str, int] = {}
+    barrier_bytes = body.pipeline.barrier_size_bytes
     for barrier_name in body.pipeline.barriers:
-        barrier_offsets[barrier_name] = _round_up(offset, 8)
-        offset = barrier_offsets[barrier_name] + 8
+        barrier_offsets[barrier_name] = _round_up(offset, barrier_bytes)
+        offset = barrier_offsets[barrier_name] + barrier_bytes
 
     descriptor_offsets: dict[str, int] = {}
+    descriptor_bytes = body.pipeline.descriptor_size_bytes
     for descriptor_name in body.pipeline.descriptors:
-        descriptor_offsets[descriptor_name] = _round_up(offset, 128)
-        offset = descriptor_offsets[descriptor_name] + 128
+        descriptor_offsets[descriptor_name] = _round_up(offset, descriptor_bytes)
+        offset = descriptor_offsets[descriptor_name] + descriptor_bytes
 
     alignment = max(1, body.scratch.alignment_bytes)
     body_offset = _round_up(offset, alignment)

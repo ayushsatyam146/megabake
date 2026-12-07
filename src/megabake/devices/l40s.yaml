@@ -4,6 +4,7 @@
 # assumptions until tools/calibrate.py has run on an L40S.
 name: NVIDIA L40S
 family: ada
+architectures: [sm89]
 levels:
   - name: hbm
     capacity_bytes: 48.0e+9

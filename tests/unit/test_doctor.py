@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from megabake import doctor
+from megabake.bodies.cuda import doctor as cuda_doctor
 from megabake.main import main
 
 
@@ -19,9 +20,9 @@ def _fake_cuda_machine(monkeypatch, *, capability, nvcc_release):
     monkeypatch.setattr(doctor.torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(doctor.torch.cuda, "get_device_capability", lambda index: capability)
     monkeypatch.setattr(doctor.torch.cuda, "get_device_name", lambda index: "Fake GPU")
-    monkeypatch.setattr(doctor, "_find_nvcc", lambda: "/fake/nvcc")
+    monkeypatch.setattr(cuda_doctor, "_find_nvcc", lambda: "/fake/nvcc")
     monkeypatch.setattr(
-        doctor.subprocess,
+        cuda_doctor.subprocess,
         "run",
         lambda *args, **kwargs: SimpleNamespace(
             stdout=f"Cuda compilation tools, release {nvcc_release}, V{nvcc_release}.1"
@@ -32,7 +33,7 @@ def _fake_cuda_machine(monkeypatch, *, capability, nvcc_release):
 def _cpu_only_machine(monkeypatch):
     monkeypatch.setattr(doctor.torch.version, "cuda", None)
     monkeypatch.setattr(doctor.torch.cuda, "is_available", lambda: False)
-    monkeypatch.setattr(doctor, "_find_nvcc", lambda: None)
+    monkeypatch.setattr(cuda_doctor, "_find_nvcc", lambda: None)
 
 
 def test_cpu_only_machine_warns_by_default_and_fails_when_cuda_required(monkeypatch):
@@ -70,14 +71,14 @@ def test_unsupported_gpu_or_toolkit_is_reported(monkeypatch, capability, nvcc_re
 
 
 def test_nvcc_that_fails_to_run_is_reported(monkeypatch):
-    monkeypatch.setattr(doctor, "_find_nvcc", lambda: "/fake/nvcc")
+    monkeypatch.setattr(cuda_doctor, "_find_nvcc", lambda: "/fake/nvcc")
 
     def broken_run(*args, **kwargs):
         raise subprocess.CalledProcessError(1, "nvcc")
 
-    monkeypatch.setattr(doctor.subprocess, "run", broken_run)
+    monkeypatch.setattr(cuda_doctor.subprocess, "run", broken_run)
 
-    assert doctor._check_nvcc("warn").status == "warn"
+    assert cuda_doctor._check_nvcc("warn").status == "warn"
 
 
 def test_find_nvcc_prefers_cuda_home(tmp_path, monkeypatch):
@@ -86,7 +87,7 @@ def test_find_nvcc_prefers_cuda_home(tmp_path, monkeypatch):
     nvcc.touch()
     monkeypatch.setenv("CUDA_HOME", str(tmp_path))
 
-    assert doctor._find_nvcc() == str(nvcc)
+    assert cuda_doctor._find_nvcc() == str(nvcc)
 
 
 def test_doctor_command_exit_code_follows_failures(monkeypatch, capsys):

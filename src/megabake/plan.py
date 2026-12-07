@@ -7,11 +7,11 @@ from math import prod
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Protocol
 
-from .bodies.catalog import is_table_gemm
 from .bodies.interface import (
     AxisExpression,
     BodyConfig,
     ParticipantContract,
+    ScratchContract,
     SelectionPolicy,
     TargetFacts,
     TensorLayout,
@@ -710,18 +710,17 @@ def search_plans(
 
 
 def _split_selections(graph: ComputeGraph, target: TargetFacts, policy: Any) -> tuple:
-    """Selections with one GEMM shape class at another K split (sm90 swapAB
-    launches), so a timed search can pick a split the cost model rejects."""
+    """Selections at the target generation's alternative launch options (one
+    GEMM shape class at another K split), so a timed search can pick a
+    choice the cost model rejects."""
     from dataclasses import replace
 
-    from .bodies.cuda.sm90.gemm import HopperLaunchOptions, split_variants
+    from .bodies.catalog import option_variants
     from .planner import enumerate_body_selections
 
-    if not isinstance(policy.target_options, HopperLaunchOptions):
-        return ()
     return tuple(
         selection
-        for options in split_variants(policy.target_options, graph, target.multiprocessor_count)
+        for options in option_variants(target, policy.target_options, graph, target.worker_count)
         for selection in enumerate_body_selections(
             graph, target, replace(policy, target_options=options), max_plans=1
         )
@@ -778,59 +777,64 @@ def _measurement_rank(measurement: PlanMeasurement) -> float:
     return float("inf")
 
 
-def _projected_shared_memory(plan: KernelPlan) -> int:
-    g0_variants = {
-        (
-            phase.body.provider,
-            phase.body.tiles.cta_shape[:2],
-            phase.body.tiles.cluster_shape[:2],
-            phase.body.scratch.size_bytes,
+def _pooled_bytes(bodies: Sequence[BodyConfig]) -> int | None:
+    """Bytes of the leaf-memory pools ``bodies`` declare
+    (``ScratchContract.pool``), or None when none declares one. A pool holds
+    one copy of each distinct variant: the largest when every variant says
+    ``pool_mode="max"``, else their sum."""
+    pools: dict[str, dict[tuple[Any, ...], ScratchContract]] = {}
+    for body in bodies:
+        scratch = body.scratch
+        if not scratch.pool:
+            continue
+        variant = (
+            body.provider,
+            body.tiles.cta_shape[:2],
+            body.tiles.cluster_shape[:2],
+            scratch.size_bytes,
         )
-        for phase in plan.phases
-        if is_table_gemm(phase.body.provider)
-    }
-    if g0_variants and all(variant[0] == "quack_sm90" for variant in g0_variants):
-        g0_bytes = max(variant[3] for variant in g0_variants)
-    else:
-        g0_bytes = sum(variant[3] for variant in g0_variants)
+        pools.setdefault(scratch.pool, {})[variant] = scratch
+    if not pools:
+        return None
+    total = 0
+    for variants in pools.values():
+        sizes = [scratch.size_bytes for scratch in variants.values()]
+        if all(scratch.pool_mode == "max" for scratch in variants.values()):
+            total += max(sizes)
+        else:
+            total += sum(sizes)
+    return total
+
+
+def _projected_shared_memory(plan: KernelPlan) -> int:
+    pooled = _pooled_bytes([phase.body for phase in plan.phases])
+    if pooled is None:
+        return plan.launch.dynamic_shared_memory_bytes
     phase_sizes = {
         phase_layout.region_id: phase_layout.size_bytes
         for phase_layout in plan.storage.worker_scratch[0].phases
     }
-    generic_bytes = max(
+    union_bytes = max(
         (
             phase_sizes.get(phase.region_id, 0)
             for phase in plan.phases
-            if not is_table_gemm(phase.body.provider)
+            if not phase.body.scratch.pool
         ),
         default=0,
     )
-    return g0_bytes + generic_bytes if g0_variants else plan.launch.dynamic_shared_memory_bytes
+    return pooled + union_bytes
 
 
 def _selection_projected_shared_memory(selection: BodySelectionPlan) -> int:
-    g0_variants = {
-        (
-            selected.body.provider,
-            selected.body.tiles.cta_shape[:2],
-            selected.body.tiles.cluster_shape[:2],
-            selected.body.scratch.size_bytes,
-        )
-        for selected in selection.selections
-        if is_table_gemm(selected.body.provider)
-    }
-    if not g0_variants:
+    pooled = _pooled_bytes([selected.body for selected in selection.selections])
+    if pooled is None:
         return 0
-    if all(variant[0] == "quack_sm90" for variant in g0_variants):
-        g0_bytes = max(variant[3] for variant in g0_variants)
-    else:
-        g0_bytes = sum(variant[3] for variant in g0_variants)
-    generic_bytes = max(
+    union_bytes = max(
         (
             selected.resources.shared_memory_bytes
             for selected in selection.selections
-            if not is_table_gemm(selected.body.provider)
+            if not selected.body.scratch.pool
         ),
         default=0,
     )
-    return g0_bytes + generic_bytes
+    return pooled + union_bytes

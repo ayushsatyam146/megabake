@@ -188,6 +188,7 @@ def _sm100_tma_candidate(program, base, target, policy, paired, fused=False):
             work_partition=f"persistent range of transposed {feature_tile}x{token_tile} output tiles",
             mma_family="tcgen05",
             reduction_tile=(64,),
+            reduction_splits=splits,
         ),
         participants=ParticipantContract(
             participating_threads=persistent_width if persistent else 128,
@@ -212,7 +213,12 @@ def _sm100_tma_candidate(program, base, target, policy, paired, fused=False):
             drain_rule="wait for the TMEM result and free the allocation before return",
         ),
         scratch=replace(
-            base.scratch, size_bytes=73_728 if token_tile == 8 else 86_016, alignment_bytes=128
+            base.scratch,
+            size_bytes=73_728 if token_tile == 8 else 86_016,
+            alignment_bytes=128,
+            # Table GEMM shared storage, one copy per variant (plan.py).
+            pool="table_gemm",
+            pool_mode="sum",
         ),
         completion=replace(
             base.completion,

@@ -7,6 +7,7 @@
 # edges, engines and sync of this file on the device it ran on.
 name: NVIDIA H100
 family: hopper
+architectures: [sm90, sm90a]
 levels:
   - name: hbm
     capacity_bytes: 80.0e+9

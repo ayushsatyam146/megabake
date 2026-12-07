@@ -21,7 +21,6 @@ from megabake.costmodel import (
     interval_time,
     plan_bounds,
     split_fixup_seconds,
-    stage_depth_seconds,
 )
 from megabake.device import load_spec
 
@@ -210,6 +209,8 @@ def test_split_pays_only_where_the_edge_is_far_from_saturated():
 
 
 def test_serial_split_fixup_and_flash_stage_rates_enter_the_model():
+    from megabake.bodies.cuda.sm90.flash_attention import stage_depth_seconds
+
     rates = {
         **TREE.bodies,
         "gemm": {**TREE.body("gemm"), "split_fixup_s": 2e-6},
@@ -226,9 +227,23 @@ def test_serial_split_fixup_and_flash_stage_rates_enter_the_model():
         tree.body("gemm")["split_exchange_s"] + 3 * 2e-6 / 4
     )
     deep = attention_work(
-        "attention", tree, rows=1, chunks=1, keys=100, heads=1, head_dim=64, stages=4
+        "attention",
+        tree,
+        rows=1,
+        chunks=1,
+        keys=100,
+        heads=1,
+        head_dim=64,
+        item_extra_s=stage_depth_seconds(tree, 4),
     )
     shallow = attention_work(
-        "attention", tree, rows=1, chunks=1, keys=100, heads=1, head_dim=64, stages=2
+        "attention",
+        tree,
+        rows=1,
+        chunks=1,
+        keys=100,
+        heads=1,
+        head_dim=64,
+        item_extra_s=stage_depth_seconds(tree, 2),
     )
     assert deep.item_fixed_s - shallow.item_fixed_s == pytest.approx(2 * 3e-6)

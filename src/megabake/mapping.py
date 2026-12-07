@@ -151,11 +151,7 @@ def region_mapping(selected: Any, level: str) -> RegionMapping:
     if len(shape) == len(outputs) and body.tiles.work_partition != "one output element per thread":
         tile.update({rank: min(size, view.ranks[rank]) for rank, size in zip(outputs, shape)})
     spatial = tuple(rank for rank in outputs if tile[rank] < view.ranks[rank])
-    splits = 1
-    if body.provider == "g0_range":
-        from .bodies.cuda.sm90.gemm import split_k
-
-        splits = split_k(body)
+    splits = body.tiles.reduction_splits
     return RegionMapping(
         region_id=selected.region_id,
         body=body.name,

@@ -3,8 +3,9 @@ regions fuse, and device bodies implement."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from math import prod
 from typing import Any
 
 
@@ -196,3 +197,64 @@ class CanonicalProgram:
 
 class UnsupportedLowering(ValueError):
     pass
+
+
+def expression_referenced_axes(
+    expression: ScalarExpression | None, loads: Sequence[IndexedLoad]
+) -> set[str] | None:
+    """Iteration axes an expression reads; None when an index is data dependent."""
+    by_id = {load.id: load for load in loads}
+    axes: set[str] = set()
+    pending: list[Any] = [expression]
+    while pending:
+        node = pending.pop()
+        if node is None or isinstance(node, (Constant, Accumulator)):
+            continue
+        if isinstance(node, Load):
+            for axis in by_id[node.load_id].axes:
+                if isinstance(axis, str):
+                    axes.add(axis)
+                elif isinstance(axis, AxisAffine):
+                    axes.update(term.axis for term in axis.terms)
+                elif not isinstance(axis, int):
+                    return None
+        elif isinstance(node, AxisIndex):
+            axes.add(node.axis)
+        elif isinstance(node, (Unary, Cast)):
+            pending.append(node.operand)
+        elif isinstance(node, Binary):
+            pending.extend((node.lhs, node.rhs))
+        elif isinstance(node, Where):
+            pending.extend((node.condition, node.true_value, node.false_value))
+        else:
+            return None
+    return axes
+
+
+def reduced_row_axes(program: TensorProgram) -> set[str] | None:
+    """Output axes a reduction's combine and init read: one reduction runs
+    per coordinate of these. The other output axes only take the post
+    expression. None when an index is data dependent."""
+    axes = expression_referenced_axes(program.combine, program.loads)
+    if axes is None:
+        return None
+    return axes | (expression_referenced_axes(program.init, program.loads) or set())
+
+
+def worker_rounds(program: TensorProgram, threads: int, elements_per_thread: int) -> int:
+    """Rounds of dependent memory latency one worker spends running every
+    tile of a map or reduction program alone: map tiles of ``threads *
+    elements_per_thread`` elements, or reduced rows."""
+    elements = prod(program.store.shape)
+    if program.family != "reduction":
+        return -(-elements // (threads * elements_per_thread))
+    output_domains = [
+        domain for domain in program.iteration_domains if domain.axis not in program.reduction_axes
+    ]
+    reduced_axes = reduced_row_axes(program)
+    row_domains = [
+        domain for domain in output_domains if reduced_axes is None or domain.axis in reduced_axes
+    ]
+    if len(row_domains) == len(output_domains):
+        return elements
+    return prod(domain.size for domain in row_domains)

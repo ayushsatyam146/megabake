@@ -846,6 +846,9 @@ def warp_row_config(
     epilogue = len(program.loads) > (3 if is_paired else 2)
     scratch_bytes = _body_bytes(threads, stages, per_warp, ways, vectors, reduction)
     return BodyConfig(
+        # Offered only for decode GEMMs whose 64-row tensor-core tiles leave
+        # SMs idle, so it goes ahead of them (then the legacy GEMV).
+        selection_preference=-2,
         provider=PROVIDER_NAME,
         name=_name(columns_per_tile, stages, is_paired, epilogue, vectors),
         semantic=SemanticContract(

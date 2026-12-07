@@ -198,7 +198,7 @@ def test_forced_split_k_ring_takes_wide_token_tiles(tmp_path, table_launch, monk
 
 
 def test_table_launch_streams_weights_in_stateful_decode(tmp_path, table_launch, monkeypatch):
-    from megabake import codegen
+    from megabake.bodies.cuda import codegen
 
     # Streaming is off by default (ROADMAP step 3); it must stay exact.
     monkeypatch.setattr(codegen, "WEIGHT_STREAM_STAGES", 64)

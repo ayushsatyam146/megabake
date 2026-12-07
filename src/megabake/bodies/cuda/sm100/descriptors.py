@@ -1,6 +1,6 @@
 """SM100 table GEMM descriptor addressing."""
 
-from ....platform import TensorMapManager, TensorMapUpdateMode, cute, cutlass
+from ..platform import TensorMapManager, TensorMapUpdateMode, cute, cutlass
 
 _TABLE_TENSORMAPS = TensorMapManager(TensorMapUpdateMode.GMEM, 128)
 _DESCRIPTORS_PER_GEMM = 4

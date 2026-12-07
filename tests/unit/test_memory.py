@@ -14,7 +14,7 @@ from megabake import (
     verify_plan,
 )
 from megabake.bodies import TargetFacts
-from megabake.compiler import _workspace_view
+from megabake.bodies.cuda.session import _workspace_view
 from megabake.frontend import prepare_fx_graph
 from megabake.graph import import_fx
 from megabake.lowering import canonicalize_semantics

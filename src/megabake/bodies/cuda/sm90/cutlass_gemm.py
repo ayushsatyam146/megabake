@@ -39,7 +39,7 @@ import os
 from typing import Tuple
 import math
 
-from ....platform import (
+from ..platform import (
     MbarrierArray,
     cuda,
     cute,
@@ -972,7 +972,8 @@ class HopperWgmmaGemmPersistentKernel:
     @cute.jit
     def _ring_wait(self, bar, parity, kind: cutlass.Constexpr, page, stall_base):
         """A warp-wide wait on a ring mbarrier, with stall diagnostics."""
-        from megabake.runtime import checked_mbarrier_wait, stall_timeout_ns
+        from megabake.runtime import stall_timeout_ns
+        from megabake.bodies.cuda.runtime_ops import checked_mbarrier_wait
 
         checked_mbarrier_wait(bar, parity, stall_base, kind, page, stall_timeout_ns())
 

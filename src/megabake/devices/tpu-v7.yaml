@@ -8,6 +8,7 @@
 # as all 132 SMs of an H100 together.
 name: Google TPU v7
 family: tpu
+architectures: []
 levels:
   - name: hbm
     capacity_bytes: 206.0e+9

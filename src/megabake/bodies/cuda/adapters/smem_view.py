@@ -5,7 +5,7 @@ allocates its buffers inside MegaBake's slice instead of its own
 
 from __future__ import annotations
 
-from ....platform import cute
+from ..platform import cute
 
 
 class SmemSliceAllocator:

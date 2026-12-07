@@ -22,12 +22,8 @@ from megabake.frontend import prepare_fx_graph
 from megabake.graph import import_fx
 from megabake.lowering import canonicalize_semantics
 from megabake.regions import form_regions
-from megabake.runtime import (
-    cooperative_worker_loop,
-    grid_barrier,
-    make_ready,
-    ready_slots,
-)
+from megabake.runtime import make_ready, ready_slots
+from megabake.bodies.cuda.runtime_ops import cooperative_worker_loop, grid_barrier
 from megabake.schedule import WorkerAssignment
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")

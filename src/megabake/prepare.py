@@ -278,20 +278,21 @@ def _insert_scaled_weight(
     return scaled
 
 
-def absorb_rms_norms(prepared: Any) -> tuple[Any, int]:
+def absorb_rms_norms(prepared: Any, *, backend_supported: bool = False) -> tuple[Any, int]:
     """Rewrite ``prepared.graph`` for RMSNorm absorption; returns the number
     of norms absorbed (0 leaves ``prepared`` untouched).
 
-    Off by default: quack's multiplicative column-vector epilogue costs
-    ~1.25 µs per GEMM (65 GEMMs at b32/ctx1024 = ~81 µs), nearly the whole
-    85.5 µs standalone RMSNorm phase, so absorption only breaks even. Opt in
-    with ``MEGABAKE_ABSORB_RMSNORM=1`` on the quack path."""
+    ``backend_supported`` says the target's GEMM bodies scale output rows by
+    a column vector in their epilogue cheaply enough for absorption to pay
+    (``catalog.supports_norm_absorption``).
+
+    Off by default: the epilogue scale measured ~1.25 µs per GEMM (65 GEMMs
+    at b32/ctx1024 = ~81 µs), nearly the whole 85.5 µs standalone RMSNorm
+    phase, so absorption only breaks even. Opt in with
+    ``MEGABAKE_ABSORB_RMSNORM=1``."""
     if os.environ.get("MEGABAKE_ABSORB_RMSNORM", "0") != "1":
         return prepared, 0
-    # The rstd scale rides quack's multiplicative column-vector epilogue.
-    # G0's per-element epilogue path makes the same scale slower than the
-    # norm phase it replaces, so keep absorption on the table/quack path.
-    if os.environ.get("MEGABAKE_QUACK_GEMM", "0") != "1":
+    if not backend_supported:
         return prepared, 0
     graph_module = prepared.graph
     graph = graph_module.graph

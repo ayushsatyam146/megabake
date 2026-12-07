@@ -58,7 +58,7 @@ from quack.pipeline import PipelineTmaAsync, make_pipeline_state
 from quack.sm90_utils import partition_for_epilogue
 from quack.tile_scheduler import WorkTileInfo
 
-from ....runtime import trap_if
+from ..runtime_ops import trap_if
 from .gemm import table_descriptor
 
 # Named barrier the 256 body threads meet at after the per-phase mbarrier

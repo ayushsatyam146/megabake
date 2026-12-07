@@ -479,8 +479,9 @@ class _MegaBakeKernel:
     """The compiled megakernel with every binding fixed ahead of the launch."""
 
     def __init__(self, kernel, inputs, graph_inputs):
-        from megabake.compiler import _initial_ready, _input_tensors, _RuntimeState
-        from megabake.platform import cuda
+        from megabake.compiler import _initial_ready, _input_tensors
+        from megabake.bodies.cuda.session import _RuntimeState
+        from megabake.bodies.cuda.platform import cuda
 
         self.kernel = kernel
         self.executor = kernel.compiled

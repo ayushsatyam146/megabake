@@ -7,9 +7,9 @@ from math import prod
 from typing import Any
 
 from .bodies.catalog import get_candidates
-from .bodies.interface import BodyConfig, SelectionPolicy, TargetFacts
+from .bodies.interface import BodyConfig, SelectionPolicy, StagingContract, TargetFacts
 from .graph import DTYPE_BYTES, ComputeGraph, Region
-from .ir import AxisAffine, DataIndex, ExprIndex, TensorProgram
+from .ir import AxisAffine, DataIndex, ExprIndex, TensorProgram, reduced_row_axes
 from .ops import Attention
 from .plan import (
     BodySelectionPlan,
@@ -480,6 +480,11 @@ def _attention_body_order(
     )
 
 
+# The leading rank of a contraction body without a selection preference;
+# BodyConfig.selection_preference moves a body below it (-2: first).
+_DEFAULT_PREFERENCE_RANK = 2
+
+
 def _contraction_body_order(
     config: BodyConfig, program: TensorProgram, policy: SelectionPolicy
 ) -> tuple[int, ...]:
@@ -489,12 +494,9 @@ def _contraction_body_order(
     mode_priority = 0 if (policy.mode == "decode") == small_m else 1
     small_tile = config.tiles.cta_shape[-1] <= 64
     return (
-        # Warp-row contractions offer themselves only for decode GEMMs whose
-        # 64-row tensor-core tiles leave SMs idle (bodies/cuda/contraction.py,
-        # then the legacy bodies/cuda/sm90/gemv.py).
-        0 if config.provider == "contraction" and config.tiles.mma_family is None
-        else 1 if config.provider == "gemv"
-        else 2,
+        # Bodies that offer themselves only where they should win (warp-row
+        # decode contractions, then GEMVs) say so with a negative preference.
+        _DEFAULT_PREFERENCE_RANK + config.selection_preference,
         0 if config.evidence.measured else 1,
         0 if config.tiles.mma_family else 1,
         0 if small_tile == small_m else 1,
@@ -721,8 +723,6 @@ def _output_tile_shape(program: TensorProgram, body: BodyConfig) -> tuple[int, .
         # One tile per reduced row, as the reduction body runs: axes that only
         # the post-reduction expression reads (a norm's feature axis) span
         # the whole tile.
-        from .bodies.cuda.generic import reduced_row_axes
-
         row_axes = reduced_row_axes(program)
         output_axes = [
             domain.axis
@@ -843,45 +843,27 @@ def _conversion_cost(layout: TensorBufferLayout) -> int:
 # --------------------------------------------------------------------------
 # The plan's mapping on a device tree
 
-# One page of the producer's ring: 64 weight rows of a 64-wide K tile plus an
-# activation slot of the launch's token rows, BF16
-# (HopperWgmmaGemmPersistentKernel.ring_pages).
-RING_PAGE_WEIGHT_BYTES = 64 * 64 * 2
-
-
-def ring_page_bytes(token_rows: int) -> int:
-    return RING_PAGE_WEIGHT_BYTES + token_rows * 64 * 2
-
-
-def ring_token_tile(plan: Any) -> int | None:
-    """The token rows of the plan's ring pages: its GEMMs' shared swapAB
-    token tile, or None when codegen cannot give the plan a producer
-    warpgroup (planner.producer_possible)."""
-    from .bodies.cuda.sm90.gemm import is_swap_ab, split_k
-    from .runtime import WEIGHT_STREAM_STAGES, producer_warp_enabled, ring_split_enabled, ring_token_rows
-
-    gemms = [phase.body for phase in plan.phases if phase.body.provider == "g0_range"]
-    rows = {body.tiles.cta_shape[0] for body in gemms}
-    if not (
-        gemms
-        and producer_warp_enabled()
-        and not WEIGHT_STREAM_STAGES
-        and plan.launch.threads_per_block % 128 == 0
-        and plan.launch.threads_per_block <= 256
-        and len(rows) == 1
-        and next(iter(rows)) in ring_token_rows()
-        and all(is_swap_ab(body) for body in gemms)
-        and (ring_split_enabled() or all(split_k(body) == 1 for body in gemms))
-    ):
+def kernel_staging_contract(plan: Any) -> StagingContract | None:
+    """The staging contract of the plan's producer ring, or None when codegen
+    cannot give the plan a producer: some body blocks the ring, no body
+    reads from it, its bodies need different rings, or the launch's threads
+    per worker do not fit the producer (``StagingContract``)."""
+    threads = plan.launch.threads_per_block
+    contracts = [phase.body.staging for phase in plan.phases]
+    if any(contract.blocks_producer_ring for contract in contracts):
         return None
-    return next(iter(rows))
+    ring = [contract for contract in contracts if contract.supports_producer_ring]
+    if not ring or len({contract.ring_group for contract in ring}) != 1:
+        return None
+    contract = ring[0]
+    if threads % contract.body_thread_multiple or threads > contract.max_body_threads:
+        return None
+    return contract
 
 
 def producer_possible(plan: Any) -> bool:
-    """Whether codegen can give the plan a producer warpgroup: every tensor
-    core GEMM is a swapAB GEMM with one token tile the ring takes (16 rows
-    and unsplit with MEGABAKE_RING_SPLIT=0)."""
-    return ring_token_tile(plan) is not None
+    """Whether codegen can give the plan a producer warpgroup."""
+    return kernel_staging_contract(plan) is not None
 
 
 def map_plan(plan: Any, tree: Any, kv_valid_length: int | None = None) -> Any:
@@ -900,14 +882,15 @@ def map_plan(plan: Any, tree: Any, kv_valid_length: int | None = None) -> Any:
     root = tree.root.name
     regions = tuple(region_mapping(selected, tree.leaf.name) for selected in plan.selection.selections)
     staging = StagePlan(reason="the plan's GEMMs take no producer pages")
-    if producer_possible(plan):
+    ring = kernel_staging_contract(plan)
+    if ring is not None:
         staged = [planned.interval for planned in plan_intervals(plan, tree, kv_valid_length, staged=True)]
         staging = plan_staging(
             staged,
             tree,
             free_bytes=tree.leaf.capacity_bytes,
-            page_bytes=ring_page_bytes(ring_token_tile(plan)),
-            staged_bytes_per_page=RING_PAGE_WEIGHT_BYTES,
+            page_bytes=ring.page_bytes,
+            staged_bytes_per_page=ring.staged_bytes_per_page,
         )
     mapping = KernelMapping(
         regions=regions,
@@ -930,11 +913,12 @@ def with_emitted_staging(plan: Any, producer: bool, ring_pages: int) -> Any:
     from .costmodel import estimate, plan_intervals
 
     mapping = plan.mapping
+    ring = kernel_staging_contract(plan) if producer else None
     staging = _replace(
         mapping.staging,
         producer=producer,
         ring_pages=ring_pages,
-        page_bytes=ring_page_bytes(ring_token_tile(plan)) if producer else 0,
+        page_bytes=ring.page_bytes if ring is not None else 0,
     )
     mapped = _replace(plan, mapping=_replace(mapping, staging=staging))
     intervals = [

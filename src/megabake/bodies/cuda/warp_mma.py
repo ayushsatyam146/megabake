@@ -24,7 +24,7 @@ Fragments are ``(V, 1, 1)`` register tensors, the per-thread partition
 
 from __future__ import annotations
 
-from ...platform import cute, cutlass
+from .platform import cute, cutlass
 
 
 @cute.jit

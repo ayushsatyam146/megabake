@@ -24,7 +24,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from functools import cached_property
+from functools import cache, cached_property
 from pathlib import Path
 from typing import Any
 
@@ -130,6 +130,9 @@ class DeviceTree:
     # Where each group of numbers comes from: "measured", "spec", "assumed",
     # "fitted".
     provenance: Mapping[str, str] = field(default_factory=dict)
+    # Target architecture names (``TargetFacts.architecture``) this spec
+    # describes. Identity, not numbers: not part of ``digest``.
+    architectures: tuple[str, ...] = ()
 
     # -- structure ---------------------------------------------------------
 
@@ -272,6 +275,7 @@ class DeviceTree:
             },
             "bodies": {family: dict(rates) for family, rates in self.bodies.items()},
             "provenance": dict(self.provenance),
+            **({"architectures": list(self.architectures)} if self.architectures else {}),
         }
 
     @classmethod
@@ -327,6 +331,7 @@ class DeviceTree:
                 for family, rates in data.get("bodies", {}).items()
             },
             provenance=dict(data.get("provenance", {})),
+            architectures=tuple(str(arch) for arch in data.get("architectures", ())),
         )
 
     @cached_property
@@ -336,7 +341,9 @@ class DeviceTree:
         import hashlib
         import json
 
-        text = json.dumps(self.to_dict(), sort_keys=True, default=str)
+        data = self.to_dict()
+        data.pop("architectures", None)
+        text = json.dumps(data, sort_keys=True, default=str)
         return hashlib.sha256(text.encode()).hexdigest()[:16]
 
     def __eq__(self, other: object) -> bool:
@@ -365,31 +372,50 @@ def spec_names() -> tuple[str, ...]:
     return tuple(sorted(path.stem for path in SPEC_DIR.glob("*.yaml")))
 
 
-# Spec file of each CUDA compute capability's mechanism family.
-_SPEC_BY_ARCHITECTURE = {
-    "sm80": "a100",
-    "sm86": "a100",
-    "sm89": "l40s",
-    "sm90": "h100",
-    "sm90a": "h100",
-    "sm100": "b200",
-    "sm103": "b200",
-    "sm120": "b200",
-    "sm121": "b200",
-}
+# The spec planned with when no spec file declares the target's architecture.
+_FALLBACK_SPEC = "h100"
+
+
+@cache
+def _architecture_spec_map() -> dict[str, str]:
+    """Architecture name -> spec file, from each file's ``architectures``."""
+    mapping: dict[str, str] = {}
+    for name in spec_names():
+        for architecture in load_spec(name).architectures:
+            if architecture in mapping:
+                raise ValueError(
+                    f"architecture {architecture!r} is declared by both "
+                    f"{mapping[architecture]}.yaml and {name}.yaml"
+                )
+            mapping[architecture] = name
+    return mapping
+
+
+def spec_for_architecture(architecture: str) -> DeviceTree:
+    """The spec tree whose file declares ``architecture``, or the file named
+    ``architecture``. KeyError when neither exists."""
+    mapping = _architecture_spec_map()
+    if architecture in mapping:
+        return load_spec(mapping[architecture])
+    if architecture in spec_names():
+        return load_spec(architecture)
+    raise KeyError(f"no device spec declares architecture {architecture!r}")
 
 
 def tree_for_target(target: Any, machine: Any | None = None) -> DeviceTree:
     """The tree of a ``TargetFacts``: the spec tree of its architecture's
     family with the target's SM count and shared memory, and with every
     number ``machine`` (a ``MachineModel``) measured on the device."""
-    tree = load_spec(_SPEC_BY_ARCHITECTURE.get(target.architecture, "h100"))
+    try:
+        tree = spec_for_architecture(target.architecture)
+    except KeyError:
+        tree = load_spec(_FALLBACK_SPEC)
     spec_workers = tree.workers
-    workers = target.multiprocessor_count
+    workers = target.worker_count
     leaf = replace(
         tree.leaf,
         fanout=workers // tree._parents(),
-        capacity_bytes=target.max_shared_memory_per_cta,
+        capacity_bytes=target.leaf_capacity_bytes,
     )
     tree = replace(tree, levels=(*tree.levels[:-1], leaf))
     if workers != spec_workers:
@@ -531,7 +557,7 @@ def device_tree(target: Any) -> DeviceTree:
         cached = cached_machine_model()
         if (
             cached is not None
-            and cached.fingerprint.multiprocessor_count == target.multiprocessor_count
+            and cached.fingerprint.multiprocessor_count == target.worker_count
         ):
             machine = cached
     except Exception:  # noqa: BLE001 - no CUDA device: plan from the spec

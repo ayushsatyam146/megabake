@@ -9,6 +9,7 @@ from enum import StrEnum
 
 from .bodies.interface import BodyConfig, ParticipantContract, WorkItem
 from .graph import ComputeGraph
+from .ir import worker_rounds
 from .plan import (
     BodySelectionPlan,
     ConversionBody,
@@ -394,7 +395,7 @@ def make_phase_schedule(
         ring=_ring_possible(phases),
         norms=norm_semantics(selection.graph),
     )
-    if (counted_gemm_enabled() or counted_gemv_enabled()) and not weight_streaming_enabled():
+    if (counted_gemm_enabled() or counted_gemv_enabled()) and not _preloads_across_barrier(phases):
         phases = _count_gemm_inputs(
             phases, dependencies, selected_by_region, ring=_ring_possible(phases)
         )
@@ -426,24 +427,11 @@ def counted_gemv_enabled() -> bool:
     return os.environ.get("MEGABAKE_COUNTED_GEMV", "1") == "1"
 
 
-def weight_streaming_enabled() -> bool:
-    """Opt-in weight streaming (MEGABAKE_WEIGHT_STREAM_STAGES > 0) preloads a
-    GEMM's A stages across the grid barrier in front of its interval, and
-    codegen then builds no producer ring for counted GEMMs to wait in. So no
-    counted edge drops a barrier while it is on. Codegen binds the stage
-    count at import (``from .runtime import``), so a test that patches either
-    module's constant counts too; codegen is only consulted once imported."""
-    import os
-    import sys
-
-    from . import runtime
-
-    if os.environ.get("MEGABAKE_WEIGHT_STREAM_STAGES", "0") not in {"", "0"}:
-        return True
-    if runtime.WEIGHT_STREAM_STAGES > 0:
-        return True
-    codegen = sys.modules.get(f"{__package__}.codegen")
-    return codegen is not None and getattr(codegen, "WEIGHT_STREAM_STAGES", 0) > 0
+def _preloads_across_barrier(phases: Sequence[ScheduledPhase]) -> bool:
+    """Whether a body preloads its operands across the grid barrier in front
+    of its interval (weight streaming); then no counted edge drops a barrier,
+    and the launch has no producer ring for counted GEMMs to wait in."""
+    return any(phase.body.staging.preloads_across_barrier for phase in phases)
 
 
 def counted_batch_enabled() -> bool:
@@ -454,21 +442,6 @@ def counted_batch_enabled() -> bool:
     import os
 
     return os.environ.get("MEGABAKE_COUNTED_BATCH", "1") == "1"
-
-
-def norm_fold_enabled() -> bool:
-    """Fold RMSNorms between GEMMs into the GEMMs' epilogues (_fold_norms),
-    opt-in with MEGABAKE_NORM_FOLD=1. Off, a norm phase sits between two
-    grid barriers.
-
-    Off by default because it measured slower (Llama-3.2-1B batch-64 decode
-    at 16 keys, docs/decode-dataflow-plan.md §8.9): 1,541 -> 1,975-2,028 us.
-    The fold code alone (every GEMM variant compiled with it, nothing
-    folded) took 1,621 us: the kernel grew from 23,449 to 39,225 SASS lines.
-    The norm intervals it removes cost 98 us."""
-    import os
-
-    return os.environ.get("MEGABAKE_NORM_FOLD", "0") == "1"
 
 
 def fold_consumers(phases, folded_region: str) -> tuple[ScheduledPhase, ...]:
@@ -520,20 +493,22 @@ def _fold_norms(
     take part, and every token row in one token tile."""
     from .ops.norm import RMSNorm
 
-    if not (norm_fold_enabled() and ring and selected_by_region):
+    if not (ring and selected_by_region):
+        return phases
+    if not any(phase.body.norm_fold.can_consume for phase in phases):
         return phases
     if not any(_decode_attention(selected.program) for selected in selected_by_region.values()):
         return phases
     phases = list(phases)
     by_region = {phase.region_id: position for position, phase in enumerate(phases)}
 
-    def gemm(phase: ScheduledPhase, rows: int) -> bool:
+    def gemm(phase: ScheduledPhase, rows: int, *, produces: bool = False) -> bool:
+        fold = phase.body.norm_fold
         return (
-            phase.body.provider == "g0_range"
-            and phase.body.name.startswith("g0_range_swapab_")
+            (fold.can_produce if produces else fold.can_consume)
             and not phase.recompute
             and not phase.folded
-            and rows <= phase.body.tiles.cta_shape[0]
+            and rows <= fold.max_rows
         )
 
     for position, phase in enumerate(phases):
@@ -566,10 +541,10 @@ def _fold_norms(
         (producer_region,) = producers
         producer = phases[by_region[producer_region]]
         program = selected_by_region[producer_region].program
-        if len(program.store.shape) != 2 or "_paired" in producer.body.name:
+        if len(program.store.shape) != 2:
             continue
         rows, width = program.store.shape
-        if width != semantics.width or not gemm(producer, rows):
+        if width != semantics.width or not gemm(producer, rows, produces=True):
             continue
         # The norm reads only h (the producer's output) and its weight.
         h_values = {
@@ -616,30 +591,19 @@ def _fold_norms(
 
 def _ring_possible(phases: list[ScheduledPhase]) -> bool:
     """Whether codegen can give this schedule the producer ring, which
-    counted GEMMs wait in. The ring takes split-K GEMMs (``_k<n>`` bodies)
-    unless MEGABAKE_RING_SPLIT=0, where one split GEMM takes the ring from
-    the whole kernel (planner.producer_possible). Without the ring the GEMMs
-    keep their grid barriers; counting them would fail in codegen (seen on
-    132 SMs, where the planner splits the narrow projections)."""
-    import re
-
-    from .runtime import producer_warp_enabled, ring_split_enabled, ring_token_rows
-
-    # The ring's pages hold B slots of 16-, 32- or 64-row token tiles only; a
-    # 128-row swapAB launch (prefill) keeps its GEMMs' grid barriers.
-    if any(
-        phase.body.provider == "g0_range"
-        and phase.body.name.startswith("g0_range_swapab_")
-        and phase.body.tiles.cta_shape[0] not in ring_token_rows()
-        for phase in phases
-    ):
+    counted GEMMs wait in (``StagingContract``): no body blocks it and the
+    bodies that read from it share one ring. A split-K GEMM blocks it unless
+    MEGABAKE_RING_SPLIT takes split GEMMs, and a 128-row swapAB launch
+    (prefill) does: the ring's pages hold 16-, 32- or 64-row token tiles.
+    Without the ring the GEMMs keep their grid barriers; counting them would
+    fail in codegen (seen on 132 SMs, where the planner splits the narrow
+    projections). The launch's thread count is checked when it is known
+    (planner.kernel_staging_contract)."""
+    contracts = [phase.body.staging for phase in phases]
+    if any(contract.blocks_producer_ring for contract in contracts):
         return False
-    if ring_split_enabled():
-        return producer_warp_enabled()
-    return producer_warp_enabled() and not any(
-        phase.body.provider == "g0_range" and re.search(r"_k\d+(?=_|$)", phase.body.name)
-        for phase in phases
-    )
+    groups = {contract.ring_group for contract in contracts if contract.supports_producer_ring}
+    return len(groups) <= 1
 
 
 def _count_gemm_inputs(
@@ -1740,8 +1704,6 @@ def _fold_small_intervals(
     only what it has written itself. A run does not fold if the receiving
     interval writes storage the run reads or writes.
     """
-    from .bodies.cuda.generic import single_cta_rounds
-
     graph = selection.graph
     threads = max(
         (selected.participants.participating_threads for selected in selection.selections),
@@ -1759,7 +1721,7 @@ def _fold_small_intervals(
         selected = selected_by_region[region_id]
         program = selected.program
         if (
-            selected.body.provider != "generic"
+            not selected.body.recompute.allow_worker_recompute
             or program.family not in _FOLD_FAMILIES
             or program.absorbed_scatters
             # An absorbed norm's rstd reduction reads the whole hidden row;
@@ -1772,7 +1734,7 @@ def _fold_small_intervals(
             or region_id in foldable
         ):
             return None
-        count = single_cta_rounds(program, threads)
+        count = worker_rounds(program, threads, selected.body.recompute.elements_per_thread)
         return count if count <= _FOLD_MAX_ROUNDS_PER_PHASE else None
 
     def storage(region_ids: Sequence[str], *, writes: bool) -> frozenset[str]:
@@ -1855,14 +1817,14 @@ def _norms_between_gemms(selection: BodySelectionPlan, selected_by_region) -> fr
     """Decode RMSNorms whose producers and readers are all swapAB GEMMs (the
     candidates of _fold_norms, which checks the rest on the schedule)."""
     norms = norm_semantics(selection.graph)
-    if not norm_fold_enabled() or not norms or not any(
+    if not norms or not any(
         _decode_attention(selected.program) for selected in selected_by_region.values()
     ):
         return frozenset()
 
-    def gemm(region_id: str) -> bool:
-        body = selected_by_region[region_id].body
-        return body.provider == "g0_range" and body.name.startswith("g0_range_swapab_")
+    def gemm(region_id: str, *, produces: bool = False) -> bool:
+        fold = selected_by_region[region_id].body.norm_fold
+        return fold.can_produce if produces else fold.can_consume
 
     readers: dict[str, list[str]] = {}
     for selected in selection.selections:
@@ -1877,8 +1839,7 @@ def _norms_between_gemms(selection: BodySelectionPlan, selected_by_region) -> fr
         consumers = readers.get(region_id, [])
         if (
             len(producers) == 1
-            and gemm(producers[0])
-            and "_paired" not in selected_by_region[producers[0]].body.name
+            and gemm(producers[0], produces=True)
             and consumers
             and all(gemm(consumer) for consumer in consumers)
         ):

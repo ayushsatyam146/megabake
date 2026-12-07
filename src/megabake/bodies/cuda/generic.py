@@ -10,6 +10,9 @@ from typing import Any
 
 from ...graph import DTYPE_BYTES, Region
 from ...ir import (
+    expression_referenced_axes,
+    reduced_row_axes,  # noqa: F401  (re-exported for bodies.cuda.contraction)
+    worker_rounds,
     Accumulator,
     AxisAffine,
     AxisIndex,
@@ -35,6 +38,7 @@ from ..interface import (
     PipelineContract,
     ProviderRejection,
     ResourceEvidence,
+    RecomputeContract,
     ScratchContract,
     SelectionPolicy,
     SemanticContract,
@@ -264,7 +268,7 @@ def emit_map_body(program: TensorProgram, config: BodyConfig) -> GeneratedMapBod
         )
 
     binding_type = ", ".join("cute.Tensor" for _ in range(len(input_value_ids) + 1))
-    trap_import = "from megabake.runtime import trap_if\n" if index_load_ids else ""
+    trap_import = "from megabake.bodies.cuda.runtime_ops import trap_if\n" if index_load_ids else ""
     element_count = 1
     for size in domain_shape:
         element_count *= size
@@ -709,7 +713,7 @@ def _emit_argmax_reduction_body(
             split_reduce_loop = scalar_split_loop
         source = f"""import cutlass
 import cutlass.cute as cute
-from megabake.runtime import bits_to_f32, f32_to_bits
+from megabake.bodies.cuda.runtime_ops import bits_to_f32, f32_to_bits
 
 
 @cute.kernel
@@ -837,7 +841,7 @@ def run(
         single_reduce_loop = scalar_single_loop
     source = f"""import cutlass
 import cutlass.cute as cute
-from megabake.runtime import f32_to_bits
+from megabake.bodies.cuda.runtime_ops import f32_to_bits
 
 
 @cute.kernel
@@ -882,66 +886,17 @@ def run(
     )
 
 
-def _expression_axes(expression: Any, loads: Sequence[IndexedLoad]) -> set[str] | None:
-    """Iteration axes an expression reads; None when an index is data dependent."""
-    by_id = {load.id: load for load in loads}
-    axes: set[str] = set()
-    pending = [expression]
-    while pending:
-        node = pending.pop()
-        if node is None or isinstance(node, (Constant, Accumulator)):
-            continue
-        if isinstance(node, Load):
-            for axis in by_id[node.load_id].axes:
-                if isinstance(axis, str):
-                    axes.add(axis)
-                elif isinstance(axis, AxisAffine):
-                    axes.update(term.axis for term in axis.terms)
-                elif not isinstance(axis, int):
-                    return None
-        elif isinstance(node, AxisIndex):
-            axes.add(node.axis)
-        elif isinstance(node, (Unary, Cast)):
-            pending.append(node.operand)
-        elif isinstance(node, Binary):
-            pending.extend((node.lhs, node.rhs))
-        elif isinstance(node, Where):
-            pending.extend((node.condition, node.true_value, node.false_value))
-        else:
-            return None
-    return axes
+_expression_axes = expression_referenced_axes
 
 
 # Elements each thread of a map body covers per tile (see emit_map_body).
 MAP_ELEMENTS_PER_THREAD = 4
 
 
-def reduced_row_axes(program: TensorProgram) -> set[str] | None:
-    """Output axes a reduction's combine and init read: one reduction runs
-    per coordinate of these. The other output axes only take the post
-    expression. None when an index is data dependent."""
-    axes = _expression_axes(program.combine, program.loads)
-    if axes is None:
-        return None
-    return axes | (_expression_axes(program.init, program.loads) or set())
-
-
 def single_cta_rounds(program: TensorProgram, threads: int) -> int:
     """Rounds of dependent memory latency one CTA spends running every tile
     of a map or reduction body: map tiles, or reduced rows."""
-    elements = prod(program.store.shape)
-    if program.family != "reduction":
-        return -(-elements // (threads * MAP_ELEMENTS_PER_THREAD))
-    output_domains = [
-        domain for domain in program.iteration_domains if domain.axis not in program.reduction_axes
-    ]
-    reduced_axes = reduced_row_axes(program)
-    row_domains = [
-        domain for domain in output_domains if reduced_axes is None or domain.axis in reduced_axes
-    ]
-    if len(row_domains) == len(output_domains):
-        return elements
-    return prod(domain.size for domain in row_domains)
+    return worker_rounds(program, threads, MAP_ELEMENTS_PER_THREAD)
 
 
 # Strided per-thread loops with at most this many iterations unroll fully, so
@@ -2128,8 +2083,25 @@ def _dtype_bytes(dtype: str) -> int:
         raise UnsupportedReductionBody(f"unsupported dtype {dtype}") from error
 
 
+# Program families whose generated bodies cost a few rounds of dependent
+# memory latency per tile or reduced row (single_cta_rounds).
+_LATENCY_ROUND_FAMILIES = frozenset({"elementwise", "copy", "reduction", "gather", "concat"})
+
+
 class GenericBodyProvider:
     provider_name = "generic"
+
+    def describe_work(self, program: TensorProgram, config: BodyConfig, ctx: Any) -> Any:
+        """Latency-bound work: one CTA's rounds for a map or reduction, else
+        one round per item."""
+        from ..catalog import generic_phase_work
+
+        rounds = (
+            single_cta_rounds(program, ctx.threads_per_worker)
+            if program.family in _LATENCY_ROUND_FAMILIES
+            else ctx.items
+        )
+        return generic_phase_work(program, config, ctx, rounds=rounds)
 
     def get_candidates(
         self, region: Region, target: TargetFacts, policy: SelectionPolicy
@@ -2324,6 +2296,12 @@ def generic_config(region: Region, program: Any) -> BodyConfig:
         ),
         completion=completion,
         evidence=evidence,
+        # Every CTA can run a small map or reduction by itself, so the
+        # schedule may fold it into the next interval
+        # (schedule._fold_small_intervals decides which families and sizes).
+        recompute=RecomputeContract(
+            allow_worker_recompute=True, elements_per_thread=MAP_ELEMENTS_PER_THREAD
+        ),
     )
 
 

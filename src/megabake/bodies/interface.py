@@ -37,6 +37,22 @@ class TargetFacts:
     supports_warp_mma: bool = True
     # Blackwell's tcgen05 MMA with tensor memory (sm100/sm103).
     supports_tcgen05: bool = False
+    # Alignment of every buffer the storage planner places in global memory.
+    min_buffer_alignment_bytes: int = 128
+
+    # Architecture-neutral names for the planner: a worker is one resident
+    # CTA slot's multiprocessor, its leaf the shared memory one CTA can use.
+    @property
+    def worker_count(self) -> int:
+        return self.multiprocessor_count
+
+    @property
+    def leaf_capacity_bytes(self) -> int:
+        return self.max_shared_memory_per_cta
+
+    @property
+    def max_threads_per_worker(self) -> int:
+        return self.max_threads_per_cta
 
 
 @dataclass(frozen=True)
@@ -111,6 +127,9 @@ class TileContract:
     work_partition: str
     mma_family: str | None
     reduction_tile: tuple[int, ...]
+    # Ways the reduction axis is split across workers (split-K); each split
+    # is a separate work item and partials are combined after the last.
+    reduction_splits: int = 1
 
 
 @dataclass(frozen=True)
@@ -128,6 +147,9 @@ class PipelineContract:
     async_operations: tuple[str, ...]
     drain_rule: str
     descriptors: Mapping[str, str] = field(default_factory=dict)
+    # Bytes per pipeline barrier and per descriptor in the worker's scratch.
+    barrier_size_bytes: int = 8
+    descriptor_size_bytes: int = 128
 
 
 @dataclass(frozen=True)
@@ -162,6 +184,91 @@ class ScratchContract:
     owner: str
     size_bytes: int
     alignment_bytes: int
+    # A named leaf-memory pool shared by the bodies that declare it, laid out
+    # beside (not inside) the per-phase worker scratch union. "" is the
+    # union. A pool holds one copy of each distinct variant (provider, tile,
+    # cluster, size): summed, or only the largest when every variant in the
+    # pool says "max" (one buffer reused by every variant).
+    pool: str = ""
+    pool_mode: str = "sum"  # "sum" | "max"
+
+    def __post_init__(self) -> None:
+        if self.pool_mode not in {"sum", "max"}:
+            raise ValueError(f"unknown scratch pool mode {self.pool_mode!r}")
+
+
+@dataclass(frozen=True)
+class MemoryContract:
+    """Storage aliasing a body supports."""
+
+    # The body accumulates into its output in place, so storage assignment
+    # may give a pure ``residual + accumulator`` output its residual's bytes.
+    inplace_output_accumulation: bool = False
+
+
+@dataclass(frozen=True)
+class StagingContract:
+    """How a body takes part in a launch-wide producer ring: a producer
+    that stages the body's operand pages in leaf memory ahead of it.
+
+    A launch has the ring only when no body ``blocks_producer_ring``, every
+    body that ``supports_producer_ring`` names the same ``ring_group``, and
+    the launch's threads per worker are a multiple of
+    ``body_thread_multiple`` and at most ``max_body_threads``."""
+
+    supports_producer_ring: bool = False
+    blocks_producer_ring: bool = False
+    # The body preloads its operands across the barrier in front of its
+    # interval, so no counted hand-off may drop that barrier.
+    preloads_across_barrier: bool = False
+    ring_group: Any = None
+    page_bytes: int = 0
+    staged_bytes_per_page: int = 0
+    max_body_threads: int = 0
+    body_thread_multiple: int = 1
+
+
+@dataclass(frozen=True)
+class NormFoldContract:
+    """Whether a contraction folds an adjacent RMSNorm into its epilogue
+    (schedule._fold_norms): ``can_produce`` stores the normed output and
+    its row statistics, ``can_consume`` scales its accumulator rows by them.
+    Both need at most ``max_rows`` rows."""
+
+    can_produce: bool = False
+    can_consume: bool = False
+    max_rows: int = 0
+
+
+@dataclass(frozen=True)
+class RecomputeContract:
+    """Whether every worker may run the body's whole program by itself, so
+    a short interval folds into the next instead of costing a barrier
+    (schedule._fold_small_intervals)."""
+
+    allow_worker_recompute: bool = False
+    # Elements one thread covers per tile of a map body.
+    elements_per_thread: int = 4
+
+
+@dataclass(frozen=True)
+class WorkContext:
+    """What the cost model knows about one phase when it asks the body's
+    provider for its ``costmodel.Work`` (``BodyProvider.describe_work``)."""
+
+    region_id: str
+    items: int
+    bytes_moved: float
+    flops: float
+    workers: int
+    threads_per_worker: int
+    tree: Any
+    kv_valid_length: int | None = None
+    # A producer stages the launch's ring pages, ``ring_pages`` of them.
+    staged: bool = False
+    ring_pages: int = 0
+    # The phase runs on every worker (a folded recompute phase).
+    every_worker: bool = False
 
 
 @dataclass(frozen=True)
@@ -195,9 +302,17 @@ class BodyConfig:
     entrypoint: DeviceEntry = DeviceEntry()
     # Counted producer/consumer hand-offs (schedule._count_gemm_inputs).
     sync: SyncContract = SyncContract()
+    memory: MemoryContract = MemoryContract()
+    staging: StagingContract = StagingContract()
+    norm_fold: NormFoldContract = NormFoldContract()
+    recompute: RecomputeContract = RecomputeContract()
     # Providers may prioritize a compatible implementation over the default
     # cost ordering. Zero retains the generic planner's normal ordering.
     selection_priority: int = 0
+    # Inside the planner's default contraction ordering (selection_priority
+    # zero), lower is tried first: a body that should win the shapes it
+    # offers itself for (a warp-row decode contraction) says so here.
+    selection_preference: int = 0
 
 
 @dataclass(frozen=True)
@@ -246,6 +361,11 @@ class BodyProvider(Protocol):
         """The config run by CTAs of ``threads`` threads, so every phase of a
         launch shares one block size."""
 
+    # Optional: ``describe_work(program, config, ctx: WorkContext) ->
+    # costmodel.Work``, the cost model's view of one phase of the body.
+    # Providers without it are costed as generic latency-bound work
+    # (``catalog.describe_work``).
+
 
 @dataclass(frozen=True)
 class Generation:
@@ -256,6 +376,12 @@ class Generation:
     # The ``SelectionPolicy.target_options`` of a graph:
     # (graph, table_launch, device tree or None).
     launch_options: Callable[[ComputeGraph, bool, Any], Any] | None = None
+    # Alternatives to a graph's launch options a timed search also tries:
+    # (options, graph, workers) -> options; empty when there are none.
+    option_variants: Callable[[Any, ComputeGraph, int], tuple[Any, ...]] | None = None
+    # Whether the generation's GEMMs absorb an RMSNorm's row scale into
+    # their epilogue cheaply (prepare.absorb_rms_norms).
+    norm_absorption: Callable[[], bool] | None = None
 
 
 def widened_participants(config: BodyConfig, threads: int) -> ParticipantContract:

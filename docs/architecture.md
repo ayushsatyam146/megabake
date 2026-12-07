@@ -37,9 +37,12 @@ flowchart TD
 | Planning | `planner.py`, `plan.py` | Body selection, tile maps, bounded plan search |
 | Scheduling | `schedule.py` | Dependencies, phase schedule, event schedule, simulation |
 | Storage | `memory.py` | Lifetimes, workspace reuse, per-worker scratch, plan verification |
-| Codegen | `codegen.py` | Table launch (device address table) or parameter launch |
-| Runtime | `runtime.py` | Cooperative launch, counting grid barrier, events |
+| Codegen | `codegen.py`, `bodies/cuda/codegen.py` | Core keeps the generated-module records and `emit_cute`, which hands the plan to its target backend; the CUDA backend's CuTe emitter writes the table launch (device address table) or parameter launch |
+| Runtime | `runtime.py`, `bodies/cuda/runtime_ops.py`, `bodies/cuda/session.py` | Core keeps ready-buffer layout, stall reports and admission; the CUDA side holds the device primitives (counting grid barrier, events, prefetches), the ring and producer knobs, and the per-call tensor binding (`CudaRuntimeSession`) |
+| Target backends | `bodies/backend.py`, `bodies/cuda/backend.py` | `TargetBackend`: probe a device into `TargetFacts`, emit and compile, query kernel resources, create a runtime session, verify the device, cache-key data, `doctor` checks, calibration. `catalog.py` picks the backend of a target or of the inputs' device; `bodies/cuda/platform.py`, `doctor.py` and `calibration.py` hold the CUDA driver and CUTLASS imports, checks and probes |
 | Orchestration | `compiler.py`, `cache.py`, `buckets.py` | Compile, admit, bind; plan cache; size buckets |
+
+Outside `bodies/` and `devices/`, no module imports a vendor toolchain or names a provider or SM generation; `tests/unit/test_hardware_isolation.py` enforces this. Device specs list the architectures they describe (`architectures:` in `devices/*.yaml`), and bodies describe themselves to the planner, scheduler, storage and cost model through `BodyConfig` contracts (`StagingContract`, `NormFoldContract`, `RecomputeContract`, `MemoryContract`, scratch pools, `reduction_splits`, `describe_work`).
 
 ## 2. The PyTorch contract
 

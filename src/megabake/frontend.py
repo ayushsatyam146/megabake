@@ -17,12 +17,6 @@ from .diagnostics import CompilerError
 from .fx_handler.utils import dump_graph
 
 PINNED_TORCH = (2, 14)
-# Ampere (cp.async + warp MMA), Ada, Hopper, and Blackwell datacenter and
-# consumer parts: every target the universal contraction and warp-MMA
-# attention bodies run on (TMA/WGMMA/tcgen05 bodies need their generations).
-SUPPORTED_CAPABILITIES = frozenset(
-    {(8, 0), (8, 6), (8, 9), (9, 0), (10, 0), (10, 3), (12, 0), (12, 1)}
-)
 
 
 @dataclass
@@ -837,9 +831,12 @@ def make_backend(**options: Any) -> Callable[..., Any]:
             options_override={**merged_options, "mode": inferred_mode},
         )
         original_context = prepared.context
+        from .bodies.catalog import supports_norm_absorption
         from .prepare import absorb_rms_norms
 
-        prepared, _absorbed_norms = absorb_rms_norms(prepared)
+        prepared, _absorbed_norms = absorb_rms_norms(
+            prepared, backend_supported=supports_norm_absorption()
+        )
         hoisted = None
         if parameter_names:
             from .hoist import hoist_prepared, hoisting_enabled
@@ -989,14 +986,10 @@ def register_dynamo_backend(name: str = "megabake") -> None:
 
 
 def _can_auto_compile(example_inputs: Sequence[Any]) -> bool:
-    tensors = [value for value in example_inputs if isinstance(value, torch.Tensor)]
-    if not tensors or any(tensor.device.type != "cuda" for tensor in tensors):
-        return False
-    try:
-        capability = torch.cuda.get_device_capability(tensors[0].device)
-    except Exception:  # noqa: BLE001  # Preserve the diagnostic/fallback boundary for arbitrary backend failures.
-        return False
-    return capability in SUPPORTED_CAPABILITIES
+    """Whether a target backend generates kernels for the inputs' device."""
+    from .bodies.catalog import can_auto_compile
+
+    return can_auto_compile(example_inputs)
 
 
 def prepare_fx_graph(

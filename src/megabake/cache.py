@@ -14,15 +14,7 @@ import torch
 
 from .graph import ComputeGraph
 from .plan import BodySelectionPlan, KernelPlan
-from .platform import cutlass
-from .runtime import (
-    PHASE_TIMER_SLOTS,
-    WEIGHT_STREAM_STAGES,
-    producer_ring_pages,
-    producer_warp_enabled,
-    stall_inject_phase,
-    stall_timeout_ns,
-)
+from .runtime import PHASE_TIMER_SLOTS, stall_inject_phase, stall_timeout_ns
 
 if TYPE_CHECKING:
     from .frontend import CaptureContext
@@ -81,69 +73,18 @@ def make_plan_key(
         "toolchain": dict(toolchain or {}) or _toolchain_versions(),
         # Timed kernels write stamps past the barrier state of an untimed buffer.
         "phase_timer_slots": PHASE_TIMER_SLOTS,
-        "weight_stream_stages": WEIGHT_STREAM_STAGES,
         # Stall checks (X0.3) are compiled in or out when the kernel is generated.
         "stall_timeout_ns": stall_timeout_ns(),
         "stall_inject": stall_inject_phase(),
-        "producer_warp": producer_warp_enabled(),
-        # quack GEMM bodies (bodies/cuda/sm90/quack_gemm.py) and their shell knobs.
-        "quack_gemm": (
-            os.environ.get("MEGABAKE_QUACK_GEMM", "0"),
-            os.environ.get("MEGABAKE_QUACK_SHARED_BYTES"),
-            os.environ.get("MEGABAKE_QUACK_PRODUCER", "1"),
-            os.environ.get("MEGABAKE_QUACK_PREFETCH", "1"),
-            os.environ.get("MEGABAKE_QUACK_PREFETCH_ROW_BYTES", "512"),
-            os.environ.get("MEGABAKE_QUACK_SPLIT_K", "1"),
-            os.environ.get(
-                "MEGABAKE_STRIDED_PHASES",
-                "1" if os.environ.get("MEGABAKE_QUACK_GEMM", "0") == "1" else "0",
-            ),
-            os.environ.get(
-                "MEGABAKE_ADD_RESIDUAL",
-                "1" if os.environ.get("MEGABAKE_QUACK_GEMM", "0") == "1" else "0",
-            ),
-        ),
-        # The ring with split-K and wide token tiles changes splits and the producer.
-        "ring_split": os.environ.get("MEGABAKE_RING_SPLIT", "1"),
-        # The spread split-K fixup changes every split GEMM's kernel.
-        "split_spread": os.environ.get("MEGABAKE_SPLIT_SPREAD", "1"),
-        # Sibling GEMMs (q, k, v) split jointly to share one wave.
-        "sibling_splits": os.environ.get("MEGABAKE_SIBLING_SPLITS", "auto"),
-        # Decode attention's load parallelism knobs change its body.
-        "attention_loads": (
-            os.environ.get("MEGABAKE_FLASH_STAGES"),
-            os.environ.get("MEGABAKE_FLASH_TILE_N"),
-            os.environ.get("MEGABAKE_ATTENTION_SCORE_UNROLL"),
-            os.environ.get("MEGABAKE_ATTENTION_VALUE_VECTOR"),
-            os.environ.get("MEGABAKE_ATTENTION_VALUE_UNROLL"),
-            os.environ.get("MEGABAKE_ATTENTION_STAGED"),
-            os.environ.get("MEGABAKE_ATTENTION_STAGES"),
-            os.environ.get("MEGABAKE_ATTENTION_MAX_CHUNKS"),
-            os.environ.get("MEGABAKE_ATTENTION_FORCE_CHUNKS"),
-        ),
-        "ring_pages": producer_ring_pages(),
         # The device tree's digest: the planner's choices follow its numbers.
         "device": device,
-        "stall_inject_ring": os.environ.get("MEGABAKE_STALL_INJECT_RING"),
-        # Folded norms and counted edges at batch > 1 change the schedule.
-        "norm_fold": os.environ.get("MEGABAKE_NORM_FOLD", "0"),
         "counted_batch": os.environ.get("MEGABAKE_COUNTED_BATCH", "1"),
         # Counted GEMMs change the schedule's barriers.
         "counted_gemm": os.environ.get("MEGABAKE_COUNTED_GEMM", "1"),
         # Counted GEMVs drop the barriers before o and down projections.
         "counted_gemv": os.environ.get("MEGABAKE_COUNTED_GEMV", "1"),
-        # Interval-wide GEMV rows change the q, k and v bodies.
-        "gemv_interval_rows": os.environ.get("MEGABAKE_GEMV_INTERVAL_ROWS", "1"),
-        # Forced split-K changes the selected GEMM bodies.
-        "split_k_force": os.environ.get("MEGABAKE_SPLIT_K_FORCE"),
-        # CTA balancing changes every phase's rotation.
-        "balance_ctas": os.environ.get("MEGABAKE_BALANCE_CTAS", "0"),
-        # GEMV bodies change the selected bodies of narrow decode GEMMs.
-        "gemv": (
-            os.environ.get("MEGABAKE_GEMV", "1"),
-            os.environ.get("MEGABAKE_GEMV_MIN_ROWS"),
-            os.environ.get("MEGABAKE_GEMV_MAX_ROWS"),
-        ),
+        # Generation-time knobs and toolchain of the target's backend.
+        "backend": _backend_data(plan),
     }
     encoded = json.dumps(
         _canonical(payload), sort_keys=True, separators=(",", ":"), allow_nan=False
@@ -195,8 +136,14 @@ def _toolchain_versions() -> dict[str, str]:
     return {
         "python": platform.python_version(),
         "torch": torch.__version__,
-        "cutlass": str(getattr(cutlass, "__version__", "unknown")),
     }
+
+
+def _backend_data(plan: KernelPlan | BodySelectionPlan) -> Any:
+    from .bodies.catalog import cache_key_data
+
+    selection = plan.selection if isinstance(plan, KernelPlan) else plan
+    return dict(cache_key_data(selection.target))
 
 
 def _diagnostics(compiled: Any) -> Mapping[str, Any]:

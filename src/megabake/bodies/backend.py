@@ -1,0 +1,131 @@
+"""The contract between the hardware-neutral compiler and a target backend.
+
+Everything that depends on a device family's driver, compiler toolchain or
+code generator sits behind ``TargetBackend``: probing a device into
+``TargetFacts``, emitting and compiling a kernel module, querying what it
+compiled to, binding a call's tensors (``RuntimeSession``), and the cache,
+doctor and calibration hooks. ``bodies.catalog`` picks the backend of a
+target or device; the CUDA backend is ``bodies/cuda/backend.py``.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Protocol
+
+from .interface import TargetFacts
+
+
+class UnsupportedTarget(RuntimeError):
+    """A device or architecture no backend generates kernels for."""
+
+
+@dataclass(frozen=True)
+class KernelResources:
+    """What a compiled kernel needs per worker, as the backend's toolchain
+    reports it."""
+
+    kernel_name: str
+    registers_per_thread: int
+    static_shared_memory_bytes: int
+    local_memory_bytes: int
+    active_blocks_per_worker: int
+    code_bytes: int
+
+
+class RuntimeSession(Protocol):
+    """The bound execution state of one compiled kernel: its tensors, device
+    tables and ready buffer, rebound on every call."""
+
+    ready: Any
+    work_iterators: Mapping[str, Any]
+
+    def rebind(self, input_tensors: Mapping[str, Any], ordered: Sequence[Any] | None = None) -> None: ...
+    def reset_ready(self) -> None: ...
+    def static_upload_needed(self) -> bool: ...
+    def ensure_static_tables(self, stream: Any) -> None: ...
+    def snapshot_bindings(self) -> None: ...
+    def restore_bindings(self) -> None: ...
+    def graph_replayed(self) -> None: ...
+    def tensor_for_value(self, value_id: str) -> Any: ...
+    def launch(self, compiled: Any, epoch: int, stream: Any) -> None: ...
+    def prepare_launch(self, compiled: Any, epoch: int, stream: Any) -> Any: ...
+    def run_launch(self, compiled: Any, token: Any, stream: Any) -> None: ...
+
+
+class TargetBackend(Protocol):
+    """Everything device-family specific the compiler needs."""
+
+    name: str
+    # Target architectures (``TargetFacts.architecture``) it generates for.
+    architectures: frozenset[str]
+    # ``torch.device.type`` values of the devices it runs on.
+    device_types: frozenset[str]
+
+    # -- discovery ----------------------------------------------------------
+    def can_auto_compile(self, example_inputs: Sequence[Any]) -> bool:
+        """Whether every tensor input is on a device this backend supports."""
+
+    def input_device(self, example_inputs: Sequence[Any]) -> Any:
+        """The one device every tensor input is on; UnsupportedTarget if not."""
+
+    def probe_target(self, device: Any) -> TargetFacts:
+        """The ``TargetFacts`` of ``device``; UnsupportedTarget if unsupported."""
+
+    def target_facts_for(self, architecture: str, **facts: Any) -> TargetFacts:
+        """The ``TargetFacts`` of a named architecture with the given counts."""
+
+    def supports_norm_absorption(self, target: TargetFacts | None = None) -> bool: ...
+    def inplace_residual_accumulation(self, target: TargetFacts | None = None) -> bool:
+        """Whether contraction bodies write a pure residual add into the
+        residual's storage (``MemoryContract.inplace_output_accumulation``)."""
+
+    def cache_key_data(self, target: TargetFacts | None = None) -> Mapping[str, Any]:
+        """Everything outside the plan that changes the generated kernel."""
+
+    def doctor_checks(self, required: str) -> list[Any]:
+        """``doctor.Check``s of the backend's driver, device and toolchain."""
+
+    # -- code generation and compilation -----------------------------------
+    def emit(
+        self,
+        plan: Any,
+        output_dir: Path | str | None,
+        *,
+        event_schedule: Any | None = None,
+        table: bool = False,
+    ) -> Any:
+        """A ``codegen.GeneratedCuTeModule`` for ``plan``."""
+
+    def max_active_clusters(self, generated: Any) -> Any | None: ...
+    def create_session(
+        self,
+        plan: Any,
+        generated: Any,
+        input_tensors: Mapping[str, Any],
+        *,
+        max_active_clusters: Any = None,
+        ready: Any = None,
+        work_iterators: Mapping[str, Any] | None = None,
+    ) -> RuntimeSession: ...
+    def compile_module(self, module: Any, generated: Any, session: RuntimeSession) -> Any:
+        """Compile the loaded generated ``module`` for ``session``'s arguments."""
+
+    def query_resources(self, compiled: Any) -> KernelResources: ...
+
+    # -- execution ----------------------------------------------------------
+    def verify_runtime_device(self, plan: Any) -> int:
+        """Check the current device runs ``plan``; the most co-resident workers."""
+
+    def is_stream_capturing(self, stream: Any) -> bool: ...
+    def native_stream(self, stream: Any) -> Any:
+        """The driver's handle of a ``torch`` stream."""
+
+    # -- calibration ----------------------------------------------------------
+    def device_fingerprint(self, device: Any = None) -> Any:
+        """A ``machine.DeviceFingerprint`` of the current device."""
+
+    def calibrate(self, fingerprint: Any, *, repeats: int = 3) -> Any:
+        """A measured ``machine.MachineModel`` of the current device."""

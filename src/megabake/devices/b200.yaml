@@ -4,6 +4,7 @@
 # are assumptions here.
 name: NVIDIA B200
 family: blackwell
+architectures: [sm100, sm103, sm120, sm121]
 levels:
   - name: hbm
     capacity_bytes: 180.0e+9

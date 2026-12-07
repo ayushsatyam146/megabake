@@ -5,6 +5,7 @@
 # tools/calibrate.py has run on an A100.
 name: NVIDIA A100
 family: ampere
+architectures: [sm80, sm86]
 levels:
   - name: hbm
     capacity_bytes: 80.0e+9

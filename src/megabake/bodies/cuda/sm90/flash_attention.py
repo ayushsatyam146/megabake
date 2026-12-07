@@ -122,6 +122,12 @@ def flash_tile_n(lent_bytes: int, head_dim: int) -> int:
 FLASH_STAGE_COUNTS = (2, 3, 4)
 
 
+def stage_depth_seconds(tree: Any, num_stages: int) -> float:
+    """Extra per-item cost of running a flash-decode pipeline deeper than the
+    two-stage default (its K/V stages compete for shared memory and issue)."""
+    return max(0, num_stages - 2) * tree.body("flash_decode").get("stage_s", 0.0)
+
+
 def forced_flash_stages() -> int | None:
     """MEGABAKE_FLASH_STAGES fixes the K/V pipeline depth (an A/B knob)."""
     value = os.environ.get("MEGABAKE_FLASH_STAGES")
@@ -171,8 +177,6 @@ def flash_decode_knobs(
     fixed = tree.body("attention_decode").get("item_fixed_s", 0.0)
     latency = tree.mechanism().latency_s
     barrier = tree.barrier_s(workers)
-
-    from ....costmodel import stage_depth_seconds
 
     def seconds(tile: int, stages: int) -> float:
         fill = ceil(keys / tile) * latency
@@ -287,7 +291,11 @@ class FlashDecodeBodyProvider(AttentionProviderBase):
     """One-token decode attention on FlashAttention's Hopper kernel."""
 
     provider_name = "flash_decode"
+
     staged_rows = True
+
+    def decode_item_extra_s(self, config: BodyConfig, tree: Any) -> float:
+        return stage_depth_seconds(tree, forced_flash_stages() or 2)
 
     def target_supported(self, target: TargetFacts) -> str | None:
         if target.architecture != "sm90a" or not target.supports_wgmma:
@@ -535,7 +543,7 @@ def emit_flash_decode_body(program: Any, config: BodyConfig, workers: int) -> Ge
     binding_type = ", ".join("cute.Tensor" for _ in range(output_index + 1))
     source = f"""import cutlass
 import cutlass.cute as cute
-from megabake.runtime import trap_if
+from megabake.bodies.cuda.runtime_ops import trap_if
 
 # Shared memory the enclosing kernel lends for K/V stages (none standalone).
 {ATTENTION_STAGING_SYMBOL} = 0

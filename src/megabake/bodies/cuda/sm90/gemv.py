@@ -459,6 +459,8 @@ def gemv_config(
         rows = max(4, min(rows, GEMV_PAIRED_MAX_ROWS) // 4 * 4)
     epilogue = len(program.loads) > 2
     return BodyConfig(
+        # After the warp-row contraction, ahead of tensor-core GEMMs.
+        selection_preference=-1,
         sync=gemv_sync_contract(rows),
         provider=GemvBodyProvider.provider_name,
         name=f"gemv_r{rows}" + ("_paired" if paired else "") + ("_epilogue" if epilogue else ""),

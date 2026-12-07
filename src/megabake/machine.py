@@ -13,9 +13,10 @@ driver, clocks) and is cached on disk as JSON::
     .venv/bin/python tools/calibrate.py            # measure (or load) and print
     .venv/bin/python tools/calibrate.py --force    # measure again
 
-The measurement kernels use Triton for streaming reads and MegaBake's own
-``counting_grid_barrier`` (CuTe DSL) for the synchronization costs, so the
-barrier numbers are the cost of the barrier the megakernel really runs.
+The device's backend measures it (CUDA: ``bodies/cuda/calibration.py``,
+Triton streaming reads and MegaBake's own ``counting_grid_barrier`` for the
+synchronization costs, so the barrier numbers are the cost of the barrier
+the megakernel really runs).
 """
 
 from __future__ import annotations
@@ -58,28 +59,11 @@ class DeviceFingerprint:
 
 
 def device_fingerprint(device: torch.device | int | None = None) -> DeviceFingerprint:
-    from cuda.bindings import driver as cuda
+    """The identity of the current device, from its backend (the
+    calibration cache key)."""
+    from .bodies.catalog import default_backend
 
-    index = torch.device("cuda" if device is None else device).index or 0
-    properties = torch.cuda.get_device_properties(index)
-    cuda.cuInit(0)
-    _, handle = cuda.cuDeviceGet(index)
-    _, driver = cuda.cuDriverGetVersion()
-
-    def attribute(name):
-        _, value = cuda.cuDeviceGetAttribute(getattr(cuda.CUdevice_attribute, name), handle)
-        return int(value)
-
-    return DeviceFingerprint(
-        name=properties.name,
-        multiprocessor_count=properties.multi_processor_count,
-        compute_capability=f"{properties.major}.{properties.minor}",
-        total_memory_bytes=properties.total_memory,
-        l2_cache_bytes=properties.L2_cache_size,
-        driver_version=int(driver),
-        sm_clock_khz=attribute("CU_DEVICE_ATTRIBUTE_CLOCK_RATE"),
-        memory_clock_khz=attribute("CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE"),
-    )
+    return default_backend().device_fingerprint(device)
 
 
 @dataclass(frozen=True)
@@ -195,9 +179,9 @@ def machine_model(device=None, *, force: bool = False, repeats: int = 3) -> Mach
         cached = cached_machine_model(device)
         if cached is not None:
             return cached
-    from . import calibration
+    from .bodies.catalog import default_backend
 
-    model = calibration.calibrate(device_fingerprint(device), repeats=repeats)
+    model = default_backend().calibrate(device_fingerprint(device), repeats=repeats)
     save_machine_model(model)
     return model
 

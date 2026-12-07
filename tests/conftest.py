@@ -11,7 +11,7 @@ GPU_TESTS = Path(__file__).resolve().parent / "gpu"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from megabake.platform import HAS_CUDA, HAS_CUTLASS
+from megabake.bodies.cuda.platform import HAS_CUDA, HAS_CUTLASS
 
 
 def pytest_ignore_collect(collection_path: Path, *args, **kwargs) -> bool | None:

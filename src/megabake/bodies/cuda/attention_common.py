@@ -253,6 +253,34 @@ class AttentionProviderBase:
         """Why ``target`` is not served, or None."""
         raise NotImplementedError
 
+    def decode_item_extra_s(self, config: BodyConfig, tree: Any) -> float:
+        """Extra seconds per decode item beyond the device's attention rates."""
+        return 0.0
+
+    def describe_work(self, program: Any, config: BodyConfig, ctx: Any) -> Any:
+        """Decode attention over a KV cache as split rows
+        (``costmodel.attention_work``); other attention as generic work."""
+        from ..catalog import generic_phase_work
+
+        if not (program.family == "attention" and program.absorbed_scatters and program.bounded_reads):
+            return generic_phase_work(program, config, ctx)
+        from ...costmodel import attention_work
+
+        capacity = program.bounded_reads[0].capacity
+        keys = capacity if ctx.kv_valid_length is None else min(ctx.kv_valid_length, capacity)
+        split = decode_row_split(config, ctx.workers, keys)
+        return attention_work(
+            ctx.region_id,
+            ctx.tree,
+            rows=split.rows,
+            chunks=split.chunks,
+            keys=keys,
+            heads=split.heads,
+            head_dim=split.head_dim,
+            row_bytes=ctx.bytes_moved / max(1, split.rows),
+            item_extra_s=self.decode_item_extra_s(config, ctx.tree),
+        )
+
     def emit(
         self,
         program: Any,
@@ -2297,7 +2325,7 @@ def _split_decode_attention_body(
         units //= 2
     unit_threads, unit_workers = threads // units, workers * units
     unit_scratch = scratch_bytes // units // 16 * 16
-    from ...runtime import attention_staged_enabled
+    from .runtime_ops import attention_staged_enabled
 
     def make_variants(stamp_base: int | None) -> list[_DecodeVariant]:
         return [
@@ -2364,7 +2392,7 @@ def _split_decode_attention_body(
     source = f"""import cutlass
 import cutlass.cute as cute
 from megabake.bodies.cuda.warp_mma import a_fragment, accumulator_fragment, b_fragment, cp_async_16, ldmatrix_x4, mma_16816
-from megabake.runtime import poll_at_least, stall_base_from_counters, trap_if
+from megabake.bodies.cuda.runtime_ops import poll_at_least, stall_base_from_counters, trap_if
 
 # Shared memory the enclosing kernel lends for staged rows (none standalone).
 {ATTENTION_STAGING_SYMBOL} = 0

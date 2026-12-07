@@ -7,6 +7,7 @@
 # it there.
 name: NVIDIA H200 MIG 3g.71gb
 family: hopper
+architectures: []  # a calibrated device: loaded by name
 levels:
 - {name: hbm, capacity_bytes: 74893492224, fanout: 1, managed: software}
 - {name: l2, capacity_bytes: 41943040, fanout: 1, managed: hardware}

@@ -25,7 +25,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ....platform import cute, cutlass
+from ..platform import cute, cutlass
 
 try:  # the DSL's loop-carried value protocol and CUTLASS's own work-tile record
     from cutlass.cutlass_dsl import extract_mlir_values, new_from_mlir_values

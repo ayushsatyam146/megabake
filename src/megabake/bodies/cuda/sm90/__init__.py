@@ -4,9 +4,22 @@ from ...interface import Generation
 from ..contraction import UniversalContractionProvider
 from .attention import AttentionBodyProvider
 from .flash_attention import FlashDecodeBodyProvider
-from .gemm import G0RangeBodyProvider, QuackGemmBodyProvider, launch_options
+from .gemm import (
+    G0RangeBodyProvider,
+    HopperLaunchOptions,
+    QuackGemmBodyProvider,
+    launch_options,
+    split_variants,
+)
 from .gemv import GemvBodyProvider
 from . import quack_table  # noqa: F401  (bodies.catalog.table_gemm)
+
+
+def _quack_gemm_enabled() -> bool:
+    from .quack_gemm import quack_gemm_enabled
+
+    return quack_gemm_enabled()
+
 
 GENERATION = Generation(
     architectures=frozenset({"sm90a"}),
@@ -20,4 +33,12 @@ GENERATION = Generation(
         AttentionBodyProvider(),
     ),
     launch_options=launch_options,
+    # The row scale rides quack's multiplicative column-vector epilogue;
+    # G0's per-element epilogue makes it slower than the norm phase.
+    norm_absorption=lambda: _quack_gemm_enabled(),
+    option_variants=lambda options, graph, workers: (
+        split_variants(options, graph, workers)
+        if isinstance(options, HopperLaunchOptions)
+        else ()
+    ),
 )

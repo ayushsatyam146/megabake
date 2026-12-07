@@ -165,7 +165,7 @@ def _sliced_projection_graph():
 
 
 def test_task31_gemm_activation_binds_its_two_dimensional_view():
-    from megabake.compiler import _g0_activation_view
+    from megabake.bodies.cuda.session import _g0_activation_view
 
     graph = _sliced_projection_graph()
     flattened = next(
@@ -180,7 +180,7 @@ def test_task31_gemm_activation_binds_its_two_dimensional_view():
 
 
 def test_task31_alias_views_keep_source_storage_offsets():
-    from megabake.compiler import _alias_storage_offset
+    from megabake.bodies.cuda.session import _alias_storage_offset
 
     graph = _sliced_projection_graph()
     sliced = next(value for value in graph.values.values() if value.storage_offset == 32)

@@ -1,4 +1,5 @@
-"""Calibration microbenchmarks behind ``machine.machine_model`` (X0.1).
+"""CUDA calibration microbenchmarks behind ``machine.machine_model`` (X0.1),
+and the CUDA device's fingerprint.
 
 Every value is the median over ``repeats`` independent measurements; the
 relative spread of each is returned in ``MachineModel.notes`` so callers can
@@ -17,8 +18,9 @@ import torch
 import triton
 import triton.language as tl
 
-from .machine import DeviceFingerprint, MachineModel, _now
-from .runtime import counting_grid_barrier, make_ready, reset_ready
+from ...machine import DeviceFingerprint, MachineModel, _now
+from ...runtime import make_ready, reset_ready
+from .runtime_ops import counting_grid_barrier
 
 # One CTA per SM, as the megakernel runs: request more than half the SM's
 # shared memory so no two calibration CTAs share an SM.
@@ -363,4 +365,29 @@ def calibrate(fingerprint: DeviceFingerprint, *, repeats: int = 3) -> MachineMod
         thread_load_bytes_per_s=thread_load,
         dram_latency_s=dram_latency,
         contention_by_utilization=contention,
+    )
+
+
+def device_fingerprint(device: torch.device | int | None = None) -> DeviceFingerprint:
+    """The current CUDA device's identity: name, SM count, capability,
+    memory, driver and clocks (a calibration cache key)."""
+    index = torch.device("cuda" if device is None else device).index or 0
+    properties = torch.cuda.get_device_properties(index)
+    cuda.cuInit(0)
+    _, handle = cuda.cuDeviceGet(index)
+    _, driver = cuda.cuDriverGetVersion()
+
+    def attribute(name):
+        _, value = cuda.cuDeviceGetAttribute(getattr(cuda.CUdevice_attribute, name), handle)
+        return int(value)
+
+    return DeviceFingerprint(
+        name=properties.name,
+        multiprocessor_count=properties.multi_processor_count,
+        compute_capability=f"{properties.major}.{properties.minor}",
+        total_memory_bytes=properties.total_memory,
+        l2_cache_bytes=properties.L2_cache_size,
+        driver_version=int(driver),
+        sm_clock_khz=attribute("CU_DEVICE_ATTRIBUTE_CLOCK_RATE"),
+        memory_clock_khz=attribute("CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE"),
     )
