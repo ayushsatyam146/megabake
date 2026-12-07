@@ -233,11 +233,13 @@ class NormFoldContract:
     """Whether a contraction folds an adjacent RMSNorm into its epilogue
     (schedule._fold_norms): ``can_produce`` stores the normed output and
     its row statistics, ``can_consume`` scales its accumulator rows by them.
-    Both need at most ``max_rows`` rows."""
+    Both need at most ``max_rows`` rows. The producer stores one row
+    statistic per token for every ``feature_tile`` output features."""
 
     can_produce: bool = False
     can_consume: bool = False
     max_rows: int = 0
+    feature_tile: int = 64
 
 
 @dataclass(frozen=True)

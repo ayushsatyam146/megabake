@@ -579,6 +579,7 @@ def search_plans(
                 dependencies,
                 worker_count=worker_count,
                 fold_small_intervals=selected_policy.table_launch,
+                device=selected_policy.device,
             )
             plan = assign_storage(schedule)
             verify_plan(plan)

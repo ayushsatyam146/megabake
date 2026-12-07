@@ -3,7 +3,6 @@ those of the GPU generation its architecture belongs to."""
 
 from __future__ import annotations
 
-from dataclasses import replace
 from typing import Any
 
 from ..graph import ComputeGraph, Region
@@ -54,6 +53,18 @@ def backend_for_inputs(example_inputs: Any) -> TargetBackend:
     types = {value.device.type for value in example_inputs if isinstance(value, torch.Tensor)}
     return next(
         (backend for backend in BACKENDS if types and types <= backend.device_types),
+        default_backend(),
+    )
+
+
+def backend_for_device(device: Any) -> TargetBackend:
+    """The backend of ``device`` (a ``torch.device``, its string or index);
+    the default backend when none runs on it."""
+    import torch
+
+    device_type = torch.device(device).type
+    return next(
+        (backend for backend in BACKENDS if device_type in backend.device_types),
         default_backend(),
     )
 
@@ -181,15 +192,9 @@ def generic_phase_work(program: Any, config: BodyConfig, ctx: Any, rounds: int |
 def get_candidates(region: Region, target: TargetFacts, policy: SelectionPolicy) -> CandidateSet:
     configurations: list[BodyConfig] = []
     rejections: list[ProviderRejection] = []
-    # A backend-wide policy can have every contraction body accumulate in place.
-    inplace = any(
-        getattr(program, "family", None) == "contraction" for program in region.tensor_programs
-    ) and backend_for_target(target).inplace_residual_accumulation(target)
     for candidate in providers(target):
         result = candidate.get_candidates(region, target, policy)
         for config in result.configurations:
-            if inplace and not config.memory.inplace_output_accumulation:
-                config = replace(config, memory=replace(config.memory, inplace_output_accumulation=True))
             try:
                 validate_body_config(config, target, policy)
             except InvalidBodyConfig as error:

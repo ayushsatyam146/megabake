@@ -17,8 +17,14 @@ import torch
 from torch.utils import _pytree as pytree
 
 from .bodies import SelectionPolicy, TargetFacts
-from .bodies.backend import UnsupportedTarget
-from .bodies.catalog import backend_for_target, default_backend, launch_options
+from .bodies.backend import GraphedCall, UnsupportedTarget
+from .bodies.catalog import (
+    backend_for_architecture,
+    backend_for_device,
+    backend_for_inputs,
+    backend_for_target,
+    launch_options,
+)
 from .cache import PlanCache, make_plan_key
 from .codegen import GeneratedCuTeModule, emit_cute
 from .device import device_tree
@@ -39,7 +45,6 @@ from .plan import (
 from .planner import enumerate_body_selections, with_emitted_staging
 from .regions import form_regions
 from .runtime import (
-    DYNAMIC_ADDRESS_RING,
     EventRuntimeAdmission,
     RuntimeAdmission,
     admit_event_runtime,
@@ -47,7 +52,6 @@ from .runtime import (
     execute_event_plan,
     execute_phase_plan,
     plan_with_tree,
-    recording_graph_launches,
 )
 from .schedule import (
     EventSchedule,
@@ -237,7 +241,7 @@ class _TeacherForcedCheck:
         self.snapshot.reset()
         with torch.no_grad():
             rerun = bound(*self.snapshot.inputs)
-        torch.cuda.synchronize()
+        backend_for_target(plan.target).synchronize()
         # Same code and arithmetic order; only workspace addresses differ.
         if not _outputs_identical(actual, rerun):
             return "outputs change when workspace is not reused"
@@ -719,7 +723,7 @@ def compile_plan(
                 requirement="source graph",
             )
         )
-    device = _common_cuda_device(example_inputs)
+    device = _common_input_device(example_inputs)
     selected_target = plan.target
     if selected_target is None:
         raise CompilerError(
@@ -729,7 +733,7 @@ def compile_plan(
                 requirement="target facts",
             )
         )
-    with torch.cuda.device(device):
+    with backend_for_device(device).device_context(device):
         artifact_dir = Path(output_dir) if output_dir is not None else Path("artifacts/generated")
         input_tensors = _input_tensors(plan.graph, example_inputs)
         event_schedule = (
@@ -784,11 +788,9 @@ def compile_plan(
                 generated,
                 generated.launch.launch_threads,
                 generated.launch.shared_memory_bytes,
+                device,
             )
-            max_workers = (
-                resources.active_blocks_per_sm
-                * torch.cuda.get_device_properties(device).multi_processor_count
-            )
+            max_workers = resources.max_cooperative_workers
             legal_workers = min(current_plan.launch.grid_size, max_workers)
             if legal_workers < 1:
                 raise CompilerError(
@@ -860,7 +862,7 @@ def compile_plan(
                 for name, value in zip(input_order, example_inputs, strict=True)
                 if isinstance(value, torch.nn.Parameter)
             )
-            torch.cuda.synchronize(device)
+            backend.synchronize(device)
             return CompiledKernel(
                 current_plan,
                 generated,
@@ -1026,7 +1028,7 @@ def bind_callable(
         if state is None:
             # Structural: every graph input is bound on every call.
             _validate_data_indices(compiled_kernel.plan, input_tensors)
-        active_stream = torch.cuda.current_stream(next(iter(input_tensors.values())).device)
+        active_stream = backend.current_stream(next(iter(input_tensors.values())).device)
         capturing = backend.is_stream_capturing(active_stream)
         if capturing and not is_capturable_table_launch(compiled_kernel):
             raise CompilerError(
@@ -1103,7 +1105,7 @@ def bind_callable(
             launches = 0
             uploads_before = state.address_table_uploads
 
-            def kernel(ready: torch.Tensor, epoch: int, stream: torch.cuda.Stream) -> None:
+            def kernel(ready: torch.Tensor, epoch: int, stream: Any) -> None:
                 nonlocal launches
                 state.launch(compiled_kernel.compiled, epoch, stream)
                 launches += 1
@@ -1160,63 +1162,6 @@ def bind_callable(
     return forward
 
 
-class GraphedCall:
-    """One MegaBake call captured in a CUDA graph; made by ``graphed``."""
-
-    def __init__(self, function: Callable[..., Any], args: tuple[Any, ...], warmup: int):
-        # The graph retains kernel handles, so their compiled owner must stay alive.
-        self._function = function
-        self._inputs, self._spec = pytree.tree_flatten(args)
-        saved = [leaf.clone() if isinstance(leaf, torch.Tensor) else None for leaf in self._inputs]
-        side = torch.cuda.Stream()
-        side.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(side):
-            for _ in range(warmup):
-                function(*args)
-            # Warm-up calls advance stateful arguments (KV caches); undo them.
-            for leaf, original in zip(self._inputs, saved, strict=True):
-                if original is not None:
-                    leaf.copy_(original)
-        torch.cuda.current_stream().wait_stream(side)
-        torch.cuda.synchronize()
-        del saved
-        self._graph = torch.cuda.CUDAGraph()
-        with recording_graph_launches() as launched:
-            with torch.cuda.graph(self._graph):
-                self.output = function(*args)
-            self._states = tuple(dict.fromkeys(launched))
-        if not self._states:
-            raise CompilerError(
-                CompilerDiagnostic(
-                    "callable-binding",
-                    "the captured call launched no MegaBake kernel",
-                    requirement="a MegaBake-compiled function",
-                )
-            )
-
-    def __call__(self, *args: Any) -> Any:
-        leaves, spec = pytree.tree_flatten(args)
-        if spec != self._spec:
-            raise ValueError("a graphed call takes the argument structure it was captured with")
-        for given, captured in zip(leaves, self._inputs, strict=True):
-            if given is captured:
-                continue
-            if not isinstance(captured, torch.Tensor):
-                if given != captured:
-                    raise ValueError(f"graphed call captured {captured!r}, got {given!r}")
-            elif given.shape != captured.shape or given.dtype != captured.dtype:
-                raise ValueError(
-                    f"graphed call captured a {captured.dtype} {tuple(captured.shape)} tensor, "
-                    f"got {given.dtype} {tuple(given.shape)}"
-                )
-            else:
-                captured.copy_(given)
-        for state in self._states:
-            state.graph_replayed()
-        self._graph.replay()
-        return self.output
-
-
 def graphed(function: Callable[..., Any], *args: Any, warmup: int = 2) -> GraphedCall:
     """Capture one call of a MegaBake-compiled ``function`` in a CUDA graph.
 
@@ -1225,8 +1170,9 @@ def graphed(function: Callable[..., Any], *args: Any, warmup: int = 2) -> Graphe
     that), then replays the graph: no guards, binding or launch work on the
     host. It returns the captured outputs, which the next call overwrites.
     ``warmup`` calls run first; tensor arguments are restored afterwards.
+    The backend of the tensor arguments' device captures it.
     """
-    return GraphedCall(function, args, max(warmup, 2))
+    return backend_for_inputs(pytree.tree_leaves(args)).graphed(function, *args, warmup=warmup)
 
 
 def _post_grad_graph(
@@ -1238,7 +1184,7 @@ def _post_grad_graph(
         semantic = _semantic_diagnostic(graph)
         if semantic is not None:
             raise CompilerError(semantic, safe_for_fallback=True)
-        selected_target = target or _target_facts(_common_cuda_device(prepared.example_inputs))
+        selected_target = target or _target_facts(_common_input_device(prepared.example_inputs))
         return graph, selected_target
     except CompilerError:
         raise
@@ -1333,12 +1279,15 @@ def _make_plan_evaluator(
                             f"teacher-forced verification: {failure}"
                         ),
                     )
-            complete_samples, device_samples = _complete_call_samples(
+            timer = backend_for_target(compiled.plan.target)
+            complete_samples, device_samples = timer.time_call_samples(
                 executable,
                 prepared.example_inputs,
                 budget.timing_samples,
             )
-            verification_samples, _ = _complete_call_samples(executable, prepared.example_inputs, 1)
+            verification_samples, _ = timer.time_call_samples(
+                executable, prepared.example_inputs, 1
+            )
             isolated_samples = _isolated_kernel_samples(
                 compiled,
                 prepared.context,
@@ -1435,65 +1384,13 @@ def _isolated_kernel_samples(
                 requirement="source graph",
             )
         )
-    backend = backend_for_target(compiled_kernel.plan.target)
-    state = backend.create_session(
-        compiled_kernel.plan,
-        compiled_kernel.generated,
-        _input_tensors(graph, graph_inputs),
-        max_active_clusters=compiled_kernel.max_active_clusters,
-        ready=_initial_ready(compiled_kernel, torch.cuda.current_stream().device),
-        work_iterators=compiled_kernel.work_iterators,
+    return backend_for_target(compiled_kernel.plan.target).time_isolated_samples(
+        compiled_kernel,
+        graph_inputs,
+        count,
+        _epoch_stride(compiled_kernel),
+        reset_state,
     )
-    if compiled_kernel.event_schedule is not None:
-        state.ready.zero_()
-    else:
-        state.reset_ready()
-    epoch_stride = _epoch_stride(compiled_kernel)
-    torch_stream = torch.cuda.current_stream()
-    stream = backend.native_stream(torch_stream)
-    table_launch = compiled_kernel.generated.launch.launch_policy == "megabake_cooperative_table"
-    fast_path = hasattr(compiled_kernel.compiled, "generate_execution_args") and hasattr(
-        compiled_kernel.compiled, "run_compiled_program"
-    )
-    epoch = 0
-
-    def prepare() -> tuple[Any, ...]:
-        nonlocal epoch
-        if table_launch:
-            return state.prepare_launch(compiled_kernel.compiled, epoch, torch_stream)
-        arguments = state.arguments(epoch, stream)
-        epoch += epoch_stride
-        if not fast_path:
-            return arguments, arguments, arguments
-        packed = compiled_kernel.compiled.generate_execution_args(*arguments)
-        execution = packed[0] if isinstance(packed, tuple) and len(packed) == 2 else packed
-        return execution, packed, arguments
-
-    def launch(token: tuple[Any, ...]) -> None:
-        if table_launch:
-            state.run_launch(compiled_kernel.compiled, token, torch_stream)
-        elif fast_path:
-            compiled_kernel.compiled.run_compiled_program(token[0])
-        else:
-            compiled_kernel.compiled(*token[0])
-
-    samples: list[float] = []
-    # A stateful launch advances its state, so time one launch per reset.
-    launches_per_sample = 1 if reset_state is not None else min(count, DYNAMIC_ADDRESS_RING)
-    for _ in range(count):
-        if reset_state is not None:
-            reset_state()
-        tokens = [prepare() for _ in range(launches_per_sample)]
-        torch.cuda.synchronize()
-        start = torch.cuda.Event(enable_timing=True)
-        end = torch.cuda.Event(enable_timing=True)
-        start.record()
-        for token in tokens:
-            launch(token)
-        end.record()
-        end.synchronize()
-        samples.append(start.elapsed_time(end) * 1_000 / launches_per_sample)
-    return tuple(samples)
 
 
 def _graph_ordered_inputs(
@@ -1524,25 +1421,6 @@ def _graph_ordered_inputs(
             )
         )
     return tuple(ordered)
-
-
-def _complete_call_samples(
-    function: Callable[..., Any], arguments: Sequence[Any], count: int
-) -> tuple[tuple[float, ...], tuple[float, ...]]:
-    host_samples: list[float] = []
-    device_samples: list[float] = []
-    with torch.no_grad():
-        for _ in range(count):
-            start_event = torch.cuda.Event(enable_timing=True)
-            end_event = torch.cuda.Event(enable_timing=True)
-            start_host = time.perf_counter()
-            start_event.record()
-            function(*arguments)
-            end_event.record()
-            end_event.synchronize()
-            host_samples.append((time.perf_counter() - start_host) * 1_000_000)
-            device_samples.append(start_event.elapsed_time(end_event) * 1_000)
-    return tuple(host_samples), tuple(device_samples)
 
 
 def _output_relative_l2(expected: Any, actual: Any) -> float:
@@ -1596,7 +1474,7 @@ def _reject_invalid_plan(plan: KernelPlan) -> None:
 def _target_facts(device: torch.device) -> TargetFacts:
     """The ``TargetFacts`` of ``device``, probed by its backend."""
     try:
-        return default_backend().probe_target(device)
+        return backend_for_device(device).probe_target(device)
     except UnsupportedTarget as error:
         raise UnsupportedCompiler(str(error)) from error
 
@@ -1604,15 +1482,15 @@ def _target_facts(device: torch.device) -> TargetFacts:
 def target_facts_for(architecture: str, **facts: Any) -> TargetFacts:
     """The ``TargetFacts`` of a named target architecture."""
     try:
-        return default_backend().target_facts_for(architecture, **facts)
+        return backend_for_architecture(architecture).target_facts_for(architecture, **facts)
     except UnsupportedTarget as error:
         raise UnsupportedCompiler(str(error)) from error
 
 
-def _common_cuda_device(example_inputs: Sequence[Any]) -> torch.device:
+def _common_input_device(example_inputs: Sequence[Any]) -> torch.device:
     """The one device every captured tensor input is on."""
     try:
-        return default_backend().input_device(example_inputs)
+        return backend_for_inputs(example_inputs).input_device(example_inputs)
     except UnsupportedTarget as error:
         raise UnsupportedCompiler(str(error)) from error
 
@@ -1638,6 +1516,7 @@ def _input_tensors(
     result = dict(zip(graph.inputs, example_inputs))
     if len(previous) != len(example_inputs):
         previous = (None,) * len(example_inputs)
+    device_types: frozenset[str] | None = None
     for value_id, value, earlier in zip(graph.inputs, example_inputs, previous):
         if value is earlier:
             continue
@@ -1650,13 +1529,17 @@ def _input_tensors(
                     requirement="tensor input",
                 )
             )
-        if value.device.type != "cuda":
+        if device_types is None:
+            # Only calls with new tensors pay for finding the inputs' backend.
+            device_types = backend_for_inputs(example_inputs).device_types
+        if value.device.type not in device_types:
             raise CompilerError(
                 CompilerDiagnostic(
                     "input-binding",
-                    f"graph input {value_id} is not on CUDA",
+                    f"graph input {value_id} is not on a target-backend device "
+                    f"({value.device.type})",
                     (value_id,),
-                    requirement="CUDA input",
+                    requirement="target-device input",
                 )
             )
         _validate_input_metadata(value_id, graph.values[value_id], value)
@@ -1777,11 +1660,11 @@ def _query_resources(
     generated: GeneratedCuTeModule,
     threads: int,
     dynamic_shared_bytes: int,
+    device: Any = None,
 ) -> CompiledResources:
     kernel = backend_for_target(plan.target).query_resources(
-        compiled, threads, dynamic_shared_bytes
+        compiled, threads, dynamic_shared_bytes, device
     )
-    properties = torch.cuda.get_device_properties(torch.cuda.current_device())
     return CompiledResources(
         kernel.kernel_name,
         kernel.registers_per_thread,
@@ -1789,7 +1672,7 @@ def _query_resources(
         kernel.local_memory_bytes,
         dynamic_shared_bytes,
         kernel.active_blocks_per_worker,
-        kernel.active_blocks_per_worker * properties.multi_processor_count,
+        kernel.max_cooperative_workers,
         plan.storage.workspace_bytes,
         plan.storage.peak_live_workspace_bytes,
         generated.launch.body_variant_count,

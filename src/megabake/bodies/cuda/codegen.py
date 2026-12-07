@@ -1410,9 +1410,10 @@ def _emit_table_module(
             raise UnsupportedCodegen(f"phase {producer.index} folds more than one norm")
         semantics = norms[phase.region_id]
         fold_shapes.add((semantics.width, semantics.epsilon))
-        # One slot per token for each 64-feature output tile: a spread
-        # producer's splits take whole tokens (_spread_tokens).
-        count = -(-semantics.width // 64)
+        # One slot per token for each feature tile of the producer's output
+        # (NormFoldContract.feature_tile): a spread producer's splits take
+        # whole tokens (_spread_tokens).
+        count = -(-semantics.width // producer.body.norm_fold.feature_tile)
         rows = producer.body.tiles.cta_shape[0]
         fold_rows[producer.index] = (1, float_elements, count)
         for consumer in consumers:

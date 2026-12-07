@@ -106,7 +106,10 @@ def phase_traffic(
         written += kv_written
         kv += kv_written
 
-    gather = phase.body.name.startswith("generic_gather") or getattr(program, "family", "") == "gather"
+    gather = (
+        getattr(program, "family", "") == "gather"
+        or phase.body.semantic.operation_family == "gather"
+    )
     output_bytes = sum(_value_bytes(plan, value_id) for value_id in outputs)
     for value_id in inputs:
         if value_id in kv_reads:

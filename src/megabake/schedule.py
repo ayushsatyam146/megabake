@@ -6,6 +6,7 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
+from typing import Any
 
 from .bodies.interface import BodyConfig, ParticipantContract, WorkItem
 from .graph import ComputeGraph
@@ -306,7 +307,10 @@ def make_phase_schedule(
     *,
     worker_count: int | None = None,
     fold_small_intervals: bool = False,
+    device: Any = None,
 ) -> PhaseSchedule:
+    """``device`` (a ``device.DeviceTree``) prices the barriers that
+    ``fold_small_intervals`` would save; without one every fold is tried."""
     if not selection.report.complete:
         raise InvalidSchedule("cannot schedule a plan with unsupported regions")
     if not isinstance(dependencies, DependencyPlan):
@@ -329,7 +333,7 @@ def make_phase_schedule(
     recompute: frozenset[str] = frozenset()
     if fold_small_intervals:
         order, barrier_after, recompute = _fold_small_intervals(
-            order, barrier_after, selection, selected_by_region
+            order, barrier_after, selection, selected_by_region, worker_count, device
         )
     # Plans list bodies in phase order.
     selection = replace(
@@ -1691,6 +1695,8 @@ def _fold_small_intervals(
     barrier_after: tuple[bool, ...],
     selection: BodySelectionPlan,
     selected_by_region: Mapping[str, SelectedBody],
+    worker_count: int | None = None,
+    device: Any = None,
 ) -> tuple[tuple[str, ...], tuple[bool, ...], frozenset[str]]:
     """Fold runs of barrier intervals that hold only small map and reduction
     bodies into the next interval, as recompute phases.
@@ -1702,8 +1708,11 @@ def _fold_small_intervals(
     cost one CTA's latency instead (Mirage fuses the same operators into its
     linear and attention tasks). Every CTA writes the same values, and reads
     only what it has written itself. A run does not fold if the receiving
-    interval writes storage the run reads or writes.
+    interval writes storage the run reads or writes. A device whose
+    barriers (and interval skew) cost nothing gains nothing from a fold.
     """
+    if device is not None and (device.barrier_s(worker_count) + device.sync.interval_skew_s) <= 0.0:
+        return order, barrier_after, frozenset()
     graph = selection.graph
     threads = max(
         (selected.participants.participating_threads for selected in selection.selections),

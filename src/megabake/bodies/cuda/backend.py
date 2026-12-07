@@ -7,7 +7,8 @@ from __future__ import annotations
 
 import contextlib
 import os
-from collections.abc import Mapping, Sequence
+import time
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -126,14 +127,6 @@ class CudaTargetBackend:
 
         return supports_norm_absorption(target)
 
-    def inplace_residual_accumulation(self, target: TargetFacts | None = None) -> bool:
-        """Whether every contraction body accumulates a pure residual add into
-        the residual's storage (``MEGABAKE_ADD_RESIDUAL``, on with
-        ``MEGABAKE_QUACK_GEMM``)."""
-        from .sm90.gemm import add_residual_enabled
-
-        return add_residual_enabled()
-
     def cache_key_data(self, target: TargetFacts | None = None) -> Mapping[str, Any]:
         """Generation-time knobs of the CUDA bodies and codegen, and the
         CUTLASS version, that change a kernel beyond its plan."""
@@ -251,7 +244,9 @@ class CudaTargetBackend:
         ):
             return cute.compile(module.launch, *session.compile_arguments)
 
-    def query_resources(self, compiled: Any, threads: int, dynamic_shared_bytes: int) -> KernelResources:
+    def query_resources(
+        self, compiled: Any, threads: int, dynamic_shared_bytes: int, device: Any = None
+    ) -> KernelResources:
         from .platform import cuda
 
         kernel_names = tuple(compiled.kernel_info)
@@ -318,6 +313,10 @@ class CudaTargetBackend:
             static_shared_memory_bytes=values["static_shared"],
             local_memory_bytes=values["local"],
             active_blocks_per_worker=int(active_blocks),
+            max_cooperative_workers=int(active_blocks)
+            * torch.cuda.get_device_properties(
+                torch.cuda.current_device() if device is None else device
+            ).multi_processor_count,
             code_bytes=_compiled_code_bytes(compiled),
         )
 
@@ -354,6 +353,131 @@ class CudaTargetBackend:
         from .platform import cuda
 
         return cuda.CUstream(stream.cuda_stream)
+
+    def device_context(self, device: Any) -> Any:
+        return torch.cuda.device(device)
+
+    def current_stream(self, device: Any = None) -> torch.cuda.Stream:
+        return torch.cuda.current_stream(device)
+
+    def stream_context(self, stream: Any) -> Any:
+        return torch.cuda.stream(stream)
+
+    def synchronize(self, device_or_stream: Any = None) -> None:
+        if hasattr(device_or_stream, "synchronize"):  # a stream
+            device_or_stream.synchronize()
+        else:
+            torch.cuda.synchronize(device_or_stream)
+
+    def time_call_samples(
+        self, function: Callable[..., Any], arguments: Sequence[Any], count: int
+    ) -> tuple[tuple[float, ...], tuple[float, ...]]:
+        host_samples: list[float] = []
+        device_samples: list[float] = []
+        with torch.no_grad():
+            for _ in range(count):
+                start_event = torch.cuda.Event(enable_timing=True)
+                end_event = torch.cuda.Event(enable_timing=True)
+                start_host = time.perf_counter()
+                start_event.record()
+                function(*arguments)
+                end_event.record()
+                end_event.synchronize()
+                host_samples.append((time.perf_counter() - start_host) * 1_000_000)
+                device_samples.append(start_event.elapsed_time(end_event) * 1_000)
+        return tuple(host_samples), tuple(device_samples)
+
+    def time_isolated_samples(
+        self,
+        compiled_kernel: Any,
+        graph_inputs: Sequence[Any],
+        count: int,
+        epoch_stride: int,
+        reset_state: Callable[[], None] | None,
+    ) -> tuple[float, ...]:
+        from ...compiler import _initial_ready, _input_tensors
+        from ...runtime import DYNAMIC_ADDRESS_RING
+
+        state = self.create_session(
+            compiled_kernel.plan,
+            compiled_kernel.generated,
+            _input_tensors(compiled_kernel.plan.graph, graph_inputs),
+            max_active_clusters=compiled_kernel.max_active_clusters,
+            ready=_initial_ready(compiled_kernel, torch.cuda.current_stream().device),
+            work_iterators=compiled_kernel.work_iterators,
+        )
+        if compiled_kernel.event_schedule is not None:
+            state.ready.zero_()
+        else:
+            state.reset_ready()
+        torch_stream = torch.cuda.current_stream()
+        stream = self.native_stream(torch_stream)
+        compiled = compiled_kernel.compiled
+        table_launch = compiled_kernel.generated.launch.launch_policy == "megabake_cooperative_table"
+        fast_path = hasattr(compiled, "generate_execution_args") and hasattr(
+            compiled, "run_compiled_program"
+        )
+        epoch = 0
+
+        def prepare() -> tuple[Any, ...]:
+            nonlocal epoch
+            if table_launch:
+                return state.prepare_launch(compiled, epoch, torch_stream)
+            arguments = state.arguments(epoch, stream)
+            epoch += epoch_stride
+            if not fast_path:
+                return arguments, arguments, arguments
+            packed = compiled.generate_execution_args(*arguments)
+            execution = packed[0] if isinstance(packed, tuple) and len(packed) == 2 else packed
+            return execution, packed, arguments
+
+        def launch(token: tuple[Any, ...]) -> None:
+            if table_launch:
+                state.run_launch(compiled, token, torch_stream)
+            elif fast_path:
+                compiled.run_compiled_program(token[0])
+            else:
+                compiled(*token[0])
+
+        samples: list[float] = []
+        # A stateful launch advances its state, so time one launch per reset.
+        launches_per_sample = 1 if reset_state is not None else min(count, DYNAMIC_ADDRESS_RING)
+        for _ in range(count):
+            if reset_state is not None:
+                reset_state()
+            tokens = [prepare() for _ in range(launches_per_sample)]
+            torch.cuda.synchronize()
+            start = torch.cuda.Event(enable_timing=True)
+            end = torch.cuda.Event(enable_timing=True)
+            start.record()
+            for token in tokens:
+                launch(token)
+            end.record()
+            end.synchronize()
+            samples.append(start.elapsed_time(end) * 1_000 / launches_per_sample)
+        return tuple(samples)
+
+    # -- device graphs ----------------------------------------------------------
+
+    def wrap_cudagraphs(
+        self,
+        forward: Callable[..., Any],
+        inner_compiled: Callable[..., Any],
+        dynamo_graph: Any,
+        original_context: Any,
+        original_inputs: Sequence[Any],
+        compiled_kernel: Any,
+    ) -> Callable[..., Any]:
+        from .cudagraphs import wrap_cudagraph_trees
+
+        return wrap_cudagraph_trees(
+            forward, inner_compiled, dynamo_graph, original_context, original_inputs, compiled_kernel
+        )
+
+    def graphed(self, function: Callable[..., Any], *args: Any, warmup: int = 2) -> Any:
+        from .cudagraphs import GraphedCall
+
+        return GraphedCall(function, args, max(warmup, 2))
 
     # -- calibration ------------------------------------------------------------
 

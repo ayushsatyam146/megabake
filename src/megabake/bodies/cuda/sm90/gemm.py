@@ -625,6 +625,7 @@ class QuackGemmBodyProvider:
         name = "quack_" + suffix
         from .quack_table import split_k as quack_split_k
 
+        quack_splits = quack_split_k(SimpleNamespace(name=name))
         return CandidateSet(
             (
                 replace(
@@ -639,12 +640,16 @@ class QuackGemmBodyProvider:
                     # Every quack variant reuses one shared-memory buffer.
                     scratch=replace(config.scratch, pool_mode="max"),
                     # A residual-aliased output: quack's TMA reduce-add
-                    # (add_to_output) writes D into the residual's bytes.
-                    memory=MemoryContract(inplace_output_accumulation=residual),
+                    # (add_to_output) writes D into the residual's bytes. A
+                    # split writes partials through the same workspace, so
+                    # only an unsplit GEMM accumulates in place.
+                    memory=MemoryContract(
+                        inplace_output_accumulation=residual and quack_splits == 1
+                    ),
                     tiles=replace(
                         config.tiles,
                         work_partition="persistent range of output tiles",
-                        reduction_splits=quack_split_k(SimpleNamespace(name=name)),
+                        reduction_splits=quack_splits,
                     ),
                     evidence=replace(
                         config.evidence,
@@ -1315,11 +1320,13 @@ def _g0_config(
         ),
         staging=g0_staging_contract(swap_ab, tile, splits),
         norm_fold=g0_norm_fold_contract(swap_ab, tile, paired),
-        # In quack launches (MEGABAKE_ADD_RESIDUAL) a pure residual add
-        # shares the residual's storage; G0's epilogue reads each residual
-        # element before it stores the same element.
+        # In quack launches (MEGABAKE_ADD_RESIDUAL) an unsplit swapAB GEMM's
+        # pure residual add shares the residual's storage; G0's epilogue
+        # reads each residual element before it stores the same element.
         memory=MemoryContract(
-            inplace_output_accumulation=add_residual_enabled()
+            inplace_output_accumulation=swap_ab
+            and splits == 1
+            and add_residual_enabled()
             and residual_add_input(program) is not None
         ),
         participants=ParticipantContract(

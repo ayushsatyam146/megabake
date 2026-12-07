@@ -31,6 +31,7 @@ def _device_details(device_index: int) -> dict:
         root / "bodies/catalog.py",
         Path(__file__).with_name("attention.py"),
         root / "bodies/cuda/attention_common.py",
+        root / "bodies/cuda/codegen.py",
         *(
             root / name
             for name in (

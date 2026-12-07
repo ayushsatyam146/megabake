@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 import textwrap
 from collections.abc import Mapping, Sequence
@@ -34,6 +35,7 @@ from ..interface import (
     CandidateSet,
     CompletionContract,
     LayoutContract,
+    MemoryContract,
     ParticipantContract,
     PipelineContract,
     ProviderRejection,
@@ -2301,6 +2303,14 @@ def generic_config(region: Region, program: Any) -> BodyConfig:
         # (schedule._fold_small_intervals decides which families and sizes).
         recompute=RecomputeContract(
             allow_worker_recompute=True, elements_per_thread=MAP_ELEMENTS_PER_THREAD
+        ),
+        # With MEGABAKE_ADD_RESIDUAL=1 a contraction's pure residual add
+        # shares the residual's storage: each thread reads its output
+        # element's residual before it stores the same element.
+        memory=MemoryContract(
+            inplace_output_accumulation=(
+                is_contraction and os.environ.get("MEGABAKE_ADD_RESIDUAL") == "1"
+            )
         ),
     )
 

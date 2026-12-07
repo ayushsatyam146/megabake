@@ -28,6 +28,7 @@ import os
 from pathlib import Path
 import statistics
 import time
+from typing import Any
 
 import torch
 
@@ -58,12 +59,17 @@ class DeviceFingerprint:
         return hashlib.sha256(text.encode()).hexdigest()[:16]
 
 
-def device_fingerprint(device: torch.device | int | None = None) -> DeviceFingerprint:
-    """The identity of the current device, from its backend (the
-    calibration cache key)."""
-    from .bodies.catalog import default_backend
+def _backend(device: torch.device | int | str | None) -> Any:
+    """The target backend of ``device``; the default one for the current device."""
+    from .bodies.catalog import backend_for_device, default_backend
 
-    return default_backend().device_fingerprint(device)
+    return default_backend() if device is None else backend_for_device(device)
+
+
+def device_fingerprint(device: torch.device | int | None = None) -> DeviceFingerprint:
+    """The identity of ``device`` (default: the current device), from its
+    backend (the calibration cache key)."""
+    return _backend(device).device_fingerprint(device)
 
 
 @dataclass(frozen=True)
@@ -179,9 +185,7 @@ def machine_model(device=None, *, force: bool = False, repeats: int = 3) -> Mach
         cached = cached_machine_model(device)
         if cached is not None:
             return cached
-    from .bodies.catalog import default_backend
-
-    model = default_backend().calibrate(device_fingerprint(device), repeats=repeats)
+    model = _backend(device).calibrate(device_fingerprint(device), repeats=repeats)
     save_machine_model(model)
     return model
 

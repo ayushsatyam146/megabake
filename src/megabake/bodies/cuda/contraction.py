@@ -38,6 +38,7 @@ from ..interface import (
     BodyConfig,
     CandidateSet,
     CompletionContract,
+    MemoryContract,
     ParticipantContract,
     PipelineContract,
     ProviderRejection,
@@ -895,6 +896,12 @@ def warp_row_config(
             publish_block_elements=columns_per_tile,
             supports_counted_wait=counted_gemv_enabled(),
             wait_mechanism="self",
+        ),
+        # With MEGABAKE_ADD_RESIDUAL=1 a pure residual add shares the
+        # residual's storage: each lane reads its output column's residual
+        # before it stores the same element.
+        memory=MemoryContract(
+            inplace_output_accumulation=os.environ.get("MEGABAKE_ADD_RESIDUAL") == "1"
         ),
     )
 

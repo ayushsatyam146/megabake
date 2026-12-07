@@ -533,104 +533,6 @@ def _infer_graph_mode(
     return "prefill"
 
 
-def _wrap_cudagraph_trees(
-    forward: Callable[..., Any],
-    inner_compiled: Callable[..., Any],
-    dynamo_graph: Any,
-    original_context: CaptureContext,
-    original_inputs: Sequence[Any],
-    compiled_kernel: Any,
-) -> Callable[..., Any]:
-    """Wrap a MegaBake callable in PyTorch's ``cudagraphify_impl``
-    (``cudagraph_trees``), matching Inductor's CUDA-graph replay path.
-
-    ``forward`` is the outer callable (``WithHoistedParameters`` when parameter
-    hoisting is active) and takes every placeholder of the Dynamo graph,
-    parameters included, so its arguments line up with ``original_inputs``.
-    Parameters and in-place state (KV caches) are static inputs: their
-    addresses are baked into the captured table launch. ``forward`` is
-    returned unchanged when the plan has no capturable table launch.
-    """
-    from .compiler import is_capturable_table_launch
-    from .cudagraphs import cudagraph_tree_runner
-
-    if not is_capturable_table_launch(compiled_kernel):
-        return forward
-    from torch._inductor.utils import BoxedBool
-
-    input_count = len(original_context.input_order)
-    parameter_positions = {
-        index
-        for index, name in enumerate(original_context.input_order)
-        if name in original_context.parameter_names
-    }
-    bindings = compiled_kernel.plan.storage.bindings
-    state_value_ids = {binding.value_id for binding in bindings if binding.kind == "state"}
-    plan_graph = compiled_kernel.plan.graph
-    graph_inputs = plan_graph.inputs if plan_graph is not None else ()
-    # Hoisting only appends derived inputs, so the leading graph inputs are the
-    # Dynamo placeholders in order.
-    state_positions = {
-        index
-        for index, value_id in enumerate(graph_inputs[:input_count])
-        if value_id in state_value_ids
-    }
-    placeholders = [node for node in dynamo_graph.graph.nodes if node.op == "placeholder"]
-    if len(placeholders) != input_count or len(original_inputs) != input_count:
-        return forward
-
-    def boxed_forward(inputs: list[Any]) -> Any:
-        # cudagraph_trees calls this only to run the model (warm-up, recording
-        # or an eager fallback), never to replay.
-        args = tuple(inputs)
-        inputs.clear()
-        outputs = forward(*args)
-        # The arguments and outputs live in cudagraph_trees' private pool, which
-        # it checks for untracked live tensors right after this returns.
-        inner_compiled.megabake_release_call_tensors()
-        return outputs
-
-    cg_runner = cudagraph_tree_runner(
-        boxed_forward,
-        original_inputs,
-        dynamo_graph,
-        static_input_idxs=parameter_positions | state_positions,
-        mutated_input_idxs=state_positions,
-    )
-    do_cudagraphs = BoxedBool(True)
-
-    def wrapped(*args: Any) -> Any:
-        if not do_cudagraphs or len(args) != input_count:
-            return forward(*args)
-        state = getattr(inner_compiled, "megabake_runtime_state", None)
-        if state is None:
-            # cudagraph_trees routes every allocation of its eager warm-up to its
-            # private pool and rejects any that is not an output, so the
-            # persistent runtime state is allocated here, before the first call.
-            forward.megabake_prepare_runtime(*args)
-            state = inner_compiled.megabake_runtime_state
-        # Keeps the host call counter in step with the device's (end_external_call).
-        calls_before = state.begin_external_call()
-        outputs = cg_runner(list(args))
-        state.end_external_call(calls_before)
-        return outputs
-
-    wrapped.megabake_cudagraphs = True
-    wrapped.megabake_disable_cudagraphs = do_cudagraphs
-    wrapped.megabake_eager_callable = forward
-    for attr in (
-        "megabake_compiled",
-        "megabake_trace",
-        "megabake_context",
-        "megabake_compile_us",
-        "megabake_cache_hit",
-        "megabake_hoisted",
-    ):
-        if hasattr(forward, attr):
-            setattr(wrapped, attr, getattr(forward, attr))
-    return wrapped
-
-
 def _prepare_fx_graph(
     graph: Any,
     example_inputs: Sequence[Any],
@@ -831,11 +733,20 @@ def make_backend(**options: Any) -> Callable[..., Any]:
             options_override={**merged_options, "mode": inferred_mode},
         )
         original_context = prepared.context
-        from .bodies.catalog import supports_norm_absorption
+        from .bodies.catalog import backend_for_inputs, supports_norm_absorption
         from .prepare import absorb_rms_norms
 
+        # The target the inputs' device compiles for decides whether its GEMM
+        # bodies absorb norms; any target's when it cannot be probed.
+        target = None
+        if _can_auto_compile(example_inputs):
+            try:
+                input_backend = backend_for_inputs(example_inputs)
+                target = input_backend.probe_target(input_backend.input_device(example_inputs))
+            except Exception:  # noqa: BLE001  # absorption falls back to any target's support
+                target = None
         prepared, _absorbed_norms = absorb_rms_norms(
-            prepared, backend_supported=supports_norm_absorption()
+            prepared, backend_supported=supports_norm_absorption(target)
         )
         hoisted = None
         if parameter_names:
@@ -897,7 +808,7 @@ def make_backend(**options: Any) -> Callable[..., Any]:
             merged_options["cudagraphs"] or os.environ.get("MEGABAKE_CUDAGRAPHS") == "1"
         )
         if compiled is not None and use_cudagraphs:
-            forward = _wrap_cudagraph_trees(
+            forward = backend_for_inputs(original_inputs).wrap_cudagraphs(
                 forward,
                 compiled,
                 graph,

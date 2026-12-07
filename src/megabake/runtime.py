@@ -4,7 +4,7 @@ import contextlib
 import os
 from collections.abc import Iterator
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 
 import torch
 
@@ -267,7 +267,7 @@ class PhaseKernel(Protocol):
         self,
         ready: torch.Tensor,
         epoch: int,
-        stream: torch.cuda.Stream,
+        stream: Any,
     ) -> None: ...
 
 
@@ -276,7 +276,7 @@ class EventKernel(Protocol):
         self,
         events: torch.Tensor,
         epoch: int,
-        stream: torch.cuda.Stream,
+        stream: Any,
     ) -> None: ...
 
 
@@ -331,7 +331,7 @@ def admit_runtime(plan: KernelPlan) -> RuntimeAdmission:
 def execute_phase_plan(
     plan: KernelPlan,
     kernel: PhaseKernel,
-    stream: torch.cuda.Stream | None = None,
+    stream: Any = None,
     *,
     admission: RuntimeAdmission | None = None,
     ready: torch.Tensor | None = None,
@@ -343,21 +343,22 @@ def execute_phase_plan(
     returns once the launch is enqueued; its results are stream-ordered.
     ``capturable`` declares that ``kernel`` takes its epochs from the device,
     so a CUDA graph may capture it."""
-    active_stream = stream or torch.cuda.current_stream()
+    backend = _backend(plan.target)
+    active_stream = stream or backend.current_stream()
     device = active_stream.device
     selected_admission = admission
     if selected_admission is None:
-        with torch.cuda.device(device):
+        with backend.device_context(device):
             selected_admission = admit_runtime(plan)
 
-    if not capturable and _stream_is_capturing(plan.target, active_stream):
+    if not capturable and backend.is_stream_capturing(active_stream):
         raise InvalidRuntime("CUDA Graph capture is not supported for phase plans")
-    with torch.cuda.stream(active_stream):
+    with backend.stream_context(active_stream):
         selected_ready = ready if ready is not None else make_ready(plan.launch.grid_size, device)
         selected_epoch = 0 if epoch is None else epoch
         kernel(selected_ready, selected_epoch, active_stream)
         if synchronize:
-            active_stream.synchronize()
+            backend.synchronize(active_stream)
 
     return RuntimeInvocation(selected_epoch, selected_admission.barrier_count)
 
@@ -383,7 +384,7 @@ def admit_event_runtime(schedule: EventSchedule) -> EventRuntimeAdmission:
 def execute_event_plan(
     schedule: EventSchedule,
     kernel: EventKernel,
-    stream: torch.cuda.Stream | None = None,
+    stream: Any = None,
     *,
     admission: EventRuntimeAdmission | None = None,
     events: torch.Tensor | None = None,
@@ -391,16 +392,18 @@ def execute_event_plan(
     validate_counters: bool = True,
     synchronize: bool = True,
 ) -> EventRuntimeInvocation:
-    active_stream = stream or torch.cuda.current_stream()
+    # An event schedule names no target: it runs on the default device's backend.
+    backend = _backend(None)
+    active_stream = stream or backend.current_stream()
     device = active_stream.device
     selected_admission = admission
     if selected_admission is None:
-        with torch.cuda.device(device):
+        with backend.device_context(device):
             selected_admission = admit_event_runtime(schedule)
 
-    if _stream_is_capturing(None, active_stream):
+    if backend.is_stream_capturing(active_stream):
         raise InvalidRuntime("CUDA Graph capture is not supported for event plans")
-    with torch.cuda.stream(active_stream):
+    with backend.stream_context(active_stream):
         selected_events = (
             events
             if events is not None
@@ -429,7 +432,7 @@ def execute_event_plan(
                         )
         kernel(selected_events, selected_epoch, active_stream)
         if synchronize:
-            active_stream.synchronize()
+            backend.synchronize(active_stream)
 
     return EventRuntimeInvocation(
         selected_epoch,
@@ -437,7 +440,9 @@ def execute_event_plan(
     )
 
 
-def _stream_is_capturing(target, stream) -> bool:
+def _backend(target) -> Any:
+    """The target backend that runs ``target``'s plans (the default backend's
+    when ``target`` is None)."""
     from .bodies.catalog import backend_for_target
 
-    return backend_for_target(target).is_stream_capturing(stream)
+    return backend_for_target(target)
