@@ -67,7 +67,7 @@ def wait_epoch(counters: cute.Tensor, cid: Int32, target: Int32, thread: Int32):
             if val >= target:
                 done = Int32(1)
             else:
-                nanosleep(128)
+                nanosleep(32)
     cute.arch.sync_threads()
 
 

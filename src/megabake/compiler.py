@@ -109,25 +109,35 @@ def compile_post_grad(
     input_ids = tuple(graph.inputs)
     output_ids = tuple(graph.outputs)
 
-    # Precompute output specs for allocation on each call.
+    # Precompute output specs and fast-path positional indices for zero-overhead dispatch.
     output_specs = []
     for vid in output_ids:
         val = graph.values[vid]
         dtype = getattr(torch, val.dtype.removeprefix("torch."), torch.bfloat16)
         output_specs.append((vid, tuple(int(d) for d in val.shape), dtype))
 
+    # Double-buffered static output tensors avoid allocating 8 MB+ logits every call
+    # while staying safe when callers hold the previous call's output tensor.
+    static_out_ring = [
+        tuple(torch.empty(shape, dtype=dtype, device=device) for _, shape, dtype in output_specs)
+        for _ in range(2)
+    ]
+    call_idx = [0]
+    has_fast_run = hasattr(session, "run_fast")
+
     def forward(*args: Any) -> Any:
-        input_map = {
-            vid: arg for vid, arg in zip(input_ids, args, strict=False) if isinstance(arg, torch.Tensor)
-        }
-        out_map = {
-            vid: torch.empty(shape, dtype=dtype, device=device)
-            for vid, shape, dtype in output_specs
-        }
-        session.run(input_map, out_map)
+        out_tuple = static_out_ring[call_idx[0] & 1]
+        call_idx[0] += 1
+        if has_fast_run:
+            session.run_fast(args, out_tuple)
+        else:
+            input_map = {
+                vid: arg for vid, arg in zip(input_ids, args, strict=False) if isinstance(arg, torch.Tensor)
+            }
+            out_map = {vid: t for (vid, _, _), t in zip(output_specs, out_tuple, strict=True)}
+            session.run(input_map, out_map)
         traces.append(CallableTrace(len(traces), 0.0))
-        results = tuple(out_map[vid] for vid in output_ids)
-        return results
+        return out_tuple
 
     forward.megabake_compiled = compiled_record
     forward.megabake_compile_us = compile_us
