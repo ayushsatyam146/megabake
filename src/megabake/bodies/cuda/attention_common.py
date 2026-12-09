@@ -3385,7 +3385,7 @@ def _decode_variant(
         "                    if final == cutlass.Int32(1):\n"
         f"                        for g in cutlass.range_constexpr({groups}):\n"
         "                            cute.arch.red(\n"
-        f"                                counters.iterator + publish_base + b * {query_heads} + head_base + g,\n"
+        f"                                counters.iterator + publish_base + head_base + g,\n"
         "                                cutlass.Int32(1),\n"
         '                                op="add",\n'
         '                                dtype="s32",\n'
