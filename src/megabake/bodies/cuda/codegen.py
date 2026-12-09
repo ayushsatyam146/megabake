@@ -848,28 +848,69 @@ def _emit_table_module(
     gemm_wait_modes: dict[int, int] = {}
     gemv_wait_bases: dict[int, int] = {}
     gemv_wait_modes: dict[int, int] = {}
+    qkv_wait_bases: dict[int, tuple[int, int, int]] = {}
     wait_blocks: dict[int, int] = {}
     wait_counters = 0
     phase_of_region = {phase.region_id: phase for phase in plan.phases}
+
+    def _alloc_producer(producer_region_id: str, rows_per_counter: int = 1) -> int:
+        nonlocal wait_counters
+        producer = selected[producer_region_id]
+        producer_index = phase_of_region[producer_region_id].index
+        block = counter_block(producer)
+        column_tiles = producer.program.family in ("contraction", "reduction") and block > 0
+        if column_tiles:
+            if producer_index in publish_bases:
+                return publish_bases[producer_index]
+            offset = STALL_COUNTER_SLOTS + wait_counters
+            publish_bases[producer_index] = offset
+            wait_counters += -(-producer.program.store.shape[-1] // block)
+            return offset
+        if counted_attention_producer(producer):
+            if producer_index in head_publish_bases:
+                return head_publish_bases[producer_index]
+            offset = STALL_COUNTER_SLOTS + wait_counters
+            head_publish_bases[producer_index] = offset
+            wait_counters += -(-math.prod(producer.program.store.shape) // (rows_per_counter * block))
+            return offset
+        raise UnsupportedCodegen(f"producer {producer_region_id} cannot publish counted tiles")
+
     for phase in plan.phases:
         if not phase.counted:
             continue
         sync = phase.body.sync
+        if sync.wait_mechanism == "qkv" and sync.supports_counted_wait:
+            if len(phase.counted) == 3:
+                qkv_wait_bases[phase.index] = tuple(_alloc_producer(reg) for reg in phase.counted)
+                continue
+            if len(phase.counted) == 1:
+                from ...schedule import derive_dependencies, qkv_producers_and_offsets
+
+                dep_plan = derive_dependencies(plan.selection)
+                resolved = qkv_producers_and_offsets(
+                    phase,
+                    dep_plan,
+                    selected,
+                    plan.selection.graph if plan.selection is not None else None,
+                )
+                if resolved is None:
+                    raise UnsupportedCodegen(f"phase {phase.index} cannot resolve QKV offsets")
+                base = _alloc_producer(phase.counted[0])
+                q_off, k_off, v_off = resolved[1]
+                qkv_wait_bases[phase.index] = (base + q_off, base + k_off, base + v_off)
+                continue
         if not sync.supports_counted_wait or len(phase.counted) != 1:
             raise UnsupportedCodegen(f"phase {phase.index} cannot count on its producers")
         producer = selected[phase.counted[0]]
-        producer_index = phase_of_region[phase.counted[0]].index
-        offset = STALL_COUNTER_SLOTS + wait_counters
         block = counter_block(producer)
-        column_tiles = producer.program.family in ("contraction", "reduction") and block > 0
-        if column_tiles:
-            publish_bases[producer_index] = offset
-        elif counted_attention_producer(producer):
-            head_publish_bases[producer_index] = offset
-        else:
-            raise UnsupportedCodegen(f"phase {phase.index} counts on an unsupported producer")
         consumer_program = selected[phase.region_id].program
         consumer_rows = consumer_program.store.shape[0]
+        rows_per_counter = (
+            consumer_rows
+            if producer.program.family == "attention" and sync.wait_mechanism == "table"
+            else 1
+        )
+        offset = _alloc_producer(phase.counted[0], rows_per_counter)
         if sync.wait_mechanism in ("ring", "table"):
             if sync.required_wait_block and block != sync.required_wait_block:
                 raise UnsupportedCodegen(
@@ -897,18 +938,6 @@ def _emit_table_module(
                 if consumer_program.family == "reduction"
                 else block
             )
-        # A GEMM producer counts per output column tile (its token tile holds
-        # every row, schedule._counted_source); batched attention with a table
-        # consumer counts per head (target = consumer_rows); GEMV attention per row and head.
-        wait_counters += (
-            -(-producer.program.store.shape[-1] // block)
-            if column_tiles
-            else (
-                -(-math.prod(producer.program.store.shape) // (consumer_rows * block))
-                if sync.wait_mechanism == "table"
-                else -(-math.prod(producer.program.store.shape) // block)
-            )
-        )
 
     # Recomputed norms that their warp-row readers compute while staging
     # their activation (_warp_row_norm_folds): no phase of their own.
@@ -1196,6 +1225,8 @@ def _emit_table_module(
             counting["publish_tile"] = True
         if phase.index in head_publish_bases:
             counting["publish_heads"] = True
+        if qkv_wait_bases and phase.body.provider == "flash_decode":
+            counting["wait_qkv"] = True
         if phase.body.provider == "flash_decode":
             counting["tree"] = getattr(getattr(plan, "mapping", None), "tree", None)
         if phase.index in norm_folds:
@@ -1389,6 +1420,13 @@ def _emit_table_module(
                                 + _FLASH_DESC_COLUMN
                                 + "])"
                                 if call_index == 0 and flash_index is not None
+                                else ""
+                            )
+                            + (
+                                f", phase_table[phase, {_QKV_WAIT_COLUMN}], "
+                                f"phase_table[phase, {_QKV_WAIT_COLUMN} + 1], "
+                                f"phase_table[phase, {_QKV_WAIT_COLUMN} + 2]"
+                                if call_index == 0 and flash_index is not None and qkv_wait_bases
                                 else ""
                             )
                             + "),"
@@ -2003,6 +2041,7 @@ def _emit_table_module(
     stride_column = gemm_prefetch_column + 4
     flash_desc_column = stride_column + 1
     flash_meta_column = stride_column + 2
+    qkv_wait_column = flash_meta_column + 1 if flash_rows else stride_column + 1
     stride_columns: dict[int, int] = {}
     if os.environ.get(
         "MEGABAKE_STRIDED_PHASES",
@@ -2071,6 +2110,7 @@ def _emit_table_module(
             if flash_rows
             else ()
         )
+        + (qkv_wait_bases.get(plan.phases[index].index, (-1, -1, -1)) if qkv_wait_bases else ())
         for index, row in enumerate(phase_rows)
     )
     # Resolved slot addresses: the slot behind each phase's tensor column
@@ -2173,7 +2213,9 @@ def _emit_table_module(
         _SPLIT_WAIT_COLUMN, str(split_wait_column)
     ).replace(_FOLD_COLUMN, str(fold_column)).replace(
         _QUACK_PREFETCH_COLUMN, str(gemm_prefetch_column)
-    ).replace(_FLASH_DESC_COLUMN, str(flash_desc_column))
+    ).replace(_FLASH_DESC_COLUMN, str(flash_desc_column)).replace(
+        _QKV_WAIT_COLUMN, str(qkv_wait_column)
+    )
     # Per-call boundary addresses arrive through a host-mapped ring of
     # buffers whose base never changes; the call counter selects this call's
     # entry, whose first word repeats the counter. The first CTA checks it and
@@ -2556,6 +2598,7 @@ from megabake.bodies.cuda.runtime_ops import (
     counting_grid_wait,
     bits_to_f32,
     f32_to_bits,
+    nanosleep,
     poll_at_least,
     prefetch_l1,
     publish_stall_base,
@@ -2786,6 +2829,7 @@ _QUACK_PREFETCH_COLUMN = "__QUACK_PREFETCH_COLUMN__"
 _SPLIT_WAIT_COLUMN = "__SPLIT_WAIT_COLUMN__"
 _FOLD_COLUMN = "__FOLD_COLUMN__"
 _FLASH_DESC_COLUMN = "__FLASH_DESC_COLUMN__"
+_QKV_WAIT_COLUMN = "__QKV_WAIT_COLUMN__"
 
 # Table GEMM rows: variant, A, B, C, bias + 1, the second A slot + 1, the
 # fused epilogue kind (0: plain), then the slots of that epilogue's tensors.

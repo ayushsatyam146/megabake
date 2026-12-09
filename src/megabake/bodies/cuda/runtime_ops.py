@@ -33,6 +33,14 @@ from .platform import cuda, cute, cutlass, dsl_user_op, llvm
 WEIGHT_STREAM_STAGES = int(os.environ.get("MEGABAKE_WEIGHT_STREAM_STAGES", "0"))
 
 
+@dsl_user_op
+def nanosleep(ns: cutlass.Int32, *, loc=None, ip=None) -> None:
+    """Sleep the calling threads for up to ``ns`` nanoseconds while polling."""
+    from cutlass._mlir.dialects import nvvm as _nvvm
+
+    _nvvm.nanosleep(ns.ir_value(loc=loc, ip=ip), loc=loc, ip=ip)
+
+
 @cute.jit
 def grid_barrier(ready: cute.Tensor, workers: cutlass.Int32, epoch: cutlass.Int32):
     # One arrival atomic per CTA. The last arrival clears the counter before

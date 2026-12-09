@@ -1188,49 +1188,6 @@ class QuackGemmSm90(GemmDefaultSm90):
                             cute.arch.prefetch(pointer.llvm_ptr, cache_level="L2")
 
     @cute.jit
-    def _load_tma_a(
-        self,
-        ab_pipeline,
-        a_state,
-        copy_a,
-        copy_a2,
-        count: Int32,
-        k_start: Int32,
-    ):
-        peek_a = Boolean(True)
-        if Int32(0) < count:
-            peek_a = ab_pipeline.producer_try_acquire(a_state)
-        for _i in cutlass.range(count, unroll=1):
-            ab_pipeline.producer_acquire(a_state, peek_a)
-            tma_bar_ptr = ab_pipeline.producer_get_barrier(a_state)
-            smem_idx = a_state.index
-            k_a = k_start + _i
-            copy_a(k_a, smem_idx, tma_bar_ptr=tma_bar_ptr)
-            if const_expr(copy_a2 is not None):
-                copy_a2(k_a, smem_idx, tma_bar_ptr=tma_bar_ptr)
-            a_state.advance()
-            peek_a = Boolean(True)
-            if _i + Int32(1) < count:
-                peek_a = ab_pipeline.producer_try_acquire(a_state)
-        return a_state
-
-    @cute.jit
-    def _load_tma_b(
-        self,
-        ab_pipeline,
-        ab_producer_state,
-        copy_b,
-        count: Int32,
-        k_start: Int32,
-    ):
-        for _j in cutlass.range(count, unroll=1):
-            tma_bar_ptr = ab_pipeline.producer_get_barrier(ab_producer_state)
-            copy_b(k_start + _j, ab_producer_state.index, tma_bar_ptr=tma_bar_ptr)
-            ab_pipeline.producer_commit(ab_producer_state)
-            ab_producer_state.advance()
-        return ab_producer_state
-
-    @cute.jit
     def load_tma_counted(
         self,
         ab_pipeline,
@@ -1242,33 +1199,19 @@ class QuackGemmSm90(GemmDefaultSm90):
         k_start: Int32,
         wait_src,
     ):
-        """Counted consumer TMA producer loop: issue weight A loads up to
-        ``ab_stage`` ahead of polling the activation counters, then issue B
-        into those same acquired stages."""
+        """Counted consumer TMA producer loop: poll up to 32 counters until a
+        contiguous ready chunk is available, fence once, then stream A+B through
+        upstream ``load_tma`` stage-by-stage."""
         wait_target = wait_src[1] - Int32(1)
         wait_counters, _, wait_base = wait_src
-        a_state = ab_producer_state.clone()
-        a_ahead = Int32(0)
         k_done = Int32(0)
-        max_pre = self.ab_stage - 1 if self.ab_stage > 1 else 1
+        lane = cute.arch.lane_idx()
         while k_done < k_count:
             rem = k_count - k_done
-            pre_target = rem if rem < Int32(max_pre) else Int32(max_pre)
-            new_a = pre_target - a_ahead
-            a_state = self._load_tma_a(
-                ab_pipeline,
-                a_state,
-                copy_a,
-                copy_a2,
-                new_a,
-                k_start + k_done + a_ahead,
-            )
-            a_ahead = pre_target
-            check_n = pre_target if pre_target < Int32(32) else Int32(32)
+            check_n = rem if rem < Int32(32) else Int32(32)
             min_chunk = Int32(8) if wait_target == Int32(1) else Int32(4)
             if check_n < min_chunk:
                 min_chunk = check_n
-            lane = cute.arch.lane_idx()
             wait_tile = k_start + k_done + lane
             wait_seen = wait_target
             if lane < check_n:
@@ -1295,15 +1238,14 @@ class QuackGemmSm90(GemmDefaultSm90):
                 lsb = not_ready & (Int32(0) - not_ready)
                 chunk = Int32(31) - Int32(cute.arch.clz(lsb))
             cute.arch.fence_proxy("async.global")
-            ab_producer_state = self._load_tma_b(
+            ab_producer_state = self.load_tma(
                 ab_pipeline,
                 ab_producer_state,
-                copy_b,
+                [copy_a, copy_a2, copy_b],
                 chunk,
-                k_start + k_done,
+                k_tile_start=k_start + k_done,
             )
             k_done = k_done + chunk
-            a_ahead = a_ahead - chunk
         return ab_producer_state
 
     @cute.jit
@@ -1710,6 +1652,7 @@ class QuackGemmSm90(GemmDefaultSm90):
                             work_tile = tile_scheduler.get_current_work()
                 else:
                     ab_producer_state = make_pipeline_state(pipeline.PipelineUserType.Producer, self.ab_stage)
+                    wait_all_ready = Int32(0)
                     if const_expr(self.stream_k):
                         dp_tiles, sk_start, sk_end = _stream_k_init(
                             rotated_block, workers, tiles_m * tiles_n, k_tile_total
@@ -1748,7 +1691,7 @@ class QuackGemmSm90(GemmDefaultSm90):
                                 tma_atom_b, src_tensor=gB_nk, dst_tensor=sB, tma_desc_ptr=desc_b
                             )
                             if const_expr(wait_src is not None):
-                                if wait_src[1] >= Int32(2):
+                                if wait_src[1] >= Int32(2) and wait_all_ready == Int32(0):
                                     ab_producer_state = self.load_tma_counted(
                                         ab_pipeline,
                                         ab_producer_state,
@@ -1759,6 +1702,8 @@ class QuackGemmSm90(GemmDefaultSm90):
                                         k_start,
                                         wait_src,
                                     )
+                                    if k_start == Int32(0) and k_count == k_tile_total:
+                                        wait_all_ready = Int32(1)
                                 else:
                                     ab_producer_state = self.load_tma(
                                         ab_pipeline,
@@ -1818,7 +1763,7 @@ class QuackGemmSm90(GemmDefaultSm90):
                                 k_tile_total, tile_coord_mnkl[2]
                             )
                             if const_expr(wait_src is not None):
-                                if wait_src[1] >= Int32(2):
+                                if wait_src[1] >= Int32(2) and wait_all_ready == Int32(0):
                                     ab_producer_state = self.load_tma_counted(
                                         ab_pipeline,
                                         ab_producer_state,
@@ -1829,6 +1774,8 @@ class QuackGemmSm90(GemmDefaultSm90):
                                         k_start,
                                         wait_src,
                                     )
+                                    if k_start == Int32(0) and k_count == k_tile_total:
+                                        wait_all_ready = Int32(1)
                                 else:
                                     ab_producer_state = self.load_tma(
                                         ab_pipeline,

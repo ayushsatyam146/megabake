@@ -168,11 +168,11 @@ class SyncContract:
     publish_block_elements: int = 0
     supports_counted_wait: bool = False
     required_wait_block: int = 0
-    wait_mechanism: str = "none"  # "none" | "self" | "ring" | "table"
+    wait_mechanism: str = "none"  # "none" | "self" | "ring" | "table" | "qkv"
     supports_dual_count: bool = False
 
     def __post_init__(self) -> None:
-        if self.wait_mechanism not in {"none", "self", "ring", "table"}:
+        if self.wait_mechanism not in {"none", "self", "ring", "table", "qkv"}:
             raise ValueError(f"unknown wait mechanism {self.wait_mechanism!r}")
         if self.supports_counted_wait and self.wait_mechanism == "none":
             raise ValueError("a counted wait needs a wait mechanism")

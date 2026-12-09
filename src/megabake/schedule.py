@@ -402,7 +402,12 @@ def make_phase_schedule(
     )
     if (counted_gemm_enabled() or counted_gemv_enabled()) and not _preloads_across_barrier(phases):
         phases = _count_edges(
-            phases, dependencies, selected_by_region, ring=_ring_possible(phases)
+            phases,
+            dependencies,
+            selected_by_region,
+            ring=_ring_possible(phases),
+            attentions=attention_semantics(selection.graph),
+            graph=selection.graph,
         )
     return PhaseSchedule(
         tuple(phases),
@@ -454,16 +459,27 @@ def fold_consumers(phases, folded_region: str) -> tuple[ScheduledPhase, ...]:
     return tuple(phase for phase in phases if folded_region in phase.dependencies)
 
 
+def _region_semantics(graph, cls) -> dict:
+    found = {}
+    for region in getattr(graph, "regions", ()) or ():
+        for candidate in (region, *region.fusion_candidates):
+            if isinstance(candidate.semantics, cls):
+                found[candidate.id] = candidate.semantics
+    return found
+
+
 def norm_semantics(graph) -> dict:
     """RMSNorm descriptors of the graph's regions, by region id."""
     from .ops.norm import RMSNorm
 
-    norms = {}
-    for region in getattr(graph, "regions", ()) or ():
-        for candidate in (region, *region.fusion_candidates):
-            if isinstance(candidate.semantics, RMSNorm):
-                norms[candidate.id] = candidate.semantics
-    return norms
+    return _region_semantics(graph, RMSNorm)
+
+
+def attention_semantics(graph) -> dict:
+    """Attention descriptors of the graph's regions, by region id."""
+    from .ops.attention import Attention
+
+    return _region_semantics(graph, Attention)
 
 
 def _fold_norms(
@@ -619,64 +635,202 @@ def _count_edges(
     selected_by_region,
     *,
     ring: bool = True,
+    attentions: Mapping[str, Any] | None = None,
+    graph: Any = None,
 ) -> list[ScheduledPhase]:
-    """Drop the grid barrier in front of a phase whose only un-synchronized
-    prerequisite in the previous interval produces its activation
-    (_counted_source); the consumer then waits on the producer's counters,
-    and overlaps the producer's last tiles.
-
-    Consumers: a swapAB/table GEMM, a GEMV, or a row reduction (RMSNorm).
-    Producers: an unsplit swapAB/table GEMM (per 64 columns), a row reduction
-    (per 64 columns across all rows), or decode attention (per query head)."""
+    """Fold barriers where every dependency crossing the barrier is a counted
+    edge (``_counted_source``) whose consumer waits per tile/head/QKV."""
     phases = list(phases)
+    n = len(phases)
+    if n < 2:
+        return phases
     full_sync_ancestors: dict[str, set[str]] = {}
-    for index, phase in enumerate(phases):
-        if index == 0 or phases[index - 1].barrier is None:
-            if index > 0 and phases[index - 1].barrier is not None:
-                full_sync_ancestors.clear()
-            continue
-        producer_region = _counted_source(phase, dependencies, selected_by_region, ring)
-        if producer_region is None:
-            full_sync_ancestors.clear()
-            continue
-        # The interval that ends at index - 1 began after the barrier before it.
-        start = max(
-            (position + 1 for position in range(index - 1) if phases[position].barrier is not None),
-            default=0,
-        )
-        interval = {item.region_id: item for item in phases[start:index]}
-        needed = dependencies.prerequisites_for(phase.region_id) & set(interval)
-        producer_phase = interval[producer_region]
-        extra_needed = needed - {producer_region}
-        if (
-            producer_region in needed
-            and extra_needed <= full_sync_ancestors.get(producer_region, set())
-            and not producer_phase.recompute
-            and (not producer_phase.counted or producer_phase.body.sync.supports_dual_count)
-        ):
-            phases[index - 1] = replace(phases[index - 1], barrier=None)
-            phases[index] = replace(phase, counted=(producer_region,))
-            ancestors = set(full_sync_ancestors.get(producer_region, set()))
+    intervals: list[tuple[int, int]] = []
+    cur_start = 0
+    for idx, ph in enumerate(phases):
+        if ph.barrier is not None or idx == n - 1:
+            intervals.append((cur_start, idx))
+            cur_start = idx + 1
+    prev_start, prev_end = intervals[0]
+    for next_start, next_end in intervals[1:]:
+        interval_map = {phases[p].region_id: phases[p] for p in range(prev_start, prev_end + 1)}
+        interval_regions = set(interval_map)
+        new_counted: dict[int, tuple[str, ...]] = {}
+        new_ancestors: dict[str, set[str]] = {}
+        can_merge = True
+        for c_idx in range(next_start, next_end + 1):
+            c_phase = phases[c_idx]
+            needed = dependencies.prerequisites_for(c_phase.region_id) & interval_regions
+            if not needed:
+                new_ancestors[c_phase.region_id] = set()
+                continue
+            sources = _counted_source(
+                c_phase, dependencies, selected_by_region, ring, attentions=attentions, graph=graph
+            )
+            if not sources:
+                can_merge = False
+                break
+            src_set = set(sources)
+            if not (src_set <= needed):
+                can_merge = False
+                break
+            union_anc: set[str] = set()
+            for prod_reg in sources:
+                prod_phase = interval_map[prod_reg]
+                if prod_phase.recompute or (
+                    prod_phase.counted and not prod_phase.body.sync.supports_dual_count
+                ):
+                    can_merge = False
+                    break
+                union_anc |= full_sync_ancestors.get(prod_reg, set())
+            if not can_merge or not ((needed - src_set) <= union_anc):
+                can_merge = False
+                break
+            new_counted[c_idx] = sources
+            anc = set(union_anc)
             if (
                 selected_by_region is not None
-                and selected_by_region[phase.region_id].program.family == "reduction"
+                and selected_by_region[c_phase.region_id].program.family == "reduction"
             ):
-                ancestors.add(producer_region)
-            full_sync_ancestors[phase.region_id] = ancestors
+                anc |= src_set
+            new_ancestors[c_phase.region_id] = anc
+        if can_merge:
+            phases[prev_end] = replace(phases[prev_end], barrier=None)
+            for c_idx, sources in new_counted.items():
+                phases[c_idx] = replace(phases[c_idx], counted=sources)
+            full_sync_ancestors.update(new_ancestors)
+            prev_end = next_end
         else:
             full_sync_ancestors.clear()
+            prev_start, prev_end = next_start, next_end
     return phases
 
 
 _count_gemm_inputs = _count_edges
 
 
+def qkv_producers_and_offsets(
+    phase: ScheduledPhase,
+    dependencies,
+    selected_by_region,
+    graph: Any = None,
+    *,
+    attentions: Mapping[str, Any] | None = None,
+) -> tuple[tuple[str, ...], tuple[int, int, int]] | None:
+    """Resolve the contraction producer(s) and counter-tile offsets for an
+    attention phase's Q, new_K, and new_V inputs (fused or separate GEMMs)."""
+    if selected_by_region is None:
+        return None
+    sync = phase.body.sync
+    if sync.wait_mechanism != "qkv" or not sync.supports_counted_wait:
+        return None
+    program = selected_by_region[phase.region_id].program
+    if program.family != "attention" or not program.absorbed_scatters:
+        return None
+    from .ops.attention import Attention, absorbed_kv_scatters
+
+    att = (attentions or {}).get(phase.region_id)
+    if not isinstance(att, Attention):
+        att = getattr(phase.body.semantic, "semantics", None)
+    if not isinstance(att, Attention):
+        return None
+    scatters = absorbed_kv_scatters(program)
+    if "attention:new_k" not in scatters or "attention:new_v" not in scatters:
+        return None
+    loads = {load.id: load for load in program.loads}
+    dep_by_val = {
+        dep.value_id: dep.producer_region_id
+        for dep in dependencies.dependencies
+        if dep.consumer_region_id == phase.region_id
+    }
+
+    def resolve_role(role: str) -> tuple[str, str] | None:
+        if role not in att.prologues:
+            load = loads.get(role)
+            if load is None or load.value_id not in dep_by_val:
+                return None
+            return dep_by_val[load.value_id], load.value_id
+        prol = att.prologues[role]
+        cand_vids = [prol.operand.value_id]
+        for st in prol.stages:
+            for sl in st.program.loads:
+                if sl.value_id not in cand_vids:
+                    cand_vids.append(sl.value_id)
+        matches = []
+        for vid in cand_vids:
+            reg = dep_by_val.get(vid)
+            prod = selected_by_region.get(reg) if reg is not None else None
+            if prod is not None and prod.program.family == "contraction":
+                matches.append((reg, vid))
+        if len(matches) != 1:
+            return None
+        return matches[0]
+
+    q_res = resolve_role("attention:q")
+    k_res = resolve_role("attention:new_k")
+    v_res = resolve_role("attention:new_v")
+    if q_res is None or k_res is None or v_res is None:
+        return None
+    (q_reg, q_vid), (k_reg, k_vid), (v_reg, v_vid) = q_res, k_res, v_res
+    grp = att.grouping
+    block = grp.head_dim
+    if sync.required_wait_block and block != sync.required_wait_block:
+        return None
+    if len({q_reg, k_reg, v_reg}) == 3:
+        for reg, feat in (
+            (q_reg, grp.query_heads * grp.head_dim),
+            (k_reg, grp.kv_heads * grp.head_dim),
+            (v_reg, grp.kv_heads * grp.head_dim),
+        ):
+            prod = selected_by_region.get(reg)
+            if prod is None or prod.program.family != "contraction":
+                return None
+            if prod.body.sync.publish_block_elements != block:
+                return None
+            pshape = tuple(prod.program.store.shape)
+            if pshape != (grp.batch, feat) or grp.batch > prod.body.tiles.cta_shape[0]:
+                return None
+        return (q_reg, k_reg, v_reg), (0, 0, 0)
+    if q_reg == k_reg == v_reg and graph is not None:
+        prod = selected_by_region.get(q_reg)
+        if prod is None or prod.program.family != "contraction":
+            return None
+        if prod.body.sync.publish_block_elements != block:
+            return None
+        pshape = tuple(prod.program.store.shape)
+        if len(pshape) != 2 or pshape[0] != grp.batch or grp.batch > prod.body.tiles.cta_shape[0]:
+            return None
+        prod_storage = prod.program.store.value_id
+        values = getattr(graph, "values", None) or {}
+        offsets: list[int] = []
+        for vid in (q_vid, k_vid, v_vid):
+            val = values.get(vid)
+            rel = getattr(val, "storage_relation", None) if val is not None else None
+            off = getattr(val, "storage_offset", None) if val is not None else None
+            if (
+                rel is None
+                or rel.storage_id != prod_storage
+                or off is None
+                or off % block != 0
+            ):
+                return None
+            offsets.append(off // block)
+        if len(set(offsets)) != 3:
+            return None
+        return (q_reg,), (offsets[0], offsets[1], offsets[2])
+    return None
+
+
 def _counted_source(
-    phase: ScheduledPhase, dependencies, selected_by_region, ring: bool
-) -> str | None:
-    """The region whose counters ``phase`` can wait on instead of a barrier:
-    the single producer of its activation, whose output extent matches the
-    consumer's waited dimensions."""
+    phase: ScheduledPhase,
+    dependencies,
+    selected_by_region,
+    ring: bool,
+    *,
+    attentions: Mapping[str, Any] | None = None,
+    graph: Any = None,
+) -> tuple[str, ...] | None:
+    """The region(s) whose counters ``phase`` can wait on instead of a barrier."""
     if selected_by_region is None or phase.recompute:
         return None
     sync = phase.body.sync
@@ -687,6 +841,11 @@ def _counted_source(
     program = selected_by_region[phase.region_id].program
     if not program.store.shape:
         return None
+    if program.family == "attention":
+        resolved = qkv_producers_and_offsets(
+            phase, dependencies, selected_by_region, graph, attentions=attentions
+        )
+        return None if resolved is None else resolved[0]
     if program.family == "reduction":
         if sync.wait_mechanism != "self" or len(program.store.shape) < 2:
             return None
@@ -714,7 +873,7 @@ def _counted_source(
             or rows > producer.body.tiles.cta_shape[0]
         ):
             return None
-        return sources[0].producer_region_id
+        return (sources[0].producer_region_id,)
     if program.family != "contraction":
         return None
     rows = program.store.shape[0]
@@ -770,7 +929,7 @@ def _counted_source(
             return None
     else:
         return None
-    return sources[0].producer_region_id
+    return (sources[0].producer_region_id,)
 
 
 def counter_block(producer) -> int:

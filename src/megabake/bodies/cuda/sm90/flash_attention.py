@@ -130,7 +130,7 @@ def flash_decode_split_plan(
     rows = batch * kv_heads
     if rows < 1 or workers <= rows or capacity <= 192:
         return 1, 0
-    wave_cap = min(16, max(1, workers // rows))
+    wave_cap = min(16, max(workers // rows, ceil((4 * workers) / rows)))
     if wave_cap <= 1:
         return 1, 0
     if tree is None:
@@ -148,14 +148,21 @@ def flash_decode_split_plan(
         used = min(splits, n_blocks)
         per = ceil(n_blocks / used)
         split_keys = min(keys, per * tile_n)
-        active = max(1, min(workers, rows * used))
-        waves = ceil((rows * used) / workers)
-        share = tree.read_bandwidth(active) / active
-        stream = split_keys * head_dim * 4 / share
+        total_items = rows * used
+        full_w = total_items // workers
+        rem = total_items % workers
         compute = 4 * group * head_dim * split_keys / flops_peak
         fill = per * latency
-        exchange = exchange_base if used > 1 else 0.0
-        return waves * (max(stream, compute) + fixed + fill) + exchange
+        total_s = exchange_base if used > 1 else 0.0
+        if full_w:
+            share_full = tree.read_bandwidth(workers) / workers
+            stream_full = split_keys * head_dim * 4 / share_full
+            total_s += full_w * (max(stream_full, compute) + fixed + fill)
+        if rem:
+            share_tail = tree.read_bandwidth(rem) / rem
+            stream_tail = split_keys * head_dim * 4 / share_tail
+            total_s += max(stream_tail, compute) + fixed + fill
+        return total_s
 
     from ....search import MARGIN
 
@@ -430,7 +437,13 @@ def flash_scratch_bytes(group_size: int, head_dim: int) -> int:
 
 def _flash_sync_contract(program: Any, attention: Attention) -> SyncContract:
     """Publish one counter per query head on contiguous decode outputs
-    so counted contractions (o_proj) can overlap in the same interval."""
+    so counted contractions (o_proj) can overlap in the same interval, and
+    accept counted Q/K/V head blocks (``qkv``) when enabled."""
+    qkv_wait = (
+        os.environ.get("MEGABAKE_FLASH_QKV_COUNTED", "0") == "1"
+        and attention.grouping.head_dim == 64
+        and attention.grouping.batch > 1
+    )
     if attention.grouping.batch == 1:
         if os.environ.get("MEGABAKE_FLASH_PUBLISH_HEADS", "0") != "1":
             return SyncContract()
@@ -448,9 +461,24 @@ def _flash_sync_contract(program: Any, attention: Attention) -> SyncContract:
             return SyncContract(publish_block_elements=attention.grouping.head_dim)
         return SyncContract()
     if os.environ.get("MEGABAKE_FLASH_BATCH_PUBLISH_HEADS", "1") != "1":
-        return SyncContract()
+        return (
+            SyncContract(
+                supports_counted_wait=True,
+                required_wait_block=attention.grouping.head_dim,
+                wait_mechanism="qkv",
+                supports_dual_count=True,
+            )
+            if qkv_wait
+            else SyncContract()
+        )
     if _output_row_major(program, attention):
-        return SyncContract(publish_block_elements=attention.grouping.head_dim)
+        return SyncContract(
+            publish_block_elements=attention.grouping.head_dim,
+            supports_counted_wait=qkv_wait,
+            required_wait_block=attention.grouping.head_dim if qkv_wait else 0,
+            wait_mechanism="qkv" if qkv_wait else "self",
+            supports_dual_count=qkv_wait,
+        )
     return SyncContract()
 
 
@@ -537,11 +565,46 @@ class FlashDecodeBodyProvider(AttentionProviderBase):
         *,
         workers: int | None = None,
         publish_heads: bool = False,
+        wait_qkv: bool = False,
         tree: Any | None = None,
     ) -> GeneratedAttentionBody:
         if workers is None:
             raise UnsupportedAttentionBody("the flash decode body runs in the table launch only")
-        return emit_flash_decode_body(program, config, workers, publish_heads=publish_heads, tree=tree)
+        return emit_flash_decode_body(
+            program, config, workers, publish_heads=publish_heads, wait_qkv=wait_qkv, tree=tree
+        )
+
+
+def _qkv_wait_lines(group: int, indent: str) -> str:
+    """Warp-0 ballot wait on Q, K, and V per-head counters for ``kv_head``."""
+    total = group + 2
+    return _reindent(
+        f"""
+        if q_wait_base >= cutlass.Int32(0):
+            if warp == 0:
+                _w_idx = cutlass.Int32(0)
+                _w_ready = cutlass.Int32(1)
+                if lane < cutlass.Int32({total}):
+                    if lane == cutlass.Int32(0):
+                        _w_idx = k_wait_base + kv_head
+                    elif lane == cutlass.Int32(1):
+                        _w_idx = v_wait_base + kv_head
+                    else:
+                        _w_idx = q_wait_base + kv_head * cutlass.Int32({group}) + (lane - cutlass.Int32(2))
+                    _w_ready = cute.arch.load(
+                        counters.iterator + _w_idx, cutlass.Int32, sem="acquire", scope="gpu"
+                    )
+                while cute.arch.vote_any_sync((lane < cutlass.Int32({total})) & (_w_ready < cutlass.Int32(1))):
+                    nanosleep(cutlass.Int32(64))
+                    if lane < cutlass.Int32({total}):
+                        _w_ready = cute.arch.load(
+                            counters.iterator + _w_idx, cutlass.Int32, sem="acquire", scope="gpu"
+                        )
+            cute.arch.barrier(barrier_id=8, number_of_threads=256)
+            cute.arch.fence_proxy("async.global")
+        """,
+        len(indent),
+    )
 
 
 def _reindent(text: str, indent: int) -> str:
@@ -578,6 +641,7 @@ def emit_flash_decode_body(
     workers: int,
     *,
     publish_heads: bool = False,
+    wait_qkv: bool = False,
     tree: Any | None = None,
 ) -> GeneratedAttentionBody:
     attention = config.semantic.semantics
@@ -793,9 +857,11 @@ def emit_flash_decode_body(
                 kv_prepass_body = _reindent(kv_inner, 12)
             else:
                 kv_prepass_body = f"            if {scatter_cond}:\n" + kv_inner
+        qkv_wait_prepass = _qkv_wait_lines(group, "            ") if wait_qkv else ""
         prepass = (
             "        for item in cutlass.range(block, active_total, workers, unroll=1):\n"
             + item_decode
+            + qkv_wait_prepass
             + q_prepass_body
             + kv_prepass_body
         )
@@ -844,9 +910,11 @@ def emit_flash_decode_body(
                 if scatters
                 else ""
             )
+        qkv_wait_row = _qkv_wait_lines(group, "            ") if wait_qkv else ""
         prepass = (
             "        for item in cutlass.range(block, active_total, workers, unroll=1):\n"
             + row_item_decode
+            + qkv_wait_row
             + f"            head_base = kv_head * {group}\n"
             + _reindent(staging, 12)
             + "            cute.arch.sync_threads()\n"
@@ -863,11 +931,13 @@ def emit_flash_decode_body(
     phase_counters = (tail_rows if full_rows > 0 else batch * kv_heads) if max_splits > 1 else 0
     _, output_index = _bindings(program)
     binding_type = ", ".join("cute.Tensor" for _ in range(output_index + 1))
-    epilogue_unpack = (
-        "floats, counters, float_base, counter_base, publish_base, staging_memory, flash_prepared, flash_desc_address = epilogue"
-        if publish_heads
-        else "floats, counters, float_base, counter_base, staging_memory, flash_prepared, flash_desc_address = epilogue"
-    )
+    epilogue_fields = ["floats", "counters", "float_base", "counter_base"]
+    if publish_heads:
+        epilogue_fields.append("publish_base")
+    epilogue_fields.extend(["staging_memory", "flash_prepared", "flash_desc_address"])
+    if wait_qkv:
+        epilogue_fields.extend(["q_wait_base", "k_wait_base", "v_wait_base"])
+    epilogue_unpack = ", ".join(epilogue_fields) + " = epilogue"
     split_args = (
         "            active_splits=active_splits,\n"
         "            lse_address=lse_address,\n"
@@ -1194,11 +1264,13 @@ def emit_flash_decode_body(
             f"                    val = val + cute.arch.shuffle_sync_bfly(val, offset={off})\n"
             for off in bfly_v_offsets
         )
+        qkv_wait_short = _qkv_wait_lines(group, "            ") if wait_qkv else ""
         short_fast_source = (
             f"        if block < cutlass.Int32({batch * kv_heads}):\n"
             f"            b = block // cutlass.Int32({kv_heads})\n"
             f"            kv_head = block - b * cutlass.Int32({kv_heads})\n"
-            f"            smem_q = cute.make_tensor(scratch.iterator, cute.make_layout(({group}, {head_dim}), stride=({head_dim}, 1)))\n"
+            + qkv_wait_short
+            + f"            smem_q = cute.make_tensor(scratch.iterator, cute.make_layout(({group}, {head_dim}), stride=({head_dim}, 1)))\n"
             f"            smem_s = cute.make_tensor(scratch.iterator + {s_off}, cute.make_layout(({group}, 192), stride=(192, 1)))\n"
             f"            smem_inv = cute.make_tensor(scratch.iterator + {inv_off}, cute.make_layout({group}))\n"
             f"            smem_acc = cute.make_tensor(scratch.iterator + {acc_off}, cute.make_layout(({warps}, {group}, {head_dim}), stride=({group * head_dim}, {head_dim}, 1)))\n"
@@ -1349,9 +1421,10 @@ def emit_flash_decode_body(
         if short_fast_ok
         else flash_path_block
     )
+    runtime_imports = "nanosleep, trap_if" if wait_qkv else "trap_if"
     source = f"""import cutlass
 import cutlass.cute as cute
-from megabake.bodies.cuda.runtime_ops import trap_if
+from megabake.bodies.cuda.runtime_ops import {runtime_imports}
 
 # Shared memory the enclosing kernel lends for K/V stages (none standalone).
 {ATTENTION_STAGING_SYMBOL} = 0

@@ -688,11 +688,13 @@ class QuackGemmBodyProvider:
         use_stream_k = False
         if (
             quack_splits == 1
-            and (residual or paired)
+            and residual
+            and not paired
+            and k_tiles >= 64
+            and total_tiles < workers
             and os.environ.get("MEGABAKE_QUACK_STREAM_K", "0") == "1"
             and workers > 1
             and total_tiles >= 1
-            and k_tiles >= 4
             and total_tiles * k_tiles >= workers * 4
             and total_tiles % workers != 0
         ):
