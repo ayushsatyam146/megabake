@@ -688,6 +688,7 @@ class QuackGemmBodyProvider:
         use_stream_k = False
         if (
             quack_splits == 1
+            and (residual or paired)
             and os.environ.get("MEGABAKE_QUACK_STREAM_K", "0") == "1"
             and workers > 1
             and total_tiles >= 1
@@ -695,9 +696,50 @@ class QuackGemmBodyProvider:
             and total_tiles * k_tiles >= workers * 4
             and total_tiles % workers != 0
         ):
-            waves = -(-total_tiles // workers)
-            if waves * workers * 100 >= total_tiles * 105:
-                use_stream_k = True
+            from ....costmodel import Interval, gemm_work, interval_time
+            from ....device import device_tree
+
+            tree = policy.device if policy.device is not None else device_tree(target)
+            weight_count = 2 if paired else 1
+            act_bytes = (rows * reduction_size + rows * 64) * 2
+            tile_bytes = weight_count * 64 * reduction_size * 2 + act_bytes
+            tile_flops = 2.0 * weight_count * rows * 64 * reduction_size
+            dp_s = interval_time(
+                Interval(
+                    (
+                        gemm_work(
+                            "gemm",
+                            tree,
+                            tiles=total_tiles,
+                            tile_bytes=tile_bytes,
+                            tile_flops=tile_flops,
+                            splits=1,
+                        ),
+                    ),
+                    workers,
+                    "none",
+                ),
+                tree,
+            ).critical_s
+            sk_s = interval_time(
+                Interval(
+                    (
+                        gemm_work(
+                            "gemm",
+                            tree,
+                            tiles=total_tiles,
+                            tile_bytes=tile_bytes,
+                            tile_flops=tile_flops,
+                            splits=1,
+                            stream_k=True,
+                        ),
+                    ),
+                    workers,
+                    "none",
+                ),
+                tree,
+            ).critical_s
+            use_stream_k = sk_s < dp_s
         if use_stream_k:
             # Insert "_sk" before trailing "_paired"/"_epilogue"/"_bias" suffixes
             # so has_bias / has_fused_epilogue / is_paired stay exact.
@@ -714,7 +756,13 @@ class QuackGemmBodyProvider:
                     provider=self.provider_name,
                     name=name,
                     sync=(
-                        SyncContract()
+                        SyncContract(
+                            publish_block_elements=0,
+                            supports_counted_wait=True,
+                            required_wait_block=64,
+                            wait_mechanism="table",
+                            supports_dual_count=False,
+                        )
                         if use_stream_k
                         else SyncContract(
                             publish_block_elements=64 if quack_splits == 1 else 0,
@@ -724,7 +772,6 @@ class QuackGemmBodyProvider:
                             supports_dual_count=(quack_splits == 1),
                         )
                     ),
-                    # quack takes no producer ring pages; folds RMSNorm when enabled.
                     staging=StagingContract(),
                     norm_fold=(
                         NormFoldContract(
@@ -735,12 +782,7 @@ class QuackGemmBodyProvider:
                         if quack_fold
                         else NormFoldContract()
                     ),
-                    # Every quack variant reuses one shared-memory buffer.
                     scratch=replace(config.scratch, pool_mode="max"),
-                    # A residual-aliased output: quack's TMA reduce-add
-                    # (add_to_output) writes D into the residual's bytes. A
-                    # split writes partials through the same workspace, so
-                    # only an unsplit GEMM accumulates in place.
                     memory=MemoryContract(
                         inplace_output_accumulation=residual and quack_splits == 1
                     ),
@@ -1181,8 +1223,10 @@ def plan_splits(
         counts[key] = counts.get(key, 0) + 1
     if not counts:
         return ()
+    from .quack_table import uses_producer_ring
+
     use_quack = quack_gemm_enabled()
-    staged = False if use_quack else (token_rows in ring_token_rows() and producer_warp_enabled())
+    staged = uses_producer_ring() if use_quack else (token_rows in ring_token_rows() and producer_warp_enabled())
     if staged and not ring_split_enabled():
         # Keep the producer. Its gain is run-ahead: the next interval's weights
         # load during norms, attention and barriers. The per-interval model
@@ -1210,7 +1254,10 @@ def plan_splits(
                 for splits in range(2, SPLIT_K_MAX + 1)
                 if k_tiles % splits == 0
                 and k_tiles // splits >= SPLIT_K_MIN_K_TILES
-                and tiles * splits <= workers
+                and (
+                    tiles * splits <= workers
+                    or (use_quack and tiles < workers and splits in (2, 4))
+                )
             ]
         return ShapeClass(
             key,

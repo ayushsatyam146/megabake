@@ -960,9 +960,15 @@ def _emit_table_module(
                 if fused and swap_ab
                 else None
             )
+            stream_k = bool(
+                gemm_impl is not None
+                and hasattr(gemm_impl, "is_stream_k")
+                and gemm_impl.is_stream_k(phase.body)
+            )
             add_to_output = False
             if (
                 c_operand is not None
+                and splits == 1
                 and getattr(gemm_impl, "RUN_TABLE_ADD", False)
                 and os.environ.get("MEGABAKE_ADD_RESIDUAL", "1") == "1"
             ):
@@ -984,11 +990,6 @@ def _emit_table_module(
                     fused_loads = ()
                     fused_layouts = ()
             colvec_rank = _simple_scale_rank(program, fused_loads) if fused else None
-            stream_k = bool(
-                gemm_impl is not None
-                and hasattr(gemm_impl, "is_stream_k")
-                and gemm_impl.is_stream_k(phase.body)
-            )
             gemm_key = (
                 tile,
                 phase.body.scratch.size_bytes,
@@ -1524,7 +1525,7 @@ def _emit_table_module(
         gemm_rows[gemm_of_phase[phase.index]][0]
         for phase in plan.phases
         if phase.index in gemm_wait_bases
-        and (split_k(phase.body) > 1 or phase.index in publish_bases)
+        and (split_k(phase.body) > 1 or phase.index in phase_scratch or phase.index in publish_bases)
     }
     split_waits = {
         phase.index: (
@@ -1618,8 +1619,14 @@ def _emit_table_module(
     token_rows = {tile[1] for tile in gemm_kernel_tiles.values()}
     producer = (
         has_gemm
-        # quack GEMMs (bodies/cuda/sm90/quack_table.py) do not use the ring.
-        and (gemm_impl is None or getattr(gemm_impl, "USES_PRODUCER_RING", True))
+        and (
+            gemm_impl is None
+            or (
+                gemm_impl.uses_producer_ring()
+                if hasattr(gemm_impl, "uses_producer_ring")
+                else getattr(gemm_impl, "USES_PRODUCER_RING", True)
+            )
+        )
         and not streaming
         and producer_warp_enabled()
         and plan.launch.threads_per_block % 128 == 0
@@ -1638,6 +1645,11 @@ def _emit_table_module(
     # four 64 x min(32, rows) BF16 stages (_sm90_compute_tile_shape_or_override).
     ring_page_bytes = (64 * 64 + ring_rows * 64) * 2
     ring_epilogue_bytes = 4 * 64 * min(32, ring_rows) * 2
+    quack_ring_epi = (
+        (20 * 1024 if ring_rows <= 32 else 28 * 1024)
+        if (gemm_impl is not None and hasattr(gemm_impl, "ring_shared_layout"))
+        else ring_epilogue_bytes
+    )
     # A folded norm's producer stages a 64-feature tile of FP32 squares there.
     if producer and fold_variants and ring_epilogue_bytes < 64 * ring_rows * 4:
         raise UnsupportedCodegen("the epilogue stages cannot hold a folded norm's squares")
@@ -1660,7 +1672,7 @@ def _emit_table_module(
         budget = target.max_shared_memory_per_cta if target is not None else 227 * 1024
         free = budget - _generic_scratch_bytes(
             _representative_scratch_plan(plan, representative_phases), ring_scratch
-        ) - 1024 - 1024 - ring_epilogue_bytes
+        ) - 1024 - 1024 - quack_ring_epi
         # The staging planner sizes the ring from the plan and the device
         # tree (plan.mapping). Without a mapping, on a tree that was not
         # measured, or with MEGABAKE_RING_PAGES set, the fixed count applies.
@@ -1675,6 +1687,8 @@ def _emit_table_module(
             else producer_ring_pages()
         )
         ring_pages = min(wanted, free // ring_page_bytes) // 2 * 2
+        if gemm_impl is not None and hasattr(gemm_impl, "ring_shared_layout"):
+            ring_pages = min(ring_pages, 32)
         if ring_pages < 8 or (staging is not None and not staging.producer):
             producer, ring_pages = False, 0
         else:
@@ -1702,13 +1716,21 @@ def _emit_table_module(
             _representative_scratch_plan(plan, representative_phases), scratch_elements
         )
         try:
-            quack_capacity, quack_storage, quack_worker_offset = gemm_impl.shared_layout(
-                budget, generic_bytes
-            )
+            if producer and ring_pages and hasattr(gemm_impl, "ring_shared_layout"):
+                quack_capacity, quack_storage, quack_worker_offset = gemm_impl.ring_shared_layout(
+                    generic_bytes, ring_pages, ring_rows, quack_ring_epi
+                )
+            else:
+                quack_capacity, quack_storage, quack_worker_offset = gemm_impl.shared_layout(
+                    budget, generic_bytes
+                )
         except ValueError as error:
             raise UnsupportedCodegen(str(error)) from error
         for spec in gemm_variant_specs.values():
             spec["capacity"] = quack_capacity
+            if producer and ring_pages and hasattr(gemm_impl, "ring_shared_layout"):
+                spec["ring_pages"] = ring_pages
+                spec["ring_rows"] = ring_rows
     role_split = producer or (
         quack_capacity is not None
         and gemm_impl.keeps_producer_warpgroup()
@@ -2254,12 +2276,17 @@ def _emit_table_module(
         else "    _attention_staging = None\n"
     )
     if quack_capacity is not None:
-        attention_staging_bytes = (
-            min(quack_capacity, quack_worker_offset)
-            if quack_worker_offset is not None
-            else quack_capacity
-        )
-        attention_staging = f"    _attention_staging = {gemm_impl.staging_pointer()}\n"
+        if ring_pages:
+            sA_bytes = ring_pages * 64 * 64 * 2
+            attention_staging_bytes = quack_capacity - sA_bytes
+            attention_staging = f"    _attention_staging = _gemm_scratch.data.data_ptr() + {sA_bytes}\n"
+        else:
+            attention_staging_bytes = (
+                min(quack_capacity, quack_worker_offset)
+                if quack_worker_offset is not None
+                else quack_capacity
+            )
+            attention_staging = f"    _attention_staging = {gemm_impl.staging_pointer()}\n"
     if not attention_staging_bytes and staged_head_dim:
         # No ring to lend from (every decode projection a warp-row
         # contraction): staged attention gets a buffer of its own, as many

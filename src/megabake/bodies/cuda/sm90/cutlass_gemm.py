@@ -53,6 +53,12 @@ from ..platform import (
     sm90_utils,
     utils,
 )
+from ..ring import (
+    RING_CURSOR_SLOT,
+    WeightRing,
+    init_ring_storage,
+    read_stall_base,
+)
 
 """
 A high-performance batched dense GEMM (C = A * B) example for the NVIDIA Hopper architecture
@@ -124,7 +130,7 @@ Constraints are same as dense_gemm.py:
 STREAM_TAG_SLOT = 2
 # Ring mode (ring_pages): the consumers' (page, lap) cursor, in the same
 # slots streaming would use (the two modes exclude each other).
-RING_CURSOR_SLOT = 2
+# (RING_CURSOR_SLOT imported from ..ring)
 # Split-K: the count of published non-owner partials (see _reduce_splits).
 # Past the ring's slots (0-1 stall base, 2-3 cursor), so a ring GEMM can split.
 SPLIT_PUBLISHED_SLOT = 4
@@ -954,37 +960,24 @@ class HopperWgmmaGemmPersistentKernel:
             storage.split_arrival[STREAM_TAG_SLOT] = stream_tag
 
     # ------------------------------------------------------------------
-    # Ring mode (X1.1/X1.2)
+    # Ring mode (X1.1/X1.2) — delegated to bodies/cuda/ring.py
 
     @cute.jit
     def ring_init(self, storage, stall_base=None):
-        """One thread, once per launch, before any ring user starts: every
-        page's full (one arrival: the producer) and empty (one per MMA warp)
-        mbarrier, the consumer cursor at page 0 of lap 0, and the stall
-        region's address (X0.3) in the split slots ring mode leaves free."""
-        if cutlass.const_expr(stall_base is not None):
-            storage.split_arrival[0] = (stall_base & cutlass.Int64(0xFFFFFFFF)).to(cutlass.Int32)
-            storage.split_arrival[1] = (stall_base >> 32).to(cutlass.Int32)
-        bars = storage.mainloop_pipeline_array_ptr.data_ptr()
-        for page in cutlass.range_constexpr(self.ring_pages):
-            cute.arch.mbarrier_init(bars + page, 1)
-            cute.arch.mbarrier_init(
-                bars + self.ring_pages + page, self.num_mma_warp_groups * self.num_warps_per_warp_group
-            )
-        storage.split_arrival[RING_CURSOR_SLOT] = cutlass.Int32(0)
-        storage.split_arrival[RING_CURSOR_SLOT + 1] = cutlass.Int32(0)
-        cute.arch.mbarrier_init_fence()
+        init_ring_storage(
+            storage.mainloop_pipeline_array_ptr.data_ptr(),
+            storage.split_arrival,
+            self.ring_pages,
+            self.num_mma_warp_groups * self.num_warps_per_warp_group,
+            RING_CURSOR_SLOT,
+            stall_base,
+        )
 
     @cute.jit
     def _ring_mma_stage(
         self, tiled_mma, accumulators, tCrA, tCrB, num_k_blocks: cutlass.Constexpr, full, page, lap,
         stall_base,
     ):
-        """Wait for a stage's pages and issue its WGMMAs; return the cursor
-        after the stage. The waits are plain hardware waits: a checked wait's
-        vote and branch, with WGMMAs in flight, cost a WGMMA wait per stage
-        (SmolLM-135M decode +4.7%). A stall here still reports through the
-        producer's and B loader's checked waits and the other CTAs' barriers."""
         cute.arch.mbarrier_wait(full + page, lap)
         a_index = page
         if cutlass.const_expr(self.paired):
@@ -1003,46 +996,23 @@ class HopperWgmmaGemmPersistentKernel:
 
     @cute.jit
     def _ring_stall_base(self, storage):
-        low = storage.split_arrival[0].to(cutlass.Int64) & cutlass.Int64(0xFFFFFFFF)
-        return low | (storage.split_arrival[1].to(cutlass.Int64) << 32)
+        return read_stall_base(storage.split_arrival)
 
     @cute.jit
     def _ring_wait(self, bar, parity, kind: cutlass.Constexpr, page, stall_base):
-        """A warp-wide wait on a ring mbarrier, with stall diagnostics."""
-        from megabake.runtime import stall_timeout_ns
-        from megabake.bodies.cuda.runtime_ops import checked_mbarrier_wait
-
-        checked_mbarrier_wait(bar, parity, stall_base, kind, page, stall_timeout_ns())
+        WeightRing(self.ring_pages, paired=self.paired).wait(bar, parity, kind, page, stall_base)
 
     @cute.jit
     def _ring_release(self, empty, page):
-        """Every MMA warp releases a stage's pages (one arrival per warp).
-        Test hook: MEGABAKE_STALL_INJECT_RING=1 (read when the kernel is
-        traced) never releases page 0, so the producer stalls on it (X0.3)."""
-        if cutlass.const_expr(os.environ.get("MEGABAKE_STALL_INJECT_RING") == "1"):
-            if page != 0:
-                with cute.arch.elect_one():
-                    cute.arch.mbarrier_arrive(empty + page)
-        else:
-            with cute.arch.elect_one():
-                cute.arch.mbarrier_arrive(empty + page)
-        if cutlass.const_expr(self.paired):
-            with cute.arch.elect_one():
-                cute.arch.mbarrier_arrive(empty + page + 1)
+        WeightRing(self.ring_pages, paired=self.paired).release(empty, page)
 
     @cute.jit
     def _ring_advance(self, page, lap, step: cutlass.Constexpr):
-        """The cursor ``step`` pages on, without a branch: a branch in a loop
-        with WGMMAs in flight makes ptxas wait for them every iteration."""
-        wrapped = (page + step) // self.ring_pages
-        return page + step - wrapped * self.ring_pages, lap ^ wrapped
+        return WeightRing(self.ring_pages, paired=self.paired).advance(page, lap, step)
 
     @cute.jit
     def _ring_align(self, page, lap):
-        """Paired stages start on even pages. A paired stage takes two pages
-        and the ring is even, so only a phase's first stage can find the
-        cursor odd; the skipped page still passes through one phase."""
-        return self._ring_advance(page, lap, 1) if page % 2 == 1 else (page, lap)
+        return WeightRing(self.ring_pages, paired=self.paired).align(page, lap)
 
     @cute.jit
     def _ring_stage_bytes(self, a_smem_layout_staged, b_smem_layout_staged):

@@ -20,8 +20,13 @@ from . import gemm
 
 PROVIDER_NAME = "quack_sm90"
 
-# The G0 producer ring (``ring_pages``) is G0's; quack loads its own stages.
-USES_PRODUCER_RING = False
+# Persistent weight ring (quack_gemm.QuackGemmSm90.produce_table + RingPipeline).
+USES_PRODUCER_RING = True
+
+
+def uses_producer_ring() -> bool:
+    """MEGABAKE_QUACK_RING=1 runs quack GEMMs on the persistent WeightRing."""
+    return os.environ.get("MEGABAKE_QUACK_RING", "0") == "1"
 
 # The shell uses otherwise idle body warps to prefetch the next table GEMM's
 # weights into L2 while this phase runs (quack_gemm.run_table).
@@ -168,6 +173,21 @@ def shared_layout(max_shared_bytes: int, worker_scratch_bytes: int) -> tuple[int
     return capacity, storage, offset
 
 
+def ring_shared_layout(
+    worker_scratch_bytes: int,
+    ring_pages: int,
+    ring_rows: int,
+    epi_reserved: int,
+) -> tuple[int, int, int]:
+    """Return ``(capacity, storage, offset)`` for ring-mode quack storage:
+    ``[sA][sB][sD/sC][worker_scratch]``."""
+    ring_bytes = ring_pages * (64 * 64 + ring_rows * 64) * 2
+    capacity = ((ring_bytes + epi_reserved + 1023) // 1024) * 1024
+    need = max(0, worker_scratch_bytes)
+    scratch_aligned = ((need + 1023) // 1024) * 1024
+    return capacity, capacity + scratch_aligned, capacity
+
+
 def shared_capacity(free_bytes: int) -> int:
     """Bytes of stage memory the quack variants share, given the shared
     memory left after the generic bodies' scratch (the struct's mbarriers
@@ -225,6 +245,11 @@ def table_definition(spec, tile, epilogues):
             f"    fold_eps={spec['fold'][1]!r},\n    fold_slots={spec['fold'][2]},\n"
             f"    fold_role={spec['fold'][3]},\n"
             if spec.get("fold")
+            else ""
+        )
+        + (
+            f"    ring_pages={spec['ring_pages']},\n    ring_rows={spec['ring_rows']},\n"
+            if spec.get("ring_pages")
             else ""
         )
         + ")"

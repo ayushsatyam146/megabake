@@ -257,10 +257,12 @@ def gemm_work(
     paged: bool = False,
     depth_bytes: float | None = None,
     bound_bytes: float | None = None,
+    stream_k: bool = False,
 ) -> Work:
     """A persistent tensor-core GEMM: ``tiles`` output tiles, each split
-    ``splits`` ways along K. A staged GEMM finds its first weight stage in
-    shared memory (the producer loaded it), so it starts sooner.
+    ``splits`` ways along K (or balanced across ``tree.workers`` with hybrid
+    DP + Stream-K when ``stream_k=True``). A staged GEMM finds its first weight
+    stage in shared memory (the producer loaded it), so it starts sooner.
 
     ``depth_bytes`` is what the body keeps in flight (its pipeline stages or
     its ring pages). A copy takes the mechanism's latency to arrive, so the
@@ -271,6 +273,25 @@ def gemm_work(
         cap = min(cap, depth_bytes / tree.mechanism().latency_s)
     start = rates.get("staged_start_s" if staged else "start_s", 0.0)
     fixed = rates.get("tile_s", 0.0)
+    if stream_k:
+        assert splits == 1, "stream_k and uniform split_k are mutually exclusive"
+        workers = max(1, tree.workers)
+        share = tiles / workers
+        item_fixed = fixed * share
+        if tiles % workers != 0:
+            exchange = rates.get("split_exchange_s", tree.sync.counter_round_trip_s)
+            item_fixed += exchange + rates.get("split_fixup_s", 0.0)
+        return Work(
+            name=name,
+            items=workers,
+            item_bytes=tile_bytes * share,
+            item_flops=tile_flops * share,
+            item_fixed_s=item_fixed,
+            start_s=start,
+            rate_cap=cap,
+            bound_bytes=None if bound_bytes is None else bound_bytes * share,
+            paged=paged,
+        )
     if splits > 1:
         # Each split stores FP32 partials and hands off through a counter.
         fixed += rates.get("split_exchange_s", tree.sync.counter_round_trip_s)
@@ -287,6 +308,34 @@ def gemm_work(
         rate_cap=cap,
         bound_bytes=None if bound_bytes is None else bound_bytes / splits,
         paged=paged,
+    )
+
+
+def stream_k_work(
+    name: str,
+    tree: DeviceTree,
+    *,
+    tiles: int,
+    tile_bytes: float,
+    tile_flops: float = 0.0,
+    staged: bool = False,
+    paged: bool = False,
+    depth_bytes: float | None = None,
+    bound_bytes: float | None = None,
+) -> Work:
+    """Hybrid DP + Stream-K GEMM across ``tree.workers`` leaves."""
+    return gemm_work(
+        name,
+        tree,
+        tiles=tiles,
+        tile_bytes=tile_bytes,
+        tile_flops=tile_flops,
+        splits=1,
+        staged=staged,
+        paged=paged,
+        depth_bytes=depth_bytes,
+        bound_bytes=bound_bytes,
+        stream_k=True,
     )
 
 
