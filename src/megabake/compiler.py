@@ -37,6 +37,11 @@ class CompiledVMKernel:
     compile_us: float
 
 
+def is_capturable_table_launch(compiled_kernel: Any) -> bool:
+    """Whether ``compiled_kernel`` exposes a v1 CUDAGraph table-launch binding."""
+    return False
+
+
 def compile_vm_program(
     graph: ComputeGraph,
     tree: DeviceTree,

@@ -19,8 +19,6 @@ import triton
 import triton.language as tl
 
 from ...machine import DeviceFingerprint, MachineModel, _now
-from ...runtime import make_ready, reset_ready
-from .runtime_ops import counting_grid_barrier
 
 # One CTA per SM, as the megakernel runs: request more than half the SM's
 # shared memory so no two calibration CTAs share an SM.
