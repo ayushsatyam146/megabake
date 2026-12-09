@@ -140,7 +140,24 @@ class CudaTargetBackend:
 
         return run_checks(required)
 
-    # -- code generation and compilation -------------------------------------
+    # -- TD-VM code generation and compilation -------------------------------
+
+    def compile_vm(
+        self,
+        vm: Any,
+        *,
+        device: torch.device,
+        output_dir: Path | None = None,
+    ) -> tuple[Any, Any]:
+        from .td_vm_emitter import CudaVMSession, emit_and_compile_cuda_vm
+
+        target = self.probe_target(device)
+        arch = target.architecture.replace("sm", "sm_")
+        emitted = emit_and_compile_cuda_vm(
+            vm, arch=arch, output_dir=output_dir, compile_binary=True
+        )
+        session = CudaVMSession(vm, emitted, device)
+        return emitted, session
 
     def emit(
         self,

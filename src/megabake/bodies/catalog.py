@@ -8,6 +8,8 @@ from typing import Any
 from ..graph import ComputeGraph, Region
 from .backend import TargetBackend
 from .cuda.backend import BACKEND as CUDA_BACKEND
+from .rocm.backend import BACKEND as ROCM_BACKEND
+from .tpu.backend import BACKEND as TPU_BACKEND
 from .interface import (
     BodyConfig,
     BodyProvider,
@@ -22,7 +24,7 @@ from .interface import (
 
 GENERIC: tuple[BodyProvider, ...] = ()
 # Target backends (``bodies.backend.TargetBackend``), default first.
-BACKENDS: tuple[TargetBackend, ...] = (CUDA_BACKEND,)
+BACKENDS: tuple[TargetBackend, ...] = (CUDA_BACKEND, ROCM_BACKEND, TPU_BACKEND)
 GENERATIONS: tuple[Generation, ...] = ()
 
 
