@@ -465,17 +465,27 @@ def _extract_all_ops(
 
             tiles_m = cols // 64
             total_k_tiles = tiles_m * (k_dim // 64)
-            # Universal Stream-K for non-paired narrow GEMMs (<= 1/3 SMs, e.g. Qwen2 14/60)
-            # or deep-K under-occupied GEMMs (Llama Down-proj 32/60, K=8192).
+            # Hardware-adaptive Hybrid DP + Stream-K decision from packet_graph's
+            # DeviceTree/MachineModel cost model (no hardcoded SM or K thresholds).
+            # Skip Stream-K only when the GEMM is already completely hidden inside
+            # an upstream producer's free tail SMs (rot_add >= tiles_m).
+            rot_add = gemm_rot.get(reg.region_id, 0)
+            hidden_in_producer_tail = (reg.region_id in gemm_wait) and (rot_add >= tiles_m)
+            # When a paired GEMM already overlaps its tail wave with a Stream-K
+            # consumer via per-tile publish, DP avoids 2x FP32 partial-sum traffic.
+            paired_overlapped = paired and (reg.region_id in gemm_pub)
             use_sk = (
                 bool(pkt.epilogue_flags & EpilogueFlags.STREAM_K_REDUCE)
-                and not paired
-                and total_k_tiles >= vm.num_leaves
-                and (
-                    tiles_m <= vm.num_leaves // 3
-                    or (tiles_m < vm.num_leaves and k_dim >= 4096)
-                )
+                and not hidden_in_producer_tail
+                and not paired_overlapped
+                and total_k_tiles >= vm.num_leaves * 4
+                and tiles_m < vm.num_leaves * 4
             )
+            if use_sk and paired:
+                # Producer now finishes evenly across all SMs; clear consumer rotation.
+                for cons_rid in root_consumers.get(ginfo["out_root"], ()):
+                    if cons_rid in gemm_rot:
+                        gemm_rot[cons_rid] = 0
             token_tile = pkt.tile_n if pkt.tile_n in (16, 32, 64) else 32
 
             act_slot = tensor_index.get(prog.loads[0].value_id, 0) if len(prog.loads) >= 1 else 0
@@ -523,7 +533,6 @@ def _extract_all_ops(
                 )
             vid = gemm_key_to_vid[key]
             g_idx = len(gemm_rows_raw)
-            rot_add = gemm_rot.get(reg.region_id, 0)
             # 16 columns:
             # 0:vid, 1:w0, 2:act, 3:out, 4:w1, 5:res/bias,
             # 6:f_mode, 7:f_base, 8:f_count, 9:f_w_slot, 10:f_out_slot,
@@ -735,7 +744,16 @@ def _pack_cute_tapes(
     if last_main_cid is not None:
         active_waited_cids.add(last_main_cid)
 
-    ordered_regions = main_regions + deferred_regions
+    # Precompute element counts for deferred maps so tiny <=256-elem scalar ops
+    # (e.g. StaticCache counter updates) shard across SMs in 1 parallel wave!
+    def _map_total_elems(reg: Any) -> int:
+        n = 1
+        for d in reg.program.iteration_domains:
+            if d.axis not in reg.program.reduction_axes:
+                n *= int(d.size)
+        return n
+
+    deferred_small = [(_map_total_elems(r) <= 256) for r in deferred_regions]
 
     tape_offsets: list[int] = []
     tape_data: list[list[int]] = []
@@ -744,14 +762,10 @@ def _pack_cute_tapes(
 
     for leaf in range(workers):
         tape_offsets.append(len(tape_data))
-        for r_idx_ord, reg in enumerate(ordered_regions):
+        for reg in main_regions:
             opcode, tbl_idx, aux_idx = region_dispatch[reg.region_id]
             w_off = len(wait_data)
-            if r_idx_ord >= len(main_regions):
-                # First deferred op waits once on last_main_cid; remaining deferred ops need no waits.
-                waits = [(last_main_cid, workers)] if (r_idx_ord == len(main_regions) and last_main_cid is not None) else []
-            else:
-                waits = reg_waits[reg.region_id]
+            waits = reg_waits[reg.region_id]
             for cid, thr in waits:
                 wait_data.append([cid, thr])
             my_cid = emitted_cids[reg.region_id]
@@ -760,6 +774,24 @@ def _pack_cute_tapes(
             if s_cnt:
                 signal_data.append([my_cid, 1])
             tape_data.append([opcode, w_off, len(waits), s_off, s_cnt, tbl_idx, aux_idx])
+        waited_main = False
+        small_idx = 0
+        for d_i, reg in enumerate(deferred_regions):
+            opcode, tbl_idx, _ = region_dispatch[reg.region_id]
+            if deferred_small[d_i]:
+                owner = small_idx % workers
+                small_idx += 1
+                if leaf != owner:
+                    continue
+                aux_idx = 2  # single-CTA sharded deferred map (no body_sync)
+            else:
+                aux_idx = 1  # multi-CTA deferred map (no body_sync)
+            w_off = len(wait_data)
+            waits = [(last_main_cid, workers)] if (not waited_main and last_main_cid is not None) else []
+            waited_main = True
+            for cid, thr in waits:
+                wait_data.append([cid, thr])
+            tape_data.append([opcode, w_off, len(waits), 0, 0, tbl_idx, aux_idx])
     tape_offsets.append(len(tape_data))
 
     if not tape_data:
@@ -785,6 +817,9 @@ def _emit_cute_td_vm_source(
     ring_pages = ops["ring_pages"]
     ring_rows = ops["ring_rows"]
     threads_per_block = 384 if ring_pages > 0 else 256
+    sk_sem_stride = max(256, 2 * workers)
+    flash_scratch_floats = (((ops["flash_q_bytes"] + 256) // 4 + 255) // 256) * 256
+    sk_slot_floats = max(128 * 128 * 64, 2 * workers * 128 * 64)
 
     var_defs: list[str] = []
     prep_lines: list[str] = []
@@ -862,7 +897,11 @@ def _emit_cute_td_vm_source(
         elif v["bias_features"] > 0:
             run_extra += ", bias_address=addrs[gemm_table[g, 5]]"
         if v["stream_k"]:
-            run_extra += ", split_state=(scratch_f32, counters, Int32(0), Int32(sk_sem_base + g * 256))"
+            run_extra += (
+                f", split_state=(scratch_f32, counters, "
+                f"Int32({flash_scratch_floats}) + (g & Int32(1)) * Int32({sk_slot_floats}), "
+                f"Int32(sk_sem_base) + g * Int32({sk_sem_stride}))"
+            )
         if v["has_pub"]:
             run_extra += ", publish=(counters, gemm_table[g, 11], pub_sem_base + gemm_table[g, 12])"
         if v["has_wait"]:
@@ -920,7 +959,10 @@ def _emit_cute_td_vm_source(
         prefix = "if" if vid == 0 else "elif"
         map_dispatch.append(
             f"            {prefix} vid == Int32({vid}):\n"
-            f"                {v['fn_name']}(addrs, op_table, g, block, thread, workers)"
+            f"                if aux == Int32(2):\n"
+            f"                    {v['fn_name']}(addrs, op_table, g, Int32(0), thread, Int32(1))\n"
+            f"                else:\n"
+            f"                    {v['fn_name']}(addrs, op_table, g, block, thread, workers)"
         )
 
     for v in red_variants:
@@ -1156,7 +1198,7 @@ def _run_body(
         elif op == Int32(3):
             vid = op_table[g, 0]
 {map_disp_src}
-            if s_cnt == Int32(0):
+            if s_cnt == Int32(0) and aux == Int32(0):
                 body_sync()
         elif op == Int32(4):
             vid = op_table[g, 0]
@@ -1355,16 +1397,18 @@ class CuteVMSession:
             max(16, (emitted.flash_desc_bytes + 7) // 8), dtype=torch.int64, device=device
         )
         self.workspace = torch.empty(max(256, vm.workspace.total_bytes), dtype=torch.uint8, device=device)
+        flash_scratch_floats = (((emitted.flash_q_bytes + 256) // 4 + 255) // 256) * 256
+        sk_slot_floats = max(128 * 128 * 64, 2 * vm.num_leaves * 128 * 64)
         scratch_floats = max(
             1,
             vm.workspace.scratch_float_elements,
-            128 * 128 * 64,
-            (emitted.flash_q_bytes + 256) // 4,
+            flash_scratch_floats + 2 * sk_slot_floats,
         )
         self.scratch_f32 = torch.zeros(scratch_floats, dtype=torch.float32, device=device)
         self.fold_f32 = torch.zeros(max(1, emitted.fold_float_count), dtype=torch.float32, device=device)
+        sk_sem_stride = max(256, 2 * vm.num_leaves)
         sk_sem_base = len(emitted.tape_data) + 4
-        flash_sem_base = sk_sem_base + num_gemms * 256
+        flash_sem_base = sk_sem_base + num_gemms * sk_sem_stride
         pub_sem_base = flash_sem_base + num_flashes * 64
         total_counters = pub_sem_base + max(1, emitted.pub_counter_count)
         self.counters = torch.zeros(total_counters, dtype=torch.int32, device=device)

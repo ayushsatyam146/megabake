@@ -953,7 +953,7 @@ def emit_flash_decode_fn(
     max_splits = 1
     full_rows = 0
     if rows < workers and capacity >= 256:
-        max_splits = min(8, workers // max(1, rows))
+        max_splits = min(16, workers // max(1, rows))
         full_rows = 0
     elif rows > workers and rows <= 2 * workers and capacity >= 256:
         rem = rows % workers
@@ -970,18 +970,38 @@ def emit_flash_decode_fn(
         else (batch * max_splits)
     )
 
-    # Compute FlashDecodeSm90 tile_n & smem split inside storage.data[ring_a_bytes : shared_capacity]
+    # Compute FlashDecodeSm90 (num_stages, tile_n) adaptively from available SMEM
+    # to maximize TMA pipeline depth (3-4 stages) for hiding HBM latency.
     from .fa4_kernel import DESCRIPTOR_BYTES, FlashDecodeSm90
 
-    num_stages = 2
     avail_smem = shared_capacity - ring_a_bytes
-    flash_shared_bytes = ((FlashDecodeSm90.shared_bytes_for(head_dim, 2) + 1023) // 1024) * 1024
-    lent_bytes = max(32 * 1024, avail_smem - flash_shared_bytes - 1024)
     if max_splits > 1 and full_rows == 0:
         tile_n = 64
+        num_stages = 2
+        for cand_stages in (4, 3, 2):
+            f_sb = ((FlashDecodeSm90.shared_bytes_for(head_dim, cand_stages) + 1023) // 1024) * 1024
+            if 2 * cand_stages * tile_n * head_dim * 2 <= avail_smem - f_sb - 1024:
+                num_stages = cand_stages
+                break
+        flash_shared_bytes = ((FlashDecodeSm90.shared_bytes_for(head_dim, num_stages) + 1023) // 1024) * 1024
     else:
-        tile_n = min(224, lent_bytes // (4 * head_dim * 2)) // 16 * 16
-        tile_n = max(64, tile_n)
+        target_tile_n = 128 if head_dim <= 64 else 96
+        num_stages = 2
+        tile_n = 64
+        chosen = False
+        for cand_stages in (4, 3):
+            f_sb = ((FlashDecodeSm90.shared_bytes_for(head_dim, cand_stages) + 1023) // 1024) * 1024
+            if 2 * cand_stages * target_tile_n * head_dim * 2 <= avail_smem - f_sb - 1024:
+                num_stages = cand_stages
+                tile_n = target_tile_n
+                flash_shared_bytes = f_sb
+                chosen = True
+                break
+        if not chosen:
+            flash_shared_bytes = ((FlashDecodeSm90.shared_bytes_for(head_dim, 2) + 1023) // 1024) * 1024
+            lent_bytes = max(32 * 1024, avail_smem - flash_shared_bytes - 1024)
+            tile_n = min(224, lent_bytes // (4 * head_dim * 2)) // 16 * 16
+            tile_n = max(64, tile_n)
 
     q_buf_bytes = ((virtual_batches * q_heads_pad * head_dim * 2 + 127) // 128) * 128
     o_partial_bytes = q_buf_bytes if (max_splits > 1 or needs_group_unpad) else 0
@@ -1105,8 +1125,9 @@ def emit_flash_decode_fn(
         split_setup = f"""    n_blocks = (keys + Int32({tile_n}) - Int32(1)) // Int32({tile_n})
     active_splits = Int32(1)
     if keys >= Int32(256):
-        if n_blocks > Int32(1):
-            active_splits = n_blocks if n_blocks < Int32({max_splits}) else Int32({max_splits})
+        _des = n_blocks // Int32({num_stages})
+        if _des > Int32(1):
+            active_splits = _des if _des < Int32({max_splits}) else Int32({max_splits})
     active_total = Int32({rows}) * active_splits
     write_split = Int32(0)
     if active_splits > Int32(1):
@@ -1118,8 +1139,9 @@ def emit_flash_decode_fn(
 """ if scatters else f"""    n_blocks = (keys + Int32({tile_n}) - Int32(1)) // Int32({tile_n})
     active_splits = Int32(1)
     if keys >= Int32(256):
-        if n_blocks > Int32(1):
-            active_splits = n_blocks if n_blocks < Int32({max_splits}) else Int32({max_splits})
+        _des = n_blocks // Int32({num_stages})
+        if _des > Int32(1):
+            active_splits = _des if _des < Int32({max_splits}) else Int32({max_splits})
     active_total = Int32({rows}) * active_splits
 """
         item_decode = f"""        row = item // active_splits
