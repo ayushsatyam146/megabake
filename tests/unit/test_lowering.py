@@ -33,7 +33,6 @@ from megabake.lowering import (
     lower_semantics,
     semantic_coverage,
 )
-from megabake.plan import SearchBudget, search_plans
 from megabake.regions import form_regions
 
 
@@ -864,17 +863,12 @@ def test_task23_unfamiliar_norm_and_fork_join_plan_generically():
         supports_tma=True,
         supports_wgmma=True,
     )
-    policy = SelectionPolicy(allow_tuned=False)
     for model, value in (
         (NormVariant(), torch.randn(3, 7)),
         (ForkJoin(), torch.randn(3, 7)),
     ):
         graph = form_regions(lower_semantics(_import(model, value)))
         assert semantic_coverage(graph)["unresolved"] == 0
-        result = search_plans(graph, target, policy, SearchBudget(evaluator=None))
-        assert result.candidates
-        assert all(candidate.status == "unmeasured" for candidate in result.candidates)
-        assert all("generic/" in candidate.description for candidate in result.candidates)
 
 
 def test_task23_runtime_gather_uses_validated_conservative_read_domain():
@@ -891,33 +885,6 @@ def test_task23_runtime_gather_uses_validated_conservative_read_domain():
     assert isinstance(program, TensorProgram)
     assert program.family == "elementwise"
     assert isinstance(program.loads[1].axes[1], DataIndex)
-    target = TargetFacts(
-        architecture="sm90a",
-        threads_per_warp=32,
-        max_threads_per_cta=1024,
-        max_shared_memory_per_cta=232_448,
-        max_registers_per_thread=255,
-        multiprocessor_count=60,
-        supports_tma=True,
-        supports_wgmma=True,
-    )
-    result = search_plans(
-        graph, target, SelectionPolicy(allow_tuned=False), SearchBudget(evaluator=None)
-    )
-    candidate = result.candidates[0]
-    assert candidate.plan is not None
-    gather_tile = next(
-        tile_map
-        for tile_map in candidate.plan.tile_maps
-        if operation.id in tile_map.body.semantic.source_op_ids
-    )
-    source_tile = next(
-        tile
-        for access in gather_tile.accesses
-        for tile in access.inputs
-        if tile.value_id == "value:arg0_1"
-    )
-    assert source_tile.shape[1] == 3
 
 
 class _ScatterPadCopy(torch.nn.Module):

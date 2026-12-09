@@ -44,9 +44,6 @@ name = "pytorch-cu130"
 url = "https://download.pytorch.org/whl/cu130"
 explicit = true
 
-[project.scripts]
-megabake = "megabake.main:main"
-
 [project.entry-points."torch_dynamo_backends"]
 megabake = "megabake.frontend:default_backend"
 
@@ -58,10 +55,6 @@ megabake = ["devices/*.yaml"]
 
 [tool.ruff]
 line-length = 100
-extend-exclude = [
-    # These snapshots are hash-pinned and must remain byte-for-byte identical to upstream.
-    "src/megabake/bodies/cuda/sm90/cutlass_upstream",
-]
 
 [tool.ruff.lint]
 extend-ignore = [

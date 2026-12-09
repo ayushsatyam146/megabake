@@ -128,66 +128,11 @@ class CudaTargetBackend:
         return supports_norm_absorption(target)
 
     def cache_key_data(self, target: TargetFacts | None = None) -> Mapping[str, Any]:
-        """Generation-time knobs of the CUDA bodies and codegen, and the
-        CUTLASS version, that change a kernel beyond its plan."""
+        """Toolchain and backend knobs that change generated kernels."""
         from .platform import cutlass
-        from .runtime_ops import WEIGHT_STREAM_STAGES, producer_ring_pages, producer_warp_enabled
 
-        environ = os.environ
-        quack = environ.get("MEGABAKE_QUACK_GEMM", "1")
         return {
             "cutlass": str(getattr(cutlass, "__version__", "unknown")),
-            "dispatch_opt_version": 5,
-            "weight_stream_stages": WEIGHT_STREAM_STAGES,
-            "producer_warp": producer_warp_enabled(),
-            # quack GEMM bodies (sm90/quack_gemm.py) and their shell knobs.
-            "quack_gemm": (
-                quack,
-                environ.get("MEGABAKE_QUACK_RING"),
-                environ.get("MEGABAKE_QUACK_SHARED_BYTES"),
-                environ.get("MEGABAKE_QUACK_PRODUCER", "0"),
-                environ.get("MEGABAKE_QUACK_PREFETCH", "0"),
-                environ.get("MEGABAKE_QUACK_PREFETCH_ROW_BYTES", "512"),
-                environ.get("MEGABAKE_QUACK_SPLIT_K", "1"),
-                environ.get("MEGABAKE_QUACK_STREAM_K", "1"),
-                environ.get("MEGABAKE_STRIDED_PHASES", "1" if quack == "1" else "0"),
-                environ.get("MEGABAKE_ADD_RESIDUAL", "1"),
-                environ.get("MEGABAKE_FLASH_TAIL_SPLIT", "1"),
-            ),
-            # The ring with split-K and wide token tiles changes splits and the producer.
-            "ring_split": environ.get("MEGABAKE_RING_SPLIT", "1"),
-            # The spread split-K fixup changes every split GEMM's kernel.
-            "split_spread": environ.get("MEGABAKE_SPLIT_SPREAD", "1"),
-            # Sibling GEMMs (q, k, v) split jointly to share one wave.
-            "sibling_splits": environ.get("MEGABAKE_SIBLING_SPLITS", "auto"),
-            # Decode attention's load parallelism knobs change its body.
-            "attention_loads": (
-                environ.get("MEGABAKE_FLASH_STAGES"),
-                environ.get("MEGABAKE_FLASH_TILE_N"),
-                environ.get("MEGABAKE_ATTENTION_SCORE_UNROLL"),
-                environ.get("MEGABAKE_ATTENTION_VALUE_VECTOR"),
-                environ.get("MEGABAKE_ATTENTION_VALUE_UNROLL"),
-                environ.get("MEGABAKE_ATTENTION_STAGED"),
-                environ.get("MEGABAKE_ATTENTION_STAGES"),
-                environ.get("MEGABAKE_ATTENTION_MAX_CHUNKS"),
-                environ.get("MEGABAKE_ATTENTION_FORCE_CHUNKS"),
-            ),
-            "ring_pages": producer_ring_pages(),
-            "stall_inject_ring": environ.get("MEGABAKE_STALL_INJECT_RING"),
-            # Folded norms change the schedule and every GEMM epilogue.
-            "norm_fold": environ.get("MEGABAKE_NORM_FOLD", "0"),
-            # Interval-wide GEMV rows change the q, k and v bodies.
-            "gemv_interval_rows": environ.get("MEGABAKE_GEMV_INTERVAL_ROWS", "1"),
-            # Forced split-K changes the selected GEMM bodies.
-            "split_k_force": environ.get("MEGABAKE_SPLIT_K_FORCE"),
-            # CTA balancing changes every phase's rotation.
-            "balance_ctas": environ.get("MEGABAKE_BALANCE_CTAS", "0"),
-            # GEMV bodies change the selected bodies of narrow decode GEMMs.
-            "gemv": (
-                environ.get("MEGABAKE_GEMV", "1"),
-                environ.get("MEGABAKE_GEMV_MIN_ROWS"),
-                environ.get("MEGABAKE_GEMV_MAX_ROWS"),
-            ),
         }
 
     def doctor_checks(self, required: str) -> list[Any]:

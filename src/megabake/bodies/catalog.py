@@ -6,10 +6,8 @@ from __future__ import annotations
 from typing import Any
 
 from ..graph import ComputeGraph, Region
-from .cuda import sm80, sm90, sm100
 from .backend import TargetBackend
 from .cuda.backend import BACKEND as CUDA_BACKEND
-from .cuda.generic import GenericBodyProvider
 from .interface import (
     BodyConfig,
     BodyProvider,
@@ -22,10 +20,10 @@ from .interface import (
     validate_body_config,
 )
 
-GENERIC: tuple[BodyProvider, ...] = (GenericBodyProvider(),)
+GENERIC: tuple[BodyProvider, ...] = ()
 # Target backends (``bodies.backend.TargetBackend``), default first.
 BACKENDS: tuple[TargetBackend, ...] = (CUDA_BACKEND,)
-GENERATIONS: tuple[Generation, ...] = (sm80.GENERATION, sm90.GENERATION, sm100.GENERATION)
+GENERATIONS: tuple[Generation, ...] = ()
 
 
 def default_backend() -> TargetBackend:

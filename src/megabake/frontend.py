@@ -667,10 +667,6 @@ def make_backend(**options: Any) -> Callable[..., Any]:
     validated_options = _validate_options(options)
     cache = CaptureCache()
     plan_cache = None
-    if validated_options["cache"]:
-        from .cache import PlanCache
-
-        plan_cache = PlanCache()
     contexts: list[CaptureContext] = []
 
     def prepare(

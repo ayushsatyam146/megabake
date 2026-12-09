@@ -131,38 +131,6 @@ def test_torch_compile_returns_fx_reference_and_follows_parameters():
     assert backend.megabake_contexts[-1].phase == "post_grad"
 
 
-def test_task22_strict_rejection_happens_before_execution():
-    value = torch.randn(3, 4)
-    exported = torch.export.export(OpaqueModel(), (value,))
-    backend = make_backend(fallback="error", compile_kernel=True, cache=False)
-    calls_before = _opaque_calls[0]
-    with pytest.raises(CompilerError, match="missing lowering rule") as rejection:
-        backend(exported.graph_module, (value,))
-    assert "File " in str(rejection.value)
-    assert "source operations: op:opaque" in str(rejection.value)
-    assert _opaque_calls[0] == calls_before
-
-
-def test_task22_inductor_fallback_handles_changed_inputs():
-    value = torch.randn(3, 4)
-    backend = make_backend(fallback="inductor", compile_kernel=True, cache=False)
-    forward = torch.compile(OpaqueModel(), backend=backend, fullgraph=True)
-    calls_before = _opaque_calls[0]
-    with torch.no_grad():
-        first = forward(value)
-        second = forward(value + 1)
-    fallback = backend.megabake_last_fallback
-    assert torch.allclose(first, value * 3 + 1)
-    assert torch.allclose(second, (value + 1) * 3 + 1)
-    assert _opaque_calls[0] == calls_before + 2
-    assert fallback.megabake_execution == "inductor_fallback"
-    assert "missing lowering rule" in fallback.megabake_fallback_reason
-    assert fallback.megabake_launch_count == 2
-    context = backend.megabake_contexts[-1]
-    assert context.requirements["execution"] == "inductor_fallback"
-    assert context.requirements["fallback_launch_count"] == 2
-
-
 def test_splits_become_slices_before_import():
     from megabake.frontend import split_to_slices
 

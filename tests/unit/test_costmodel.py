@@ -209,8 +209,6 @@ def test_split_pays_only_where_the_edge_is_far_from_saturated():
 
 
 def test_serial_split_fixup_and_flash_stage_rates_enter_the_model():
-    from megabake.bodies.cuda.sm90.flash_attention import stage_depth_seconds
-
     rates = {
         **TREE.bodies,
         "gemm": {**TREE.body("gemm"), "split_fixup_s": 2e-6},
@@ -218,7 +216,6 @@ def test_serial_split_fixup_and_flash_stage_rates_enter_the_model():
     }
     tree = replace(TREE, bodies=rates)
     assert split_fixup_seconds(tree, 4) == pytest.approx(3 * 2e-6)
-    assert stage_depth_seconds(tree, 4) == pytest.approx(2 * 3e-6)
     split = gemm_work("gemm", tree, tiles=2, tile_bytes=1024, splits=4)
     whole = gemm_work("gemm", tree, tiles=2, tile_bytes=1024)
     # One fixup per tile, spread over the tile's four split items.
@@ -234,7 +231,7 @@ def test_serial_split_fixup_and_flash_stage_rates_enter_the_model():
         keys=100,
         heads=1,
         head_dim=64,
-        item_extra_s=stage_depth_seconds(tree, 4),
+        item_extra_s=2 * 3e-6,
     )
     shallow = attention_work(
         "attention",
@@ -244,6 +241,6 @@ def test_serial_split_fixup_and_flash_stage_rates_enter_the_model():
         keys=100,
         heads=1,
         head_dim=64,
-        item_extra_s=stage_depth_seconds(tree, 2),
+        item_extra_s=0.0,
     )
     assert deep.item_fixed_s - shallow.item_fixed_s == pytest.approx(2 * 3e-6)
