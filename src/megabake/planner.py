@@ -862,7 +862,7 @@ def kernel_staging_contract(plan: Any) -> StagingContract | None:
 
 
 def producer_possible(plan: Any) -> bool:
-    """Whether codegen can give the plan a producer warpgroup."""
+    """Whether codegen can give the plan a staged producer role."""
     return kernel_staging_contract(plan) is not None
 
 

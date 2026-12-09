@@ -100,16 +100,20 @@ class LaunchMetadata:
     # row hold its float and counter offsets.
     phase_float_elements: int = 0
     phase_counter_count: int = 0
-    # Producer warp (X1.1): one extra warpgroup after threads_per_block,
-    # outside every CTA-wide barrier, whose first warp produces.
-    producer_warp: bool = False
+    # Extra worker threads supplied by the backend outside CTA-wide barriers
+    # (e.g. a staged producer role) added onto threads_per_block.
+    extra_threads: int = 0
     # Weight pages of the producer's ring per CTA.
     ring_pages: int = 0
     folded_region_ids: tuple[str, ...] = ()
 
     @property
+    def producer_warp(self) -> bool:
+        return self.extra_threads > 0
+
+    @property
     def launch_threads(self) -> int:
-        return self.threads_per_block + (128 if self.producer_warp else 0)
+        return self.threads_per_block + self.extra_threads
 
 
 @dataclass(frozen=True)

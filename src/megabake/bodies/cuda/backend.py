@@ -243,7 +243,7 @@ class CudaTargetBackend:
 
         with (
             consumer_cta_sync(generated.launch.threads_per_block)
-            if generated.launch.producer_warp
+            if generated.launch.extra_threads > 0
             else contextlib.nullcontext()
         ):
             return cute.compile(module.launch, *session.compile_arguments)

@@ -2814,7 +2814,7 @@ def launch(
         gemm_splits=tuple(gemm_splits),
         phase_float_elements=float_elements,
         phase_counter_count=counter_count,
-        producer_warp=role_split,
+        extra_threads=128 if role_split else 0,
         ring_pages=ring_pages,
         folded_region_ids=tuple(
             sorted({plan.phases[idx].region_id for idx in folded_norm_phases})

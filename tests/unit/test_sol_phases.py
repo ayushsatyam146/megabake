@@ -59,3 +59,55 @@ def test_fold_limits_are_priced_on_a_device(monkeypatch):
     assert _fold_round_limits(slow, 132) == (4, 8)
     monkeypatch.setenv("MEGABAKE_FOLD_PRICED", "0")
     assert _fold_round_limits(slow, 132) == (2, 6)
+
+
+def test_unified_counted_env_switch(monkeypatch):
+    from megabake.schedule import counted_gemm_enabled, counted_gemv_enabled
+
+    monkeypatch.delenv("MEGABAKE_COUNTED_GEMM", raising=False)
+    monkeypatch.delenv("MEGABAKE_COUNTED_GEMV", raising=False)
+    monkeypatch.setenv("MEGABAKE_COUNTED", "0")
+    assert not counted_gemm_enabled() and not counted_gemv_enabled()
+    monkeypatch.setenv("MEGABAKE_COUNTED_GEMM", "1")
+    assert counted_gemm_enabled() and not counted_gemv_enabled()
+    monkeypatch.setenv("MEGABAKE_COUNTED", "1")
+    monkeypatch.setenv("MEGABAKE_COUNTED_GEMV", "0")
+    assert counted_gemm_enabled() and not counted_gemv_enabled()
+
+
+def test_device_tree_drives_split_and_stream_k_across_sm_counts():
+    from megabake.bodies.cuda.sm90.flash_attention import flash_decode_split_plan
+    from megabake.costmodel import Interval, gemm_work, interval_time, stream_k_work
+
+    h100 = load_spec("h100")
+    mig = load_spec("h200-mig-3g71gb")
+    assert h100.workers == 132 and mig.workers == 60
+
+    split_h100 = flash_decode_split_plan(
+        batch=8, query_heads=32, kv_heads=8, capacity=2048, head_dim=64, workers=h100.workers, tree=h100
+    )
+    split_mig = flash_decode_split_plan(
+        batch=8, query_heads=32, kv_heads=8, capacity=2048, head_dim=64, workers=mig.workers, tree=mig
+    )
+    assert split_h100 != split_mig and split_h100[0] >= split_mig[0]
+
+    # Stream-K spreads tiles across tree.workers and beats unsplit DP when tiles < workers.
+    tile_bytes = 64 * 8192 * 2
+    tile_flops = 2.0 * 32 * 64 * 8192
+    for tree in (h100, mig):
+        dp = gemm_work("dp", tree, tiles=32, tile_bytes=tile_bytes, tile_flops=tile_flops)
+        sk = stream_k_work("sk", tree, tiles=32, tile_bytes=tile_bytes, tile_flops=tile_flops)
+        assert sk.items == tree.workers and dp.items == 32
+        dp_t = interval_time(Interval((dp,), tree.workers, "none"), tree).critical_s
+        sk_t = interval_time(Interval((sk,), tree.workers, "none"), tree).critical_s
+        assert sk_t < dp_t
+
+    sk_h100 = interval_time(
+        Interval((stream_k_work("sk", h100, tiles=32, tile_bytes=tile_bytes, tile_flops=tile_flops),), h100.workers, "none"),
+        h100,
+    ).critical_s
+    sk_mig = interval_time(
+        Interval((stream_k_work("sk", mig, tiles=32, tile_bytes=tile_bytes, tile_flops=tile_flops),), mig.workers, "none"),
+        mig,
+    ).critical_s
+    assert sk_h100 < sk_mig

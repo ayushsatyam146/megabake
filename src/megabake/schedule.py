@@ -421,20 +421,20 @@ def make_phase_schedule(
 def counted_gemm_enabled() -> bool:
     """A decode GEMM whose activation is exactly another GEMM's output joins
     that GEMM's interval and waits per K tile on the producer's tile counters
-    (MEGABAKE_COUNTED_GEMM=0: a grid barrier as before)."""
+    (MEGABAKE_COUNTED=0 or MEGABAKE_COUNTED_GEMM=0: a grid barrier)."""
     import os
 
-    return os.environ.get("MEGABAKE_COUNTED_GEMM", "1") == "1"
+    return os.environ.get("MEGABAKE_COUNTED_GEMM", os.environ.get("MEGABAKE_COUNTED", "1")) == "1"
 
 
 def counted_gemv_enabled() -> bool:
     """A decode GEMV whose activation is exactly one producer's output (a
     GEMM or decode attention) joins the producer's interval and waits per K
-    block on the producer's tile or head counters (MEGABAKE_COUNTED_GEMV=0:
-    a grid barrier as before)."""
+    block on the producer's tile or head counters (MEGABAKE_COUNTED=0 or
+    MEGABAKE_COUNTED_GEMV=0: a grid barrier)."""
     import os
 
-    return os.environ.get("MEGABAKE_COUNTED_GEMV", "1") == "1"
+    return os.environ.get("MEGABAKE_COUNTED_GEMV", os.environ.get("MEGABAKE_COUNTED", "1")) == "1"
 
 
 def _preloads_across_barrier(phases: Sequence[ScheduledPhase]) -> bool:

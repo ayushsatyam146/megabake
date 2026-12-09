@@ -850,10 +850,9 @@ def compile_plan(
             if current_plan.mapping is not None:
                 # The mapping as emitted: codegen fits the producer's ring to
                 # the shared memory it has, and may drop the producer.
-                # (A quack launch keeps an idle producer warpgroup: no ring.)
                 current_plan = with_emitted_staging(
                     current_plan,
-                    generated.launch.producer_warp and generated.launch.ring_pages > 0,
+                    generated.launch.extra_threads > 0 and generated.launch.ring_pages > 0,
                     generated.launch.ring_pages,
                 )
             try:

@@ -78,11 +78,12 @@ def make_plan_key(
         "stall_inject": stall_inject_phase(),
         # The device tree's digest: the planner's choices follow its numbers.
         "device": device,
+        "counted": os.environ.get("MEGABAKE_COUNTED", "1"),
         "counted_batch": os.environ.get("MEGABAKE_COUNTED_BATCH", "1"),
         # Counted GEMMs change the schedule's barriers.
-        "counted_gemm": os.environ.get("MEGABAKE_COUNTED_GEMM", "1"),
+        "counted_gemm": os.environ.get("MEGABAKE_COUNTED_GEMM", os.environ.get("MEGABAKE_COUNTED", "1")),
         # Counted GEMVs drop the barriers before o and down projections.
-        "counted_gemv": os.environ.get("MEGABAKE_COUNTED_GEMV", "1"),
+        "counted_gemv": os.environ.get("MEGABAKE_COUNTED_GEMV", os.environ.get("MEGABAKE_COUNTED", "1")),
         # Generation-time knobs and toolchain of the target's backend.
         "backend": _backend_data(plan),
     }
