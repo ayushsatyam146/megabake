@@ -677,8 +677,10 @@ def _count_edges(
             union_anc: set[str] = set()
             for prod_reg in sources:
                 prod_phase = interval_map[prod_reg]
-                if prod_phase.recompute or (
-                    prod_phase.counted and not prod_phase.body.sync.supports_dual_count
+                if (
+                    prod_phase.recompute
+                    or prod_phase.folded
+                    or (prod_phase.counted and not prod_phase.body.sync.supports_dual_count)
                 ):
                     can_merge = False
                     break

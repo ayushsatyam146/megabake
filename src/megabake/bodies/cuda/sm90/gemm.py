@@ -219,7 +219,7 @@ def add_residual_enabled() -> bool:
     return (
         os.environ.get(
             "MEGABAKE_ADD_RESIDUAL",
-            "1" if os.environ.get("MEGABAKE_QUACK_GEMM") == "1" else "0",
+            "1" if os.environ.get("MEGABAKE_QUACK_GEMM", "1") == "1" else "0",
         )
         == "1"
     )
@@ -1228,7 +1228,11 @@ def plan_splits(
     from .quack_table import uses_producer_ring
 
     use_quack = quack_gemm_enabled()
-    staged = uses_producer_ring() if use_quack else (token_rows in ring_token_rows() and producer_warp_enabled())
+    staged = (
+        uses_producer_ring(token_rows)
+        if use_quack
+        else (token_rows in ring_token_rows() and producer_warp_enabled())
+    )
     if staged and not ring_split_enabled():
         # Keep the producer. Its gain is run-ahead: the next interval's weights
         # load during norms, attention and barriers. The per-interval model

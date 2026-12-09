@@ -24,9 +24,13 @@ PROVIDER_NAME = "quack_sm90"
 USES_PRODUCER_RING = True
 
 
-def uses_producer_ring() -> bool:
-    """MEGABAKE_QUACK_RING=1 runs quack GEMMs on the persistent WeightRing."""
-    return os.environ.get("MEGABAKE_QUACK_RING", "0") == "1"
+def uses_producer_ring(token_rows: int | None = None) -> bool:
+    """Run quack GEMMs on the persistent WeightRing for small token tiles (<= 16),
+    unless explicitly overridden via MEGABAKE_QUACK_RING=0/1."""
+    explicit = os.environ.get("MEGABAKE_QUACK_RING")
+    if explicit is not None:
+        return explicit == "1"
+    return token_rows is not None and token_rows <= 16
 
 # The shell uses otherwise idle body warps to prefetch the next table GEMM's
 # weights into L2 while this phase runs (quack_gemm.run_table).

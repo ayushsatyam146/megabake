@@ -35,7 +35,7 @@ def _assert_tuned_projections(compiled, layers: int = 30, decode_gemvs: int = 0)
     warp_rows = sum(is_warp_row_body(phase.body) for phase in compiled.plan.phases)
     assert warp_rows == decode_gemvs
     # MEGABAKE_QUACK_GEMM=1 runs the table GEMMs on quack's Hopper GEMM.
-    gemm = "quack_sm90" if os.environ.get("MEGABAKE_QUACK_GEMM") == "1" else "g0_range"
+    gemm = "quack_sm90" if os.environ.get("MEGABAKE_QUACK_GEMM", "1") == "1" else "g0_range"
     assert providers.count(gemm) + decode_gemvs == 6 * layers + 1
     assert not any(phase.body.name == "generic_contraction" for phase in compiled.plan.phases)
     assert compiled.plan.launch.grid_size == compiled.resources.max_cooperative_workers

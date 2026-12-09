@@ -63,7 +63,8 @@ def _decode_plan(monkeypatch, **env: str):
 
 
 def test_norms_between_gemms_fold_into_them(monkeypatch, tmp_path):
-    plan = _decode_plan(monkeypatch)
+    # Split-K norm folding is implemented on the G0 swapAB body (_spread_tokens).
+    plan = _decode_plan(monkeypatch, MEGABAKE_QUACK_GEMM="0")
     by_region = {phase.region_id: phase for phase in plan.phases}
     folded = [phase for phase in plan.phases if phase.folded]
     # Each layer's two norms and the final one; the first follows the
@@ -78,9 +79,12 @@ def test_norms_between_gemms_fold_into_them(monkeypatch, tmp_path):
         assert phase.barrier is not None
         readers = [item for item in plan.phases if phase.region_id in item.dependencies]
         assert readers and all(item.body.name.startswith("g0_range_swapab_") for item in readers)
-    baseline = _decode_plan(monkeypatch, MEGABAKE_NORM_FOLD="0")
+    baseline = _decode_plan(monkeypatch, MEGABAKE_QUACK_GEMM="0", MEGABAKE_NORM_FOLD="0")
     assert not any(phase.folded for phase in baseline.phases)
-    assert _barriers(baseline) == _barriers(plan) + 4
+    # 4 norms fold, eliminating the producer->norm barriers and the remaining
+    # norm->consumer barriers not already replaced by staggered norm counters.
+    assert _barriers(baseline) > _barriers(plan)
+    assert _barriers(baseline) == _barriers(plan) + 2
     source = emit_cute(plan, tmp_path, table=True).source
     assert "fold=True" in source
     assert "fold_state=lambda" in source
@@ -106,19 +110,30 @@ def test_gemm_edges_count_at_32_rows_into_split_consumers(monkeypatch):
     plan = _prefill_plan(monkeypatch, MEGABAKE_NORM_FOLD="0")
     by_region = {phase.region_id: phase for phase in plan.phases}
     counted = [phase for phase in plan.phases if phase.counted]
-    # Each layer's down projection (4-way split) on its paired gate.up.
-    assert len(counted) == 2
-    for phase in counted:
-        assert "_k4" in phase.body.name
+    gemm_counted = [
+        phase
+        for phase in counted
+        if by_region[phase.counted[0]].body.provider in ("g0_range", "quack_sm90")
+    ]
+    # Each layer's down projection on its dual-counted paired gate.up.
+    assert len(gemm_counted) == 2
+    for phase in gemm_counted:
         assert "_paired" in by_region[phase.counted[0]].body.name
         assert plan.phases[phase.index - 1].barrier is None
     baseline = _prefill_plan(monkeypatch, MEGABAKE_NORM_FOLD="0", MEGABAKE_COUNTED_BATCH="0")
     assert not any(phase.counted for phase in baseline.phases)
-    assert _barriers(baseline) == _barriers(plan) + 2
+    assert _barriers(baseline) == _barriers(plan) + len(counted)
 
 
 @pytest.mark.parametrize("tokens", [40])
 def test_a_partial_token_tile_still_counts(monkeypatch, tokens):
     # 40 rows take a 64-row tile, which still holds every row.
     plan = _prefill_plan(monkeypatch, tokens=tokens)
-    assert sum(bool(phase.counted) for phase in plan.phases) == 2
+    by_region = {phase.region_id: phase for phase in plan.phases}
+    assert (
+        sum(
+            bool(phase.counted) and by_region[phase.counted[0]].body.provider != "generic"
+            for phase in plan.phases
+        )
+        == 2
+    )

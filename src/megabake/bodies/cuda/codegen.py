@@ -1655,12 +1655,13 @@ def _emit_table_module(
     # warpgroup, so one extra warp would cap every thread at 168 registers;
     # setmaxnreg moves them to the body warpgroups instead (_split_roles).
     token_rows = {tile[1] for tile in gemm_kernel_tiles.values()}
+    uniform_token_rows = next(iter(token_rows)) if len(token_rows) == 1 else None
     producer = (
         has_gemm
         and (
             gemm_impl is None
             or (
-                gemm_impl.uses_producer_ring()
+                gemm_impl.uses_producer_ring(uniform_token_rows)
                 if hasattr(gemm_impl, "uses_producer_ring")
                 else getattr(gemm_impl, "USES_PRODUCER_RING", True)
             )
@@ -2045,7 +2046,7 @@ def _emit_table_module(
     stride_columns: dict[int, int] = {}
     if os.environ.get(
         "MEGABAKE_STRIDED_PHASES",
-        "1" if os.environ.get("MEGABAKE_QUACK_GEMM", "0") == "1" else "0",
+        "1" if os.environ.get("MEGABAKE_QUACK_GEMM", "1") == "1" else "0",
     ) == "1":
         workers = plan.launch.grid_size
         group: list[Any] = []

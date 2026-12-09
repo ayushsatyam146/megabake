@@ -53,7 +53,7 @@ def _quack() -> bool:
     """MEGABAKE_QUACK_GEMM=1 runs the table GEMMs on quack's Hopper GEMM, which
     has no producer ring, split-K, weight streaming or norm folding: tests of
     those G0 features check only their numerics under it."""
-    return os.environ.get("MEGABAKE_QUACK_GEMM") == "1"
+    return os.environ.get("MEGABAKE_QUACK_GEMM", "1") == "1"
 
 
 def _assert_tuned_table_projections(backend) -> None:

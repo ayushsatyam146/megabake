@@ -91,8 +91,8 @@ QUACK_TABLE_SHARED_BYTES = int(os.environ.get("MEGABAKE_QUACK_SHARED_BYTES", 160
 
 
 def quack_gemm_enabled() -> bool:
-    """MEGABAKE_QUACK_GEMM=1 routes table-launched Hopper GEMMs to this body."""
-    return os.environ.get("MEGABAKE_QUACK_GEMM", "0") == "1"
+    """MEGABAKE_QUACK_GEMM=1 (default) routes table-launched Hopper swapAB GEMMs to this body."""
+    return os.environ.get("MEGABAKE_QUACK_GEMM", "1") == "1"
 
 
 def quack_shared_storage(capacity: int, ring_pages: int = 0):

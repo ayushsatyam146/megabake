@@ -134,7 +134,7 @@ class CudaTargetBackend:
         from .runtime_ops import WEIGHT_STREAM_STAGES, producer_ring_pages, producer_warp_enabled
 
         environ = os.environ
-        quack = environ.get("MEGABAKE_QUACK_GEMM", "0")
+        quack = environ.get("MEGABAKE_QUACK_GEMM", "1")
         return {
             "cutlass": str(getattr(cutlass, "__version__", "unknown")),
             "dispatch_opt_version": 5,
@@ -143,6 +143,7 @@ class CudaTargetBackend:
             # quack GEMM bodies (sm90/quack_gemm.py) and their shell knobs.
             "quack_gemm": (
                 quack,
+                environ.get("MEGABAKE_QUACK_RING"),
                 environ.get("MEGABAKE_QUACK_SHARED_BYTES"),
                 environ.get("MEGABAKE_QUACK_PRODUCER", "0"),
                 environ.get("MEGABAKE_QUACK_PREFETCH", "0"),
