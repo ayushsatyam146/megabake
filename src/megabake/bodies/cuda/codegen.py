@@ -847,6 +847,7 @@ def _emit_table_module(
     gemm_wait_bases: dict[int, int] = {}
     gemm_wait_modes: dict[int, int] = {}
     gemv_wait_bases: dict[int, int] = {}
+    gemv_wait_modes: dict[int, int] = {}
     wait_blocks: dict[int, int] = {}
     wait_counters = 0
     phase_of_region = {phase.region_id: phase for phase in plan.phases}
@@ -860,14 +861,15 @@ def _emit_table_module(
         producer_index = phase_of_region[phase.counted[0]].index
         offset = STALL_COUNTER_SLOTS + wait_counters
         block = counter_block(producer)
-        column_tiles = producer.program.family == "contraction" and block > 0
+        column_tiles = producer.program.family in ("contraction", "reduction") and block > 0
         if column_tiles:
             publish_bases[producer_index] = offset
         elif counted_attention_producer(producer):
             head_publish_bases[producer_index] = offset
         else:
             raise UnsupportedCodegen(f"phase {phase.index} counts on an unsupported producer")
-        consumer_rows = selected[phase.region_id].program.store.shape[0]
+        consumer_program = selected[phase.region_id].program
+        consumer_rows = consumer_program.store.shape[0]
         if sync.wait_mechanism in ("ring", "table"):
             if sync.required_wait_block and block != sync.required_wait_block:
                 raise UnsupportedCodegen(
@@ -875,11 +877,26 @@ def _emit_table_module(
                 )
             gemm_wait_bases[phase.index] = offset
             gemm_wait_modes[phase.index] = (
-                2 if column_tiles else 1 + consumer_rows
+                2
+                if producer.program.family == "contraction"
+                else (1 + math.prod(producer.program.store.shape[:-1]))
+                if producer.program.family == "reduction"
+                else (1 + consumer_rows)
             )
         else:
             gemv_wait_bases[phase.index] = offset
-            wait_blocks[phase.index] = block
+            gemv_wait_modes[phase.index] = (
+                2
+                if producer.program.family == "contraction"
+                else (1 + math.prod(producer.program.store.shape[:-1]))
+                if producer.program.family == "reduction"
+                else 2
+            )
+            wait_blocks[phase.index] = (
+                -(-producer.program.store.shape[-1] // block)
+                if consumer_program.family == "reduction"
+                else block
+            )
         # A GEMM producer counts per output column tile (its token tile holds
         # every row, schedule._counted_source); batched attention with a table
         # consumer counts per head (target = consumer_rows); GEMV attention per row and head.
@@ -1342,7 +1359,13 @@ def _emit_table_module(
                         f"                ({tensors},),",
                         f"                {scratch_name if call_index == 0 else 'None'},",
                         (
-                            "                (phase_counters, phase_table[phase, 4], phase_table[phase, 5]),"
+                            (
+                                "                (phase_counters, phase_table[phase, 4], phase_table[phase, 5], "
+                                "phase_table[phase, " + _SPLIT_WAIT_COLUMN + "], "
+                                "phase_table[phase, " + _SPLIT_WAIT_COLUMN + " + 1]),"
+                                if phase.index in gemv_wait_bases and phase.index in publish_bases
+                                else "                (phase_counters, phase_table[phase, 4], phase_table[phase, 5]),"
+                            )
                             if call_index == 0
                             and (
                                 phase.index in wait_blocks
@@ -1497,21 +1520,35 @@ def _emit_table_module(
     # neither column otherwise. A split-K consumer's columns 4 and 5 locate
     # its partials, so its mode and base go in two trailing columns
     # (_SPLIT_WAIT_COLUMN).
-    split_waits = {
-        phase.index: gemm_wait_bases[phase.index]
+    dual_gemm_variants = {
+        gemm_rows[gemm_of_phase[phase.index]][0]
         for phase in plan.phases
-        if phase.index in gemm_wait_bases and split_k(phase.body) > 1
+        if phase.index in gemm_wait_bases
+        and (split_k(phase.body) > 1 or phase.index in publish_bases)
+    }
+    split_waits = {
+        phase.index: (
+            (gemm_wait_modes[phase.index], gemm_wait_bases[phase.index])
+            if phase.index in gemm_wait_bases
+            else (gemv_wait_modes[phase.index], gemv_wait_bases[phase.index])
+        )
+        for phase in plan.phases
+        if (
+            phase.index in gemm_wait_bases
+            and gemm_rows[gemm_of_phase[phase.index]][0] in dual_gemm_variants
+        )
+        or (phase.index in gemv_wait_bases and phase.index in publish_bases)
     }
     split_wait_variants = {
-        gemm_rows[gemm_of_phase[index]][0] for index in split_waits
+        gemm_rows[gemm_of_phase[index]][0]
+        for index in split_waits
+        if index in gemm_of_phase
     }
     for index, phase in enumerate(plan.phases):
-        if phase.index in publish_bases and (
-            phase.index in gemm_wait_bases or phase.index in gemv_wait_bases
-        ):
-            raise UnsupportedCodegen(f"phase {phase.index} would both publish and wait")
         if phase.index in publish_bases:
             row = phase_rows[index]
+            if row[4] or row[5]:
+                raise UnsupportedCodegen(f"publishing phase {phase.index} has phase scratch")
             phase_rows[index] = (*row[:4], 1, publish_bases[phase.index], *row[6:])
         if phase.index in gemm_wait_bases and phase.index not in split_waits:
             row = phase_rows[index]
@@ -1521,12 +1558,17 @@ def _emit_table_module(
                 gemm_wait_bases[phase.index],
                 *row[6:],
             )
-        if phase.index in gemv_wait_bases:
-            # A GEMV has no phase scratch, so its columns 4 and 5 are free.
+        if phase.index in gemv_wait_bases and phase.index not in split_waits:
+            # A GEMV/reduction has no phase scratch, so its columns 4 and 5 are free.
             row = phase_rows[index]
             if row[4] or row[5]:
                 raise UnsupportedCodegen(f"counted GEMV phase {phase.index} has phase scratch")
-            phase_rows[index] = (*row[:4], 2, gemv_wait_bases[phase.index], *row[6:])
+            phase_rows[index] = (
+                *row[:4],
+                gemv_wait_modes.get(phase.index, 2),
+                gemv_wait_bases[phase.index],
+                *row[6:],
+            )
 
     # Phases in one barrier interval run concurrently, so each starts where the
     # previous phase's tiles ended. Recompute phases run every tile on every
@@ -1831,7 +1873,11 @@ def _emit_table_module(
                 ),
                 *(
                     ["                publish=(phase_counters, phase_table[phase, 4], phase_table[phase, 5]),"]
-                    if publish_bases and spec["splits"] == 1 and not spec.get("stream_k")
+                    if (
+                        (publish_bases or (gemm_wait_bases and gemm_variant not in split_wait_variants))
+                        and spec["splits"] == 1
+                        and not spec.get("stream_k")
+                    )
                     else [
                         "                publish=(phase_counters, phase_table[phase, "
                         + _SPLIT_WAIT_COLUMN
@@ -1839,7 +1885,18 @@ def _emit_table_module(
                         + _SPLIT_WAIT_COLUMN
                         + " + 1]),"
                     ]
-                    if gemm_variant in split_wait_variants
+                    if gemm_impl is None and gemm_variant in split_wait_variants
+                    else []
+                ),
+                *(
+                    [
+                        "                wait=(phase_counters, phase_table[phase, "
+                        + _SPLIT_WAIT_COLUMN
+                        + "], phase_table[phase, "
+                        + _SPLIT_WAIT_COLUMN
+                        + " + 1]),"
+                    ]
+                    if gemm_impl is not None and gemm_variant in split_wait_variants
                     else []
                 ),
                 *(
@@ -1964,7 +2021,7 @@ def _emit_table_module(
         + (head_publish_bases.get(plan.phases[index].index, 0),)
         + (
             (
-                (gemm_wait_modes[plan.phases[index].index], split_waits[plan.phases[index].index])
+                split_waits[plan.phases[index].index]
                 if plan.phases[index].index in split_waits
                 else (0, 0)
             )

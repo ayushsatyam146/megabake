@@ -1103,6 +1103,125 @@ class QuackGemmSm90(GemmDefaultSm90):
                             cute.arch.prefetch(pointer.llvm_ptr, cache_level="L2")
 
     @cute.jit
+    def _load_tma_a(
+        self,
+        ab_pipeline,
+        a_state,
+        copy_a,
+        copy_a2,
+        count: Int32,
+        k_start: Int32,
+    ):
+        peek_a = Boolean(True)
+        if Int32(0) < count:
+            peek_a = ab_pipeline.producer_try_acquire(a_state)
+        for _i in cutlass.range(count, unroll=1):
+            ab_pipeline.producer_acquire(a_state, peek_a)
+            tma_bar_ptr = ab_pipeline.producer_get_barrier(a_state)
+            smem_idx = a_state.index
+            k_a = k_start + _i
+            copy_a(k_a, smem_idx, tma_bar_ptr=tma_bar_ptr)
+            if const_expr(copy_a2 is not None):
+                copy_a2(k_a, smem_idx, tma_bar_ptr=tma_bar_ptr)
+            a_state.advance()
+            peek_a = Boolean(True)
+            if _i + Int32(1) < count:
+                peek_a = ab_pipeline.producer_try_acquire(a_state)
+        return a_state
+
+    @cute.jit
+    def _load_tma_b(
+        self,
+        ab_pipeline,
+        ab_producer_state,
+        copy_b,
+        count: Int32,
+        k_start: Int32,
+    ):
+        for _j in cutlass.range(count, unroll=1):
+            tma_bar_ptr = ab_pipeline.producer_get_barrier(ab_producer_state)
+            copy_b(k_start + _j, ab_producer_state.index, tma_bar_ptr=tma_bar_ptr)
+            ab_pipeline.producer_commit(ab_producer_state)
+            ab_producer_state.advance()
+        return ab_producer_state
+
+    @cute.jit
+    def load_tma_counted(
+        self,
+        ab_pipeline,
+        ab_producer_state,
+        copy_a,
+        copy_a2,
+        copy_b,
+        k_count: Int32,
+        k_start: Int32,
+        wait_src,
+    ):
+        """Counted consumer TMA producer loop: issue weight A loads up to
+        ``ab_stage`` ahead of polling the activation counters, then issue B
+        into those same acquired stages."""
+        wait_target = wait_src[1] - Int32(1)
+        wait_counters, _, wait_base = wait_src
+        a_state = ab_producer_state.clone()
+        a_ahead = Int32(0)
+        k_done = Int32(0)
+        max_pre = self.ab_stage - 1 if self.ab_stage > 1 else 1
+        while k_done < k_count:
+            rem = k_count - k_done
+            pre_target = rem if rem < Int32(max_pre) else Int32(max_pre)
+            new_a = pre_target - a_ahead
+            a_state = self._load_tma_a(
+                ab_pipeline,
+                a_state,
+                copy_a,
+                copy_a2,
+                new_a,
+                k_start + k_done + a_ahead,
+            )
+            a_ahead = pre_target
+            check_n = pre_target if pre_target < Int32(32) else Int32(32)
+            min_chunk = Int32(8) if wait_target == Int32(1) else Int32(4)
+            if check_n < min_chunk:
+                min_chunk = check_n
+            lane = cute.arch.lane_idx()
+            wait_tile = k_start + k_done + lane
+            wait_seen = wait_target
+            if lane < check_n:
+                wait_seen = cute.arch.load(
+                    wait_counters.iterator + wait_base + wait_tile,
+                    Int32,
+                    sem="acquire",
+                    scope="gpu",
+                )
+            while cute.arch.vote_any_sync((lane < min_chunk) & (wait_seen < wait_target)):
+                _nanosleep(Int32(64))
+                if lane < check_n:
+                    wait_seen = cute.arch.load(
+                        wait_counters.iterator + wait_base + wait_tile,
+                        Int32,
+                        sem="acquire",
+                        scope="gpu",
+                    )
+            not_ready = Int32(
+                cute.arch.vote_ballot_sync((lane < check_n) & (wait_seen < wait_target))
+            )
+            chunk = check_n
+            if not_ready != Int32(0):
+                lsb = not_ready & (Int32(0) - not_ready)
+                chunk = Int32(31) - Int32(cute.arch.clz(lsb))
+            cute.arch.fence_proxy("async.global")
+            ab_producer_state = self._load_tma_b(
+                ab_pipeline,
+                ab_producer_state,
+                copy_b,
+                chunk,
+                k_start + k_done,
+            )
+            k_done = k_done + chunk
+            a_ahead = a_ahead - chunk
+        return ab_producer_state
+
+    @cute.jit
     def run_table(
         self,
         prepared,
@@ -1114,6 +1233,7 @@ class QuackGemmSm90(GemmDefaultSm90):
         c_address=None,
         epilogue_state=None,
         publish=None,
+        wait=None,
         prefetch=None,
         fold_state=None,
         caller_syncs: cutlass.Constexpr = False,
@@ -1125,14 +1245,16 @@ class QuackGemmSm90(GemmDefaultSm90):
         ``split_state`` is (FP32 partials, Int32 tile counters, this phase's
         float offset, counter offset) for a split-K variant; ``c_address``
         (G0's) is unused and D stores through its descriptor. ``publish`` is
-        codegen's per-phase counter mode, passed to every unsplit variant
-        once some phase of the launch publishes; quack phases declare no
-        counters (``SyncContract()``), so their mode is always 0.
-        ``prefetch`` is codegen's next-table-GEMM descriptor (A slot address,
-        M, row stride bytes, row bytes); this phase's idle warps warm those
-        weight rows into L2 while the mainloop runs."""
+        codegen's per-phase counter ``(counters, mode, base)`` (1 to publish
+        per M tile, >=2 to wait if ``wait`` is None). ``wait`` is an optional
+        separate ``(counters, mode, base)`` when a phase both waits and
+        publishes. ``prefetch`` is codegen's next-table-GEMM descriptor (A slot
+        address, M, row stride bytes, row bytes); this phase's idle warps warm
+        those weight rows into L2 while the mainloop runs."""
         if const_expr(publish is not None):
             trap_if(publish[1] < 0)
+        if const_expr(wait is not None):
+            trap_if(wait[1] < 0)
         tma_atom_a, mA_mkl, tma_atom_b, mB_nkl, tma_atom_d, mD_mnl = prepared[:6]
         has_c = const_expr(self.c_operand is not None)
         self._configure()
@@ -1214,6 +1336,7 @@ class QuackGemmSm90(GemmDefaultSm90):
         epi_tile_num = cute.size(epi_tile_shape)
 
         if warp_idx >= self.ab_load_warp_id:
+            wait_src = wait if const_expr(wait is not None) else publish
             if warp_idx == self.ab_load_warp_id:
                 cpasync.fence_tma_desc_acquire(desc_a)
                 cpasync.fence_tma_desc_acquire(desc_b)
@@ -1309,60 +1432,34 @@ class QuackGemmSm90(GemmDefaultSm90):
                         k_start, k_count = tile_scheduler.get_split_k_tile_range(
                             k_tile_total, tile_coord_mnkl[2]
                         )
-                        k_done = Int32(0)
-                        while k_done < k_count:
-                            chunk = k_count - k_done
-                            if const_expr(publish is not None):
-                                if publish[1] >= Int32(2):
-                                    wait_target = publish[1] - Int32(1)
-                                    check_n = chunk if chunk < Int32(32) else Int32(32)
-                                    min_chunk = (
-                                        Int32(8) if wait_target == Int32(1) else Int32(4)
-                                    )
-                                    if check_n < min_chunk:
-                                        min_chunk = check_n
-                                    wait_counters, _, wait_base = publish
-                                    lane = cute.arch.lane_idx()
-                                    wait_tile = k_start + k_done + lane
-                                    wait_seen = wait_target
-                                    if lane < check_n:
-                                        wait_seen = cute.arch.load(
-                                            wait_counters.iterator + wait_base + wait_tile,
-                                            Int32,
-                                            sem="acquire",
-                                            scope="gpu",
-                                        )
-                                    while cute.arch.vote_any_sync(
-                                        (lane < min_chunk) & (wait_seen < wait_target)
-                                    ):
-                                        _nanosleep(Int32(64))
-                                        if lane < check_n:
-                                            wait_seen = cute.arch.load(
-                                                wait_counters.iterator + wait_base + wait_tile,
-                                                Int32,
-                                                sem="acquire",
-                                                scope="gpu",
-                                            )
-                                    # Consume the entire contiguous ready prefix up to 32 tiles.
-                                    not_ready = Int32(
-                                        cute.arch.vote_ballot_sync(
-                                            (lane < check_n) & (wait_seen < wait_target)
-                                        )
-                                    )
-                                    if not_ready == Int32(0):
-                                        chunk = check_n
-                                    else:
-                                        lsb = not_ready & (Int32(0) - not_ready)
-                                        chunk = Int32(31) - Int32(cute.arch.clz(lsb))
-                                    cute.arch.fence_proxy("async.global")
+                        if const_expr(wait_src is not None):
+                            if wait_src[1] >= Int32(2):
+                                ab_producer_state = self.load_tma_counted(
+                                    ab_pipeline,
+                                    ab_producer_state,
+                                    copy_A,
+                                    copy_A2,
+                                    copy_B,
+                                    k_count,
+                                    k_start,
+                                    wait_src,
+                                )
+                            else:
+                                ab_producer_state = self.load_tma(
+                                    ab_pipeline,
+                                    ab_producer_state,
+                                    [copy_A, copy_A2, copy_B],
+                                    k_count,
+                                    k_tile_start=k_start,
+                                )
+                        else:
                             ab_producer_state = self.load_tma(
                                 ab_pipeline,
                                 ab_producer_state,
                                 [copy_A, copy_A2, copy_B],
-                                chunk,
-                                k_tile_start=k_start + k_done,
+                                k_count,
+                                k_tile_start=k_start,
                             )
-                            k_done = k_done + chunk
                         tile_scheduler.advance_to_next_work()
                         work_tile = tile_scheduler.get_current_work()
                 ab_pipeline.producer_tail(ab_producer_state)
@@ -1372,6 +1469,27 @@ class QuackGemmSm90(GemmDefaultSm90):
                     # ahead of the mainloop, so a tile's residual is in shared
                     # memory by the time its epilogue waits on epi_pipeline.
                     tma_atom_c, mC_mnl = prepared[6:]
+                    if const_expr(wait_src is not None):
+                        if wait_src[1] >= Int32(2):
+                            _wc, _, _wb = wait_src
+                            _wt = wait_src[1] - Int32(1)
+                            _lane = cute.arch.lane_idx()
+                            _ws = _wt
+                            if _lane == Int32(0):
+                                _ws = cute.arch.load(
+                                    _wc.iterator + _wb, Int32, sem="acquire", scope="gpu"
+                                )
+                            while cute.arch.vote_any_sync(
+                                (_lane == Int32(0)) & (_ws < _wt)
+                            ):
+                                _nanosleep(Int32(64))
+                                if _lane == Int32(0):
+                                    _ws = cute.arch.load(
+                                        _wc.iterator + _wb,
+                                        Int32,
+                                        sem="acquire",
+                                        scope="gpu",
+                                    )
                     cpasync.fence_tma_desc_acquire(desc_c)
                     cute.arch.fence_proxy("async.global")
                     epi_producer_state = make_pipeline_state(

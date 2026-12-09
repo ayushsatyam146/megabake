@@ -401,7 +401,7 @@ def make_phase_schedule(
         norms=norm_semantics(selection.graph),
     )
     if (counted_gemm_enabled() or counted_gemv_enabled()) and not _preloads_across_barrier(phases):
-        phases = _count_gemm_inputs(
+        phases = _count_edges(
             phases, dependencies, selected_by_region, ring=_ring_possible(phases)
         )
     return PhaseSchedule(
@@ -613,36 +613,31 @@ def _ring_possible(phases: list[ScheduledPhase]) -> bool:
     return len(groups) <= 1
 
 
-def _count_gemm_inputs(
+def _count_edges(
     phases: list[ScheduledPhase],
     dependencies: DependencyPlan,
     selected_by_region,
     *,
     ring: bool = True,
 ) -> list[ScheduledPhase]:
-    """Drop the grid barrier in front of a decode contraction whose only
-    prerequisite in the previous interval produces its whole activation
+    """Drop the grid barrier in front of a phase whose only un-synchronized
+    prerequisite in the previous interval produces its activation
     (_counted_source); the consumer then waits on the producer's counters,
-    K block by K block, and overlaps the producer's last tiles.
+    and overlaps the producer's last tiles.
 
-    Consumers: a swapAB GEMM, which waits in the ring's B loader (``ring``),
-    and a GEMV, which waits in its own K loop. Producers: an unsplit swapAB
-    GEMM (a counter per 64 output columns) and, for GEMVs, split-context
-    decode attention (a counter per query head).
-
-    Measured on Llama-3.2-1B decode (2026-11-19, 60 SMs): gate.up -> down as
-    GEMMs, 1,529 -> 1,454 us. As GEMVs on a 132-SM H200 (2026-11-23, Nsight
-    Systems kernel time, attention -> o and gate.up -> down counted): 1,079
-    -> 1,058 us at 16 cached tokens, 1,194 -> 1,180 us at 4,000. Doing the same for decode attention after q/k/v
-    (waiting on its heads' tiles) was 1,564 us and was removed. The memory
-    planner releases storage at the barrier that closes its last use, so the
-    merged interval keeps every buffer it touches distinct."""
+    Consumers: a swapAB/table GEMM, a GEMV, or a row reduction (RMSNorm).
+    Producers: an unsplit swapAB/table GEMM (per 64 columns), a row reduction
+    (per 64 columns across all rows), or decode attention (per query head)."""
     phases = list(phases)
+    full_sync_ancestors: dict[str, set[str]] = {}
     for index, phase in enumerate(phases):
         if index == 0 or phases[index - 1].barrier is None:
+            if index > 0 and phases[index - 1].barrier is not None:
+                full_sync_ancestors.clear()
             continue
         producer_region = _counted_source(phase, dependencies, selected_by_region, ring)
         if producer_region is None:
+            full_sync_ancestors.clear()
             continue
         # The interval that ends at index - 1 began after the barrier before it.
         start = max(
@@ -651,29 +646,37 @@ def _count_gemm_inputs(
         )
         interval = {item.region_id: item for item in phases[start:index]}
         needed = dependencies.prerequisites_for(phase.region_id) & set(interval)
-        # A counted phase cannot also publish (codegen keeps one counter mode
-        # and base per phase), so a producer that itself waits keeps its barrier.
+        producer_phase = interval[producer_region]
+        extra_needed = needed - {producer_region}
         if (
-            needed == {producer_region}
-            and not interval[producer_region].recompute
-            and not interval[producer_region].counted
+            producer_region in needed
+            and extra_needed <= full_sync_ancestors.get(producer_region, set())
+            and not producer_phase.recompute
+            and (not producer_phase.counted or producer_phase.body.sync.supports_dual_count)
         ):
             phases[index - 1] = replace(phases[index - 1], barrier=None)
             phases[index] = replace(phase, counted=(producer_region,))
+            ancestors = set(full_sync_ancestors.get(producer_region, set()))
+            if (
+                selected_by_region is not None
+                and selected_by_region[phase.region_id].program.family == "reduction"
+            ):
+                ancestors.add(producer_region)
+            full_sync_ancestors[phase.region_id] = ancestors
+        else:
+            full_sync_ancestors.clear()
     return phases
+
+
+_count_gemm_inputs = _count_edges
 
 
 def _counted_source(
     phase: ScheduledPhase, dependencies, selected_by_region, ring: bool
 ) -> str | None:
     """The region whose counters ``phase`` can wait on instead of a barrier:
-    the single producer of its activation (the program's first load), whose
-    output is exactly the K extent the consumer reduces over.
-
-    Both sides say what they can do in their ``BodyConfig.sync``: the
-    consumer whether and where it waits (its own K loop, or the producer
-    ring's B loader, which needs the kernel to have the ring), the producer
-    how many output columns each of its counters covers."""
+    the single producer of its activation, whose output extent matches the
+    consumer's waited dimensions."""
     if selected_by_region is None or phase.recompute:
         return None
     sync = phase.body.sync
@@ -682,7 +685,37 @@ def _counted_source(
         # 0-dim values (StaticCache's per-layer length counters).
         return None
     program = selected_by_region[phase.region_id].program
-    if program.family != "contraction" or not program.store.shape:
+    if not program.store.shape:
+        return None
+    if program.family == "reduction":
+        if sync.wait_mechanism != "self" or len(program.store.shape) < 2:
+            return None
+        rows = _numel(program.store.shape[:-1])
+        width = program.store.shape[-1]
+        load_ids = {load.value_id for load in program.loads}
+        sources = [
+            dependency
+            for dependency in dependencies.dependencies
+            if dependency.consumer_region_id == phase.region_id and dependency.value_id in load_ids
+        ]
+        if len(sources) != 1:
+            return None
+        producer = selected_by_region.get(sources[0].producer_region_id)
+        if producer is None or producer.program.family != "contraction":
+            return None
+        block = producer.body.sync.publish_block_elements
+        if block <= 0 or (sync.required_wait_block and block != sync.required_wait_block):
+            return None
+        pshape = tuple(producer.program.store.shape)
+        if (
+            len(pshape) < 2
+            or _numel(pshape[:-1]) != rows
+            or pshape[-1] != width
+            or rows > producer.body.tiles.cta_shape[0]
+        ):
+            return None
+        return sources[0].producer_region_id
+    if program.family != "contraction":
         return None
     rows = program.store.shape[0]
     if sync.wait_mechanism == "ring":
@@ -717,6 +750,9 @@ def _counted_source(
         # Column tiles: the producer's token tile holds every row, so one
         # counter per block of output columns means the whole block.
         if shape != (rows, reduction) or rows > producer.body.tiles.cta_shape[0]:
+            return None
+    elif producer.program.family == "reduction":
+        if len(shape) < 2 or _numel(shape[:-1]) != rows or shape[-1] != reduction:
             return None
     elif producer.program.family == "attention":
         if sync.wait_mechanism == "self" and rows == 1:

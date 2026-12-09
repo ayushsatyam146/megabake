@@ -44,6 +44,7 @@ from ..interface import (
     ScratchContract,
     SelectionPolicy,
     SemanticContract,
+    SyncContract,
     TargetFacts,
     TensorLayout,
     TileContract,
@@ -305,7 +306,12 @@ def run(
 
 
 def emit_reduction_body(
-    program: TensorProgram, config: BodyConfig, *, workers: int | None = None
+    program: TensorProgram,
+    config: BodyConfig,
+    *,
+    workers: int | None = None,
+    wait_block: int | None = None,
+    publish_tile: bool = False,
 ) -> GeneratedReductionBody:
     _validate_reduction_body(program, config)
     if _ordered_reduction_operator(program.combine) == "argmax":
@@ -361,6 +367,11 @@ def emit_reduction_body(
         else "accumulator = accumulator + scratch[block, warp_index]"
     )
     if post_domains:
+        publish_count = (
+            -(-prod(d.size for d in post_domains) // config.sync.publish_block_elements)
+            if publish_tile and config.sync.publish_block_elements > 0
+            else 0
+        )
         return _emit_row_reduction_body(
             program,
             threads,
@@ -374,6 +385,8 @@ def emit_reduction_body(
             accumulator,
             combine,
             reduction_operator,
+            wait_count=wait_block or 0,
+            publish_count=publish_count,
         )
     source = f"""import cutlass
 import cutlass.cute as cute
@@ -1276,6 +1289,8 @@ def _emit_row_reduction_body(
     accumulator: Any,
     combine: Any,
     reduction_operator: str,
+    wait_count: int = 0,
+    publish_count: int = 0,
 ) -> GeneratedReductionBody:
     warps = threads // 32
     # Bind each post-reduction load once, as map bodies do: several bounds-
@@ -1390,6 +1405,55 @@ def _emit_row_reduction_body(
     else:
         align_init = ""
         row_body = scalar_body
+    if wait_count > 0 and publish_count > 0:
+        epilogue_unpack = "    counters, pub_flag, pub_base, wait_flag, wait_base = epilogue\n"
+    elif wait_count > 0:
+        epilogue_unpack = "    counters, wait_flag, wait_base = epilogue\n"
+    elif publish_count > 0:
+        epilogue_unpack = "    counters, pub_flag, pub_base = epilogue\n"
+    else:
+        epilogue_unpack = ""
+    wait_lines = (
+        f"    if wait_flag >= cutlass.Int32(2):\n"
+        f"        _wt = wait_flag - cutlass.Int32(1)\n"
+        f"        if warp == 0:\n"
+        f"            for _wb in cutlass.range(0, {wait_count}, 32, unroll=1):\n"
+        f"                _wi = _wb + lane\n"
+        f"                _ws = _wt\n"
+        f"                if _wi < {wait_count}:\n"
+        f"                    _ws = cute.arch.load(\n"
+        f"                        counters.iterator + wait_base + _wi,\n"
+        f"                        cutlass.Int32,\n"
+        f"                        sem=\"acquire\",\n"
+        f"                        scope=\"gpu\",\n"
+        f"                    )\n"
+        f"                while cute.arch.vote_any_sync((_wi < {wait_count}) & (_ws < _wt)):\n"
+        f"                    if _wi < {wait_count}:\n"
+        f"                        _ws = cute.arch.load(\n"
+        f"                            counters.iterator + wait_base + _wi,\n"
+        f"                            cutlass.Int32,\n"
+        f"                            sem=\"acquire\",\n"
+        f"                            scope=\"gpu\",\n"
+        f"                        )\n"
+        f"        cute.arch.sync_threads()\n"
+        if wait_count > 0
+        else ""
+    )
+    publish_lines = (
+        f"            if pub_flag == cutlass.Int32(1):\n"
+        f"                cute.arch.sync_threads()\n"
+        f"                for _pc in cutlass.range(thread, {publish_count}, {threads}, unroll=1):\n"
+        f"                    cute.arch.red(\n"
+        f"                        counters.iterator + pub_base + _pc,\n"
+        f"                        cutlass.Int32(1),\n"
+        f"                        op=\"add\",\n"
+        f"                        dtype=\"s32\",\n"
+        f"                        sem=\"release\",\n"
+        f"                        scope=\"gpu\",\n"
+        f"                    )\n"
+        if publish_count > 0
+        else ""
+    )
     source = f"""import cutlass
 import cutlass.cute as cute
 
@@ -1410,10 +1474,10 @@ def run(
     lane = thread % 32
     warps = {warps}
     output = tensor_bindings[{len(input_value_ids)}]
-{align_init}    for tile in cutlass.range(block, cute.size(work_iterator), workers):
+{epilogue_unpack}{align_init}{wait_lines}    for tile in cutlass.range(block, cute.size(work_iterator), workers):
         row_index = work_iterator[tile]
         if row_index < {row_count}:
-{_row_major_lines(row_domains, axis_coordinates, "row_index", "            ")}{row_body}            if tile + workers < cute.size(work_iterator):
+{_row_major_lines(row_domains, axis_coordinates, "row_index", "            ")}{row_body}{publish_lines}            if tile + workers < cute.size(work_iterator):
                 cute.arch.sync_threads()
 """
     return GeneratedReductionBody(
@@ -2229,11 +2293,15 @@ class GenericBodyProvider:
         config: BodyConfig,
         *,
         workers: int | None = None,
+        wait_block: int | None = None,
+        publish_tile: bool = False,
     ) -> GeneratedMapBody | GeneratedReductionBody | GeneratedContractionBody:
         if program.family in {"elementwise", "copy", "gather", "concat", "scatter"}:
             return emit_map_body(program, config)
         if program.family == "reduction":
-            return emit_reduction_body(program, config, workers=workers)
+            return emit_reduction_body(
+                program, config, workers=workers, wait_block=wait_block, publish_tile=publish_tile
+            )
         if program.family == "contraction":
             return emit_contraction_body(program, config)
         raise UnsupportedMapBody(f"no generic body emits {program.family} programs")
@@ -2321,6 +2389,25 @@ def generic_config(region: Region, program: Any) -> BodyConfig:
             ),
         )
     )
+    row_sync = SyncContract()
+    if (
+        is_reduction
+        and len(output_axes) >= 2
+        and len(program.reduction_axes) == 1
+        and len(program.store.shape) >= 2
+        and program.store.shape[-1] % 64 == 0
+        and _ordered_reduction_operator(program.combine) != "argmax"
+    ):
+        reduced_axes = _expression_axes(program.combine, program.loads)
+        if reduced_axes is not None:
+            reduced_axes |= _expression_axes(program.init, program.loads) or set()
+        if reduced_axes is not None and output_axes[-1] not in reduced_axes:
+            row_sync = SyncContract(
+                publish_block_elements=64,
+                supports_counted_wait=True,
+                wait_mechanism="self",
+                supports_dual_count=True,
+            )
     return BodyConfig(
         provider=GenericBodyProvider.provider_name,
         name=f"generic_{program.family}_fused" if is_fused_chain else f"generic_{program.family}",
@@ -2360,6 +2447,7 @@ def generic_config(region: Region, program: Any) -> BodyConfig:
         ),
         completion=completion,
         evidence=evidence,
+        sync=row_sync,
         # Every CTA can run a small map or reduction by itself, so the
         # schedule may fold it into the next interval
         # (schedule._fold_small_intervals decides which families and sizes).

@@ -721,6 +721,7 @@ class QuackGemmBodyProvider:
                             supports_counted_wait=(quack_splits == 1),
                             required_wait_block=64,
                             wait_mechanism="table",
+                            supports_dual_count=(quack_splits == 1),
                         )
                     ),
                     # quack takes no producer ring pages; folds RMSNorm when enabled.

@@ -56,11 +56,15 @@ can overstate MegaBake by up to 2x.
 from __future__ import annotations
 
 import argparse
+import collections
 import copy
 import gc
+import hashlib
 import json
 import os
+import re
 import statistics
+import subprocess
 import sys
 import time
 import traceback
@@ -176,8 +180,21 @@ def _sol_floor(model: torch.nn.Module, mode: str, tokens: int, context: int, bat
     attn_layers = sum(1 for k in kinds if k in {"full_attention", "sliding_attention"}) or layers
     kv_bytes = batch * (context + tokens) * attn_layers * 2 * kv_heads * head_dim * 2 if mode == "decode" else 0
     machine = cached_machine_model()
-    hbm_bw = machine.hbm_read_bytes_per_s if machine is not None else 4.39e12
-    peak = (machine.tensor_peak_flops.get("bfloat16") if machine is not None else None) or 989e12
+    if machine is not None:
+        hbm_bw = machine.hbm_read_bytes_per_s
+        peak = machine.tensor_peak_flops.get("bfloat16") or 989e12
+    else:
+        try:
+            from megabake.bodies.catalog import backend_for_device
+            from megabake.device import device_tree
+
+            dev = torch.device("cuda", torch.cuda.current_device())
+            tree = device_tree(backend_for_device(dev).probe_target(dev))
+            hbm_bw = tree.read_bandwidth()
+            peak = tree.flops_per_s("bfloat16") * tree.workers
+        except Exception:  # noqa: BLE001
+            hbm_bw = 4.39e12
+            peak = 989e12
     flops = 2 * param_count * tokens * batch
     floor_s = max((param_bytes + kv_bytes) / hbm_bw, flops / peak if mode == "prefill" else 0.0)
     return {
@@ -513,6 +530,82 @@ def compare_decode(reference: dict, eager: dict, compiled: dict, initial: list[t
     return report
 
 
+def _warn_gpu_contention() -> list[str]:
+    """Warn when other compute processes are active on the GPU."""
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-compute-apps=pid,process_name,used_memory", "--format=csv,noheader"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+    except Exception:  # noqa: BLE001
+        return []
+    me = str(os.getpid())
+    others = [
+        line.strip()
+        for line in out.splitlines()
+        if line.strip()
+        and line.split(",")[0].strip() != me
+        and "Insufficient Permissions" not in line
+    ]
+    if others:
+        print(f"WARNING: concurrent GPU compute processes detected: {others}", file=sys.stderr, flush=True)
+    return others
+
+
+def graph_fingerprint(model: torch.nn.Module, kwargs_of: Callable[[int], dict], reset: Callable[[], Any]) -> dict:
+    """Capture the Dynamo FX graph once and return its normalized SHA-256 and op histogram."""
+    captured: list[dict] = []
+
+    def recorder(gm: torch.fx.GraphModule, example_inputs):
+        # Normalize placeholder/arg local numbers so identical graphs hash identically.
+        norm_code = re.sub(r"\b(l_[a-zA-Z0-9_]+|arg\d+_\d+)\b", lambda m: re.sub(r"\d+$", "N", m.group(0)), gm.code)
+        op_counts = collections.Counter(
+            str(n.target) for n in gm.graph.nodes if n.op == "call_function"
+        )
+        captured.append({
+            "sha256": hashlib.sha256(norm_code.encode()).hexdigest(),
+            "nodes": len(gm.graph.nodes),
+            "ops": dict(sorted(op_counts.items())),
+        })
+        return gm.forward
+
+    torch._dynamo.reset()
+    try:
+        compiled = torch.compile(model, backend=recorder, fullgraph=True, dynamic=False)
+        with torch.no_grad():
+            compiled(**kwargs_of(0))
+        torch.cuda.synchronize()
+    finally:
+        reset()
+        torch._dynamo.reset()
+    return captured[0] if len(captured) == 1 else {"graphs": captured}
+
+
+def _cell_graph_fingerprint(cell: dict, args) -> dict:
+    calls = calls_needed(args.warmup, args.samples, args.profile_calls)
+    if cell["mode"] == "decode":
+        capacity = decode_capacity(cell["context"], calls)
+        setup = decode_setup(args.model, args.revision, cell["attention"], cell["context"], capacity, args.batch, calls)
+        try:
+            return graph_fingerprint(setup.model, setup.call_kwargs, setup.reset)
+        finally:
+            del setup
+            gc.collect()
+            torch.cuda.empty_cache()
+    model = _load(args.model, args.revision, cell["attention"])
+    prompt = (PROMPT * -(-args.prompt_tokens // len(PROMPT)))[: args.prompt_tokens]
+    ids = torch.tensor([prompt] * args.batch, device="cuda")
+    fixed = {"input_ids": ids} if cell["attention"] == "flex_attention" else {"input_ids": ids, "attention_mask": torch.ones_like(ids)}
+    try:
+        return graph_fingerprint(model, lambda _i: fixed, lambda: None)
+    finally:
+        del model
+        gc.collect()
+        torch.cuda.empty_cache()
+
+
 def run_backend(backend: str, cell: dict, args) -> dict:
     """Load a fresh model for ``backend``, compile it, check it, time it."""
     from torch._dynamo.utils import counters
@@ -663,11 +756,13 @@ def main() -> None:
     if not 0 <= args.check_steps <= calls_needed(args.warmup, args.samples, args.profile_calls):
         parser.error("--check-steps must fit in the cache: at most the timed calls")
     cudnn, cudnn_error = _probe_cudnn_sdp()
+    _warn_gpu_contention()
     cells = []
     for attention in args.attentions:
         for mode in args.modes:
             for context in args.contexts if mode == "decode" else [None]:
                 cell = {"mode": mode, "attention": attention, **({"context": context} if context is not None else {})}
+                cell["graph_fingerprint"] = _cell_graph_fingerprint(cell, args)
                 cell["backends"] = {}
                 for backend in args.backends:
                     entry = run_backend(backend, cell, args)

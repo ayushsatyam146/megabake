@@ -169,6 +169,7 @@ class SyncContract:
     supports_counted_wait: bool = False
     required_wait_block: int = 0
     wait_mechanism: str = "none"  # "none" | "self" | "ring" | "table"
+    supports_dual_count: bool = False
 
     def __post_init__(self) -> None:
         if self.wait_mechanism not in {"none", "self", "ring", "table"}:
