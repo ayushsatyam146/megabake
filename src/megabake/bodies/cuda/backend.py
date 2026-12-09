@@ -149,9 +149,14 @@ class CudaTargetBackend:
         device: torch.device,
         output_dir: Path | None = None,
     ) -> tuple[Any, Any]:
+        target = self.probe_target(device)
+        if target.architecture == "sm90a":
+            from .cute_td_vm import compile_cute_td_vm
+
+            return compile_cute_td_vm(vm, device, output_dir=output_dir)
+
         from .td_vm_emitter import CudaVMSession, emit_and_compile_cuda_vm
 
-        target = self.probe_target(device)
         arch = target.architecture.replace("sm", "sm_")
         emitted = emit_and_compile_cuda_vm(
             vm, arch=arch, output_dir=output_dir, compile_binary=True

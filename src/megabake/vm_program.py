@@ -152,11 +152,17 @@ def _plan_workspace(tpdg: TilePacketGraph, psvm: PSVMPlan) -> WorkspacePlan:
     graph = tpdg.graph
     external = set(graph.inputs) | set(graph.outputs)
 
-    # Last region index that reads each value.
+    # Last region index that reads each value (propagated backwards through view aliases).
     last_use: dict[str, int] = {}
     for idx, reg in enumerate(tpdg.regions):
         for val_id in reg.inputs:
             last_use[val_id] = idx
+    for idx in range(len(tpdg.regions) - 1, -1, -1):
+        reg = tpdg.regions[idx]
+        if reg.program.family == "view" and reg.outputs and reg.inputs:
+            out_end = max((last_use.get(o, idx) for o in reg.outputs), default=idx)
+            for inp in reg.inputs:
+                last_use[inp] = max(last_use.get(inp, idx), out_end)
 
     slices: dict[str, WorkspaceSlice] = {}
     free_blocks: list[tuple[int, int]] = []  # (offset, size)
@@ -170,7 +176,7 @@ def _plan_workspace(tpdg: TilePacketGraph, psvm: PSVMPlan) -> WorkspacePlan:
             if val_id in external or val_id in slices:
                 continue
             val = graph.values.get(val_id)
-            if val is None or not val.shape:
+            if val is None:
                 continue
             raw_size = prod(max(1, int(d)) for d in val.shape) * _dtype_bytes(val.dtype)
             aligned = ((raw_size + align - 1) // align) * align
