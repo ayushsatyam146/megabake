@@ -493,6 +493,7 @@ class FlashDecodeSm90(FlashAttentionForwardSm90):
         shared_descriptors: cutlass.Constexpr = False,
         publish_counters=None,
         publish_base: Int32 = Int32(0),
+        o_unsplit_address: Int64 = Int64(0),
     ):
         """``run`` on caller memory: ``shared`` holds ``shared_bytes`` of the
         CTA's shared memory, ``lent`` (1024-aligned) ``kv_bytes``, and
@@ -526,6 +527,7 @@ class FlashDecodeSm90(FlashAttentionForwardSm90):
             shared_descriptors,
             publish_counters,
             publish_base,
+            o_unsplit_address,
         )
 
     def _own_descriptors(self, descriptors, block):
@@ -578,6 +580,7 @@ class FlashDecodeSm90(FlashAttentionForwardSm90):
         shared_descriptors: cutlass.Constexpr = False,
         publish_counters=None,
         publish_base: Int32 = Int32(0),
+        o_unsplit_address: Int64 = Int64(0),
     ):
         """One phase of decode attention on the 256 body threads: warpgroup 0
         loads, warpgroup 1 computes. ``q_address``/``o_address`` hold Q and O
@@ -674,6 +677,20 @@ class FlashDecodeSm90(FlashAttentionForwardSm90):
             self.kv_heads,
             head_idx=2,
         )
+        self._mO_unsplit = None
+        if const_expr(self.full_rows > 0):
+            self._mO_unsplit = pack_gqa_layout(
+                layout_utils.select(
+                    self._bf16(
+                        o_unsplit_address if o_unsplit_address != Int64(0) else o_address,
+                        self._q_layout(),
+                    ),
+                    q_transpose,
+                ),
+                self.qhead_per_kvhead,
+                self.kv_heads,
+                head_idx=2,
+            )
         mLSE = None
         if const_expr(self.max_splits > 1):
             mLSE = pack_gqa_layout(
@@ -1090,21 +1107,55 @@ class FlashDecodeSm90(FlashAttentionForwardSm90):
         head_idx: Int32,
         batch_idx: Int32,
     ):
-        super().epilogue(
-            acc_O,
-            lse,
-            mO,
-            mLSE,
-            sO,
-            seqlen,
-            gmem_tiled_copy_O,
-            tma_atom_O,
-            tiled_mma,
-            tidx,
-            m_block,
-            head_idx,
-            batch_idx,
-        )
+        if const_expr(self.full_rows > 0 and self._mO_unsplit is not None):
+            if batch_idx < Int32(self.batch):
+                super().epilogue(
+                    acc_O,
+                    lse,
+                    self._mO_unsplit,
+                    mLSE,
+                    sO,
+                    seqlen,
+                    gmem_tiled_copy_O,
+                    tma_atom_O,
+                    tiled_mma,
+                    tidx,
+                    m_block,
+                    head_idx,
+                    batch_idx,
+                )
+            else:
+                super().epilogue(
+                    acc_O,
+                    lse,
+                    mO,
+                    mLSE,
+                    sO,
+                    seqlen,
+                    gmem_tiled_copy_O,
+                    tma_atom_O,
+                    tiled_mma,
+                    tidx,
+                    m_block,
+                    head_idx,
+                    batch_idx,
+                )
+        else:
+            super().epilogue(
+                acc_O,
+                lse,
+                mO,
+                mLSE,
+                sO,
+                seqlen,
+                gmem_tiled_copy_O,
+                tma_atom_O,
+                tiled_mma,
+                tidx,
+                m_block,
+                head_idx,
+                batch_idx,
+            )
         if const_expr(self._publish_counters is not None):
             if seqlen.num_splits == Int32(1):
                 item_idx = (

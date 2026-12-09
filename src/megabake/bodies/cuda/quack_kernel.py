@@ -1209,7 +1209,7 @@ class QuackGemmSm90(GemmDefaultSm90):
         while k_done < k_count:
             rem = k_count - k_done
             check_n = rem if rem < Int32(32) else Int32(32)
-            min_chunk = Int32(8) if wait_target == Int32(1) else Int32(4)
+            min_chunk = Int32(4)
             if check_n < min_chunk:
                 min_chunk = check_n
             wait_tile = k_start + k_done + lane
@@ -1222,7 +1222,7 @@ class QuackGemmSm90(GemmDefaultSm90):
                     scope="gpu",
                 )
             while cute.arch.vote_any_sync((lane < min_chunk) & (wait_seen < wait_target)):
-                _nanosleep(Int32(64))
+                _nanosleep(Int32(32))
                 if lane < check_n:
                     wait_seen = cute.arch.load(
                         wait_counters.iterator + wait_base + wait_tile,
@@ -1256,7 +1256,7 @@ class QuackGemmSm90(GemmDefaultSm90):
     @cute.jit
     def _produce_k_range(
         self,
-        ring: WeightRing,
+        ring: cutlass.Constexpr,
         bars,
         empty,
         stall_base,
@@ -1270,15 +1270,9 @@ class QuackGemmSm90(GemmDefaultSm90):
     ):
         for _k in cutlass.range(k_count, unroll=1):
             k_tile = k_start + _k
-            ring.wait(empty + page, lap ^ Int32(1), STALL_RING_EMPTY, page, stall_base)
+            cute.arch.mbarrier_wait(empty + page, lap ^ Int32(1))
             if const_expr(self.paired):
-                ring.wait(
-                    empty + page + Int32(1),
-                    lap ^ Int32(1),
-                    STALL_RING_EMPTY,
-                    page + Int32(1),
-                    stall_base,
-                )
+                cute.arch.mbarrier_wait(empty + page + Int32(1), lap ^ Int32(1))
             with cute.arch.elect_one():
                 cute.arch.mbarrier_arrive_and_expect_tx(bars + page, stage_bytes)
                 if const_expr(self.paired):
@@ -1286,9 +1280,13 @@ class QuackGemmSm90(GemmDefaultSm90):
             copy_gate(k_tile, page, tma_bar_ptr=bars + page)
             if const_expr(self.paired):
                 copy_up(k_tile, page + Int32(1), tma_bar_ptr=bars + page)
-                page, lap = ring.advance(page, lap, 2)
+                _w2 = (page + Int32(2)) // Int32(self.ring_pages)
+                page = page + Int32(2) - _w2 * Int32(self.ring_pages)
+                lap = lap ^ _w2
             else:
-                page, lap = ring.advance(page, lap, 1)
+                _w1 = (page + Int32(1)) // Int32(self.ring_pages)
+                page = page + Int32(1) - _w1 * Int32(self.ring_pages)
+                lap = lap ^ _w1
         return page, lap
 
     @cute.jit
@@ -1396,7 +1394,7 @@ class QuackGemmSm90(GemmDefaultSm90):
     @cute.jit
     def _load_b_ring(
         self,
-        ring: WeightRing,
+        ring: cutlass.Constexpr,
         ring_full,
         ring_empty,
         stall_base,
@@ -1409,7 +1407,7 @@ class QuackGemmSm90(GemmDefaultSm90):
     ):
         for _k in cutlass.range(k_count, unroll=1):
             k_tile = k_start + _k
-            ring.wait(ring_empty + page, lap ^ Int32(1), STALL_RING_EMPTY, page, stall_base)
+            cute.arch.mbarrier_wait(ring_empty + page, lap ^ Int32(1))
             if const_expr(wait_src is not None):
                 if wait_src[1] >= Int32(2):
                     if _k % Int32(32) == Int32(0):
@@ -1428,7 +1426,7 @@ class QuackGemmSm90(GemmDefaultSm90):
                                 scope="gpu",
                             )
                         while cute.arch.vote_any_sync((_lane < _cn) & (_ws < _wt)):
-                            _nanosleep(Int32(64))
+                            _nanosleep(Int32(32))
                             if _lane < _cn:
                                 _ws = cute.arch.load(
                                     _wc.iterator + _wb + _wtile,
@@ -1439,9 +1437,13 @@ class QuackGemmSm90(GemmDefaultSm90):
                         cute.arch.fence_proxy("async.global")
             copy_b(k_tile, page, tma_bar_ptr=ring_full + page)
             if const_expr(self.paired):
-                page, lap = ring.advance(page, lap, 2)
+                _w2 = (page + Int32(2)) // Int32(self.ring_pages)
+                page = page + Int32(2) - _w2 * Int32(self.ring_pages)
+                lap = lap ^ _w2
             else:
-                page, lap = ring.advance(page, lap, 1)
+                _w1 = (page + Int32(1)) // Int32(self.ring_pages)
+                page = page + Int32(1) - _w1 * Int32(self.ring_pages)
+                lap = lap ^ _w1
         return page, lap
 
     @cute.jit
@@ -1927,7 +1929,11 @@ class QuackGemmSm90(GemmDefaultSm90):
                 _page0 = storage.ring_state[RING_CURSOR_SLOT]
                 _lap0 = storage.ring_state[RING_CURSOR_SLOT + 1]
                 if const_expr(self.paired):
-                    _page0, _lap0 = _ring.align(_page0, _lap0)
+                    if _page0 % Int32(2) == Int32(1):
+                        cute.arch.mbarrier_wait(_ring_full + _page0, _lap0)
+                        with cute.arch.elect_one():
+                            cute.arch.mbarrier_arrive(_ring_empty + _page0)
+                        _page0, _lap0 = _ring.advance(_page0, _lap0, 1)
                 ab_read_state = _ring.consumer_state(_page0, _lap0)
                 if const_expr(self.paired):
                     def mma_fn_use(A_idx, B_idx, zero_init):
@@ -2042,6 +2048,12 @@ class QuackGemmSm90(GemmDefaultSm90):
                             sk_state,
                         )
                     if k_end == Int32(k_tile_total):
+                        if const_expr(self.fold_produces and fold_state is not None):
+                            _fold_cur = fold_state()
+                            if _fold_cur[0] == Int32(1):
+                                self._fold_finish(
+                                    self._sFoldH, _fold_cur, tidx, tile_coord_mnkl
+                                )
                         self._publish_tile(publish, pid_m, is_tma_warp)
                     tile_scheduler.num_tiles_executed += Int32(1)
                     dp_idx, cur_end = _stream_k_advance(

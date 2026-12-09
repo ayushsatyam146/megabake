@@ -31,8 +31,8 @@ def advance_page(page: int | Int32, lap: int | Int32, step: int, ring_pages: int
 
 
 def align_even_page(page: int | Int32, lap: int | Int32, ring_pages: int):
-    """Align ``(page, lap)`` to an even page for paired (128-row) stages."""
-    return advance_page(page, lap, 1, ring_pages) if page % 2 == 1 else (page, lap)
+    """Align ``(page, lap)`` to an even page for paired (128-row) stages (branchless)."""
+    return advance_page(page, lap, page % 2, ring_pages)
 
 
 @cute.jit
@@ -77,6 +77,15 @@ class RingPipeline:
         self.full = full
         self.empty = empty
         self.paired = paired
+
+    def __extract_mlir_values__(self):
+        return cutlass.extract_mlir_values(self.full) + cutlass.extract_mlir_values(self.empty)
+
+    def __new_from_mlir_values__(self, values):
+        n_full = len(cutlass.extract_mlir_values(self.full))
+        full = cutlass.new_from_mlir_values(self.full, values[:n_full])
+        empty = cutlass.new_from_mlir_values(self.empty, values[n_full:])
+        return RingPipeline(full, empty, paired=self.paired)
 
     @cute.jit
     def consumer_try_wait(self, state: PipelineState) -> Boolean:
@@ -129,6 +138,12 @@ class WeightRing:
         self.paired = paired
         self.num_consumer_warps = num_consumer_warps
 
+    def __extract_mlir_values__(self):
+        return []
+
+    def __new_from_mlir_values__(self, values):
+        return self
+
     @cute.jit
     def advance(self, page, lap, step: cutlass.Constexpr):
         return advance_page(page, lap, step, self.ring_pages)
@@ -139,10 +154,7 @@ class WeightRing:
 
     @cute.jit
     def wait(self, bar, parity, kind: cutlass.Constexpr, page, stall_base):
-        from megabake.runtime import stall_timeout_ns
-        from megabake.bodies.cuda.runtime_ops import checked_mbarrier_wait
-
-        checked_mbarrier_wait(bar, parity, stall_base, kind, page, stall_timeout_ns())
+        cute.arch.mbarrier_wait(bar, parity)
 
     @cute.jit
     def release(self, empty, page):

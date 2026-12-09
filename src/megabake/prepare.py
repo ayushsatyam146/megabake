@@ -555,16 +555,27 @@ def fuse_sibling_linears(prepared: Any) -> tuple[Any, int]:
         return w_src, int(w_val.shape[0]), w_val, needs_t
 
     swiglu = _find_swiglu_mms(graph)
-    groups: dict[tuple[torch.fx.Node, torch.dtype], list[tuple[torch.fx.Node, torch.fx.Node, int, Any, bool, Any]]] = {}
+    groups: dict[tuple[torch.fx.Node, torch.dtype, bool], list[tuple[torch.fx.Node, torch.fx.Node, int, Any, bool, Any, torch.fx.Node | None]]] = {}
     for node in graph.nodes:
-        if (
-            node.op != "call_function"
-            or node.target is not torch.ops.aten.mm.default
-            or node in swiglu
-            or len(node.args) < 2
-        ):
+        if node.op != "call_function" or node in swiglu:
             continue
-        act, weight_arg = node.args[0], node.args[1]
+        is_addmm = node.target is torch.ops.aten.addmm.default
+        if node.target is not torch.ops.aten.mm.default and not is_addmm:
+            continue
+        if is_addmm:
+            if len(node.args) < 3 or node.kwargs:
+                continue
+            bias_arg, act, weight_arg = node.args[0], node.args[1], node.args[2]
+            if not isinstance(bias_arg, torch.fx.Node) or bias_arg not in param_only:
+                continue
+            b_val = _val(bias_arg)
+            if not isinstance(b_val, torch.Tensor) or b_val.ndim != 1:
+                continue
+        else:
+            if len(node.args) < 2:
+                continue
+            bias_arg = None
+            act, weight_arg = node.args[0], node.args[1]
         if not isinstance(act, torch.fx.Node):
             continue
         act_val = _val(act)
@@ -581,10 +592,16 @@ def fuse_sibling_linears(prepared: Any) -> tuple[Any, int]:
         if parsed is None:
             continue
         w_src, n, w_val, needs_t = parsed
-        groups.setdefault((act, mm_val.dtype), []).append((node, w_src, n, w_val, needs_t, mm_val))
+        if is_addmm:
+            b_val = _val(bias_arg)
+            if int(b_val.shape[0]) != n or b_val.dtype != mm_val.dtype:
+                continue
+        groups.setdefault((act, mm_val.dtype, is_addmm), []).append(
+            (node, w_src, n, w_val, needs_t, mm_val, bias_arg)
+        )
 
     fused = 0
-    for (act, out_dtype), items in groups.items():
+    for (act, out_dtype, is_addmm), items in groups.items():
         if len(items) < 2:
             continue
         act_val = _val(act)
@@ -601,7 +618,7 @@ def fuse_sibling_linears(prepared: Any) -> tuple[Any, int]:
 
         offsets: list[int] = []
         offset = 0
-        for _, _, n, _, _, _ in items:
+        for _, _, n, _, _, _, _ in items:
             offsets.append(offset)
             offset += n
 
@@ -610,22 +627,23 @@ def fuse_sibling_linears(prepared: Any) -> tuple[Any, int]:
             o_dev = first_mm_val.device if fake_mode is not None or first_mm_val.is_meta else "meta"
             cat_m = torch.empty((total_n, k), dtype=first_w_val.dtype, device=w_dev)
             t_m = torch.ops.aten.t.default(cat_m)
+            cat_b_m = torch.empty((total_n,), dtype=out_dtype, device=w_dev) if is_addmm else None
             mm_m = torch.empty((m, total_n), dtype=out_dtype, device=o_dev)
             sl_ms = [
                 torch.ops.aten.slice.Tensor(mm_m, 1, off, off + item[2])
                 for off, item in zip(offsets, items, strict=True)
             ]
-            return cat_m, t_m, mm_m, sl_ms
+            return cat_m, t_m, cat_b_m, mm_m, sl_ms
 
         if fake_mode is not None:
             with fake_mode:
-                cat_meta, t_meta, mm_meta, slice_metas = build_metas()
+                cat_meta, t_meta, cat_b_meta, mm_meta, slice_metas = build_metas()
         else:
-            cat_meta, t_meta, mm_meta, slice_metas = build_metas()
+            cat_meta, t_meta, cat_b_meta, mm_meta, slice_metas = build_metas()
 
         with graph.inserting_before(first_mm):
             cat_inputs: list[torch.fx.Node] = []
-            for _, w_src, n, _, needs_t, _ in items:
+            for _, w_src, n, _, needs_t, _, _ in items:
                 if needs_t:
                     t_in = graph.call_function(torch.ops.aten.t.default, (w_src,))
                     t_in.meta["val"] = _meta_like(first_w_val, (n, k), first_w_val.dtype)
@@ -637,10 +655,17 @@ def fuse_sibling_linears(prepared: Any) -> tuple[Any, int]:
             cat_w.meta["val"] = cat_meta
             t_w = graph.call_function(torch.ops.aten.t.default, (cat_w,))
             t_w.meta["val"] = t_meta
-            fused_mm = graph.call_function(torch.ops.aten.mm.default, (act, t_w))
+            if is_addmm:
+                bias_inputs = [item[6] for item in items]
+                cat_b = graph.call_function(torch.ops.aten.cat.default, (bias_inputs, 0))
+                cat_b.meta[ABSORBED_WEIGHT] = True
+                cat_b.meta["val"] = cat_b_meta
+                fused_mm = graph.call_function(torch.ops.aten.addmm.default, (cat_b, act, t_w))
+            else:
+                fused_mm = graph.call_function(torch.ops.aten.mm.default, (act, t_w))
             fused_mm.meta["val"] = mm_meta
             slices: list[tuple[torch.fx.Node, torch.fx.Node]] = []
-            for (mm_node, _, n, _, _, _), off, sl_meta in zip(items, offsets, slice_metas, strict=True):
+            for (mm_node, _, n, _, _, _, _), off, sl_meta in zip(items, offsets, slice_metas, strict=True):
                 sl = graph.call_function(torch.ops.aten.slice.Tensor, (fused_mm, 1, off, off + n))
                 sl.meta["val"] = sl_meta
                 slices.append((mm_node, sl))

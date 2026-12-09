@@ -1,9 +1,10 @@
 """CuTe-DSL TD-VM single-persistent-kernel emitter & runtime for Hopper (sm_90a).
 
-Drives upstream ``quack`` (``QuackGemmSm90`` TMA + WGMMA + Stream-K + L2 weight
-prefetch + bias/residual/SiLU epilogues), upstream ``flash-attn-4``
-(``FlashDecodeSm90`` with pre-built K/V TMA descriptors + tail-split Stream-KV),
-and Algebraic-IR-compiled vectorized CuTe-DSL map/reduction microkernels directly
+Drives upstream ``quack`` (``QuackGemmSm90`` TMA + WGMMA + Stream-K + fused
+RMSNorm fold + per-tile producer-consumer counters + bias/residual/SiLU
+epilogues), upstream ``flash-attn-4`` (``FlashDecodeSm90`` with pre-built K/V
+TMA descriptors + group_pad + tail-split Stream-KV + per-head publish), and
+Algebraic-IR-compiled vectorized CuTe-DSL map/reduction microkernels directly
 from MegaBake v2's hardware-agnostic ``VMProgram`` inside a single
 ``@cute.kernel`` (``kernels_per_call = 1.0``).
 """
@@ -12,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import os
 import sys
 import tempfile
 from dataclasses import dataclass
@@ -32,6 +34,7 @@ from .cute_ir import (
     emit_flash_decode_fn,
     emit_map_fn,
     emit_reduction_fn,
+    match_rmsnorm,
     ordered_program_inputs,
     program_structural_key,
 )
@@ -69,6 +72,8 @@ class EmittedCuteVM:
     alias_byte_offsets: dict[str, int]
     flash_q_bytes: int
     flash_desc_bytes: int
+    fold_float_count: int
+    pub_counter_count: int
 
 
 def _view_elem_offset(reg: Any, graph: Any) -> int:
@@ -92,7 +97,7 @@ def _extract_all_ops(
     tensor_index: dict[str, int],
     shared_capacity: int,
 ) -> dict[str, Any]:
-    """Classify and deduplicate every non-zero-copy region in ``vm.tpdg.regions``."""
+    """Classify, fuse (RMSNorm-into-GEMM + per-tile overlap), and deduplicate all regions."""
     pkt_by_region: dict[str, Any] = {}
     for p in vm.tpdg.packets:
         if p.region_id not in pkt_by_region:
@@ -126,8 +131,7 @@ def _extract_all_ops(
             parent[rc] = rs
             delta_bytes[rc] = offset_of(src) + byte_off - offset_of(child)
 
-    # Map storage_id -> input value_id so in-place mutations (copy_, scatter) resolve
-    # directly to the mutated input buffer's pointer.
+    # First pass: resolve all zero-copy views & in-place mutations so alias classes are complete!
     storage_to_input: dict[str, str] = {}
     for inp_id in vm.tpdg.graph.inputs:
         iv = vm.tpdg.graph.values.get(inp_id)
@@ -150,15 +154,275 @@ def _extract_all_ops(
                     av = vm.tpdg.graph.values.get(inp_id)
                     boff = (int(sv.storage_offset) - int(av.storage_offset)) * eb if av is not None else 0
                     union(st.value_id, inp_id, boff)
+    for reg in vm.tpdg.regions:
+        prog = reg.program
+        if prog.family == "view" and prog.store is not None and len(prog.loads) == 1:
+            out_id = reg.outputs[0] if reg.outputs else prog.store.value_id
+            elem_off = _view_elem_offset(reg, vm.tpdg.graph)
+            byte_off = elem_off * elem_bytes(prog.store.dtype)
+            union(out_id, prog.loads[0].value_id, byte_off)
+
+    # Identify candidate GEMM / Attention / RMSNorm regions and producer-consumer map.
+    gemm_info: dict[str, dict[str, Any]] = {}
+    attn_info: dict[str, dict[str, Any]] = {}
+    rms_info: dict[str, dict[str, Any]] = {}
+    # root value_id -> producer region_id
+    root_producer: dict[str, str] = {}
+    # root value_id -> list of non-view consumer region_ids
+    root_consumers: dict[str, list[str]] = {}
+
+    for reg in vm.tpdg.regions:
+        prog = reg.program
+        if prog.family == "view" and prog.store is not None and len(prog.loads) == 1:
+            continue
+        for inp in reg.inputs:
+            root_consumers.setdefault(find(inp), []).append(reg.region_id)
+        for out in reg.outputs:
+            root_producer[find(out)] = reg.region_id
+        if prog.store is not None:
+            root_producer[find(prog.store.value_id)] = reg.region_id
+
+        if prog.family == "contraction" and prog.store is not None and len(prog.store.shape) >= 2:
+            rows = prod(int(d) for d in prog.store.shape[:-1])
+            cols = int(prog.store.shape[-1])
+            red = [int(d.size) for d in prog.iteration_domains if d.axis in prog.reduction_axes]
+            k_dim = prod(red) if red else 64
+            pkt = pkt_by_region.get(reg.region_id)
+            if pkt is not None and rows <= 64 and cols % 64 == 0 and k_dim % 64 == 0:
+                paired = pkt.kind == PacketKind.GEMM_PAIRED
+                gemm_info[reg.region_id] = {
+                    "reg": reg,
+                    "pkt": pkt,
+                    "rows": rows,
+                    "cols": cols,
+                    "k_dim": k_dim,
+                    "paired": paired,
+                    "act_root": find(prog.loads[0].value_id) if prog.loads else "",
+                    "out_root": find(reg.outputs[0]) if reg.outputs else find(prog.store.value_id),
+                }
+        elif prog.family == "attention" and reg.semantics is not None and prog.store is not None:
+            g = reg.semantics.grouping
+            attn_info[reg.region_id] = {
+                "reg": reg,
+                "batch": g.batch,
+                "q_heads": g.query_heads,
+                "kv_heads": g.kv_heads,
+                "head_dim": g.head_dim,
+                "group": g.group_size,
+                "out_root": find(prog.store.value_id),
+            }
+        elif prog.family == "reduction" and prog.store is not None and prog.reduction_axes:
+            out_doms = [(d.axis, int(d.size)) for d in prog.iteration_domains if d.axis not in prog.reduction_axes]
+            red_dom = next(d for d in prog.iteration_domains if d.axis in prog.reduction_axes)
+            red_size = int(red_dom.size)
+            load_map = {ld.id: ld for ld in prog.loads}
+            from .cute_ir import _referenced_axes
+            red_ref = _referenced_axes(prog.combine, load_map) | _referenced_axes(prog.init, load_map)
+            post_doms = [(ax, sz) for ax, sz in out_doms if ax not in red_ref]
+            post_count = prod(sz for _, sz in post_doms) if post_doms else 1
+            m = match_rmsnorm(prog, red_size, post_count)
+            if m is not None and red_size % 64 == 0:
+                x_vid, w_vid, eps = m
+                rms_info[reg.region_id] = {
+                    "reg": reg,
+                    "x_root": find(x_vid),
+                    "w_vid": w_vid,
+                    "out_vid": prog.store.value_id,
+                    "out_root": find(prog.store.value_id),
+                    "width": red_size,
+                    "eps": eps,
+                }
+
+    # --- Optimization A: Fused RMSNorm-into-GEMM (fold_produces -> fold_consumes) ---
+    folded_rms_regions: set[str] = set()
+    # region_id -> dict(role=1|2, base, width, eps, w_slot, out_slot)
+    gemm_fold: dict[str, dict[str, Any]] = {}
+    fold_float_cursor = 0
+    for rms_rid, rinfo in rms_info.items():
+        prod_rid = root_producer.get(rinfo["x_root"])
+        if prod_rid not in gemm_info:
+            continue
+        pinfo = gemm_info[prod_rid]
+        if pinfo["paired"] or pinfo["cols"] != rinfo["width"]:
+            continue
+        cons_rids = root_consumers.get(rinfo["out_root"], [])
+        if not cons_rids:
+            continue
+        # Every consumer of the RMSNorm output must be a non-vocab QuackGemmSm90 GEMM
+        # reading it as activation (skip huge lm_head > 16384 cols so it keeps quack's fast epilogue).
+        if not all(
+            c in gemm_info
+            and gemm_info[c]["act_root"] == rinfo["out_root"]
+            and gemm_info[c]["k_dim"] == rinfo["width"]
+            and gemm_info[c]["cols"] <= 16384
+            for c in cons_rids
+        ):
+            continue
+        # Ensure producer isn't already folding another RMSNorm and consumers aren't already consuming one
+        if prod_rid in gemm_fold or any(c in gemm_fold for c in cons_rids):
+            continue
+        slots = rinfo["width"] // 64
+        fold_base = fold_float_cursor
+        fold_float_cursor += pinfo["rows"] * slots
+        folded_rms_regions.add(rms_rid)
+        gemm_fold[prod_rid] = {
+            "role": 1,
+            "base": fold_base,
+            "width": rinfo["width"],
+            "eps": rinfo["eps"],
+            "w_slot": tensor_index.get(rinfo["w_vid"], 0),
+            "out_slot": tensor_index.get(rinfo["out_vid"], 0),
+            "out_root": rinfo["out_root"],
+        }
+        for c in cons_rids:
+            gemm_fold[c] = {
+                "role": 2,
+                "base": fold_base,
+                "width": rinfo["width"],
+                "eps": rinfo["eps"],
+                "w_slot": 0,
+                "out_slot": 0,
+                "out_root": "",
+            }
+
+    # --- Optimization B: Per-tile producer-consumer overlap (skip global barriers!) ---
+    # (1) Paired GateUp -> Down-proj (per-M-tile counters)
+    # (2) FlashDecode (head_major) -> O-proj (per-query-head counters)
+    # skip_global_wait_edges: set of (producer_rid, consumer_rid) that sync via per-tile counters
+    skip_global_wait_edges: set[tuple[str, str]] = set()
+    gemm_pub: dict[str, tuple[int, int]] = {}   # rid -> (pub_flag=1, pub_base_rel)
+    gemm_wait: dict[str, tuple[int, int]] = {}  # rid -> (wait_flag=target+1, wait_base_rel)
+    flash_pub: dict[str, int] = {}              # rid -> pub_base_rel
+    gemm_rot: dict[str, int] = {}               # rid -> rot_add for producer-tail overlap
+    pub_counter_cursor = 0
+
+    for gid, ginfo in gemm_info.items():
+        if not ginfo["paired"]:
+            continue
+        cons = root_consumers.get(ginfo["out_root"], [])
+        if len(cons) != 1 or cons[0] not in gemm_info:
+            continue
+        cid = cons[0]
+        cinfo = gemm_info[cid]
+        if cinfo["paired"] or cinfo["act_root"] != ginfo["out_root"] or cinfo["k_dim"] != ginfo["cols"]:
+            continue
+        tiles_m = ginfo["cols"] // 64
+        pub_base_rel = pub_counter_cursor
+        pub_counter_cursor += tiles_m
+        gemm_pub[gid] = (1, pub_base_rel)
+        gemm_wait[cid] = (2, pub_base_rel)  # target = 1 -> wait_flag = 2
+        gemm_rot[cid] = (vm.num_leaves - (tiles_m % vm.num_leaves)) % vm.num_leaves
+        skip_global_wait_edges.add((gid, cid))
+
+    for aid, ainfo in attn_info.items():
+        if ainfo["head_dim"] != 64 or ainfo["batch"] <= 1 or (64 % ainfo["group"] != 0):
+            continue
+        rows_a = ainfo["batch"] * ainfo["kv_heads"]
+        # Full-split (rows_a < workers) uses LSE combine over all rows; both unsplit
+        # (max_splits == 1) and tail-split (full_rows > 0) support per-head publish!
+        if rows_a < vm.num_leaves:
+            continue
+        cons = root_consumers.get(ainfo["out_root"], [])
+        if len(cons) != 1 or cons[0] not in gemm_info:
+            continue
+        cid = cons[0]
+        cinfo = gemm_info[cid]
+        if cinfo["paired"] or cinfo["act_root"] != ainfo["out_root"] or cinfo["k_dim"] != ainfo["q_heads"] * 64:
+            continue
+        if cid in gemm_wait:
+            continue
+        pub_base_rel = pub_counter_cursor
+        pub_counter_cursor += ainfo["q_heads"]
+        flash_pub[aid] = pub_base_rel
+        gemm_wait[cid] = (ainfo["batch"] + 1, pub_base_rel)  # target = batch -> wait_flag = batch + 1
+        # Rotate consumer GEMM onto the SMs that finish FlashDecode's full waves early!
+        gemm_rot[cid] = (vm.num_leaves - (rows_a % vm.num_leaves)) % vm.num_leaves
+        skip_global_wait_edges.add((aid, cid))
+
+    # Optimization C: Per-tile QKV -> FlashDecode overlap (opt-in via MEGABAKE_FLASH_QKV_COUNTED=1)
+    flash_qkv_wait: dict[str, tuple[int, tuple[int, int, int]]] = {}
+    if os.environ.get("MEGABAKE_FLASH_QKV_COUNTED") == "1":
+     for aid, ainfo in attn_info.items():
+        if ainfo["head_dim"] % 64 != 0:
+            continue
+        reg = ainfo["reg"]
+        prog = reg.program
+        attn = reg.semantics
+        load_map = {ld.id: ld for ld in prog.loads}
+
+        def _src_vid(key: str) -> str | None:
+            if key in attn.prologues:
+                for st in attn.prologues[key].stages:
+                    for ld in st.program.loads:
+                        if ld.id not in st.inputs and root_producer.get(find(ld.value_id)) in gemm_info:
+                            return ld.value_id
+            ld = load_map.get(key)
+            return ld.value_id if ld is not None else None
+
+        q_vid = _src_vid("attention:q")
+        k_vid = _src_vid("attention:new_k")
+        v_vid = _src_vid("attention:new_v")
+        if not (q_vid and k_vid and v_vid):
+            continue
+        q_root, k_root, v_root = find(q_vid), find(k_vid), find(v_vid)
+        if not (q_root == k_root == v_root):
+            continue
+        qkv_gid = root_producer.get(q_root)
+        if qkv_gid not in gemm_info or qkv_gid in gemm_pub:
+            continue
+        qkv_info = gemm_info[qkv_gid]
+        if qkv_info["paired"] or qkv_info["rows"] > 64:
+            continue
+        q_off = offset_of(q_vid) - offset_of(q_root)
+        k_off = offset_of(k_vid) - offset_of(k_root)
+        v_off = offset_of(v_vid) - offset_of(v_root)
+        if q_off < 0 or k_off < 0 or v_off < 0 or (q_off % 128) != 0 or (k_off % 128) != 0 or (v_off % 128) != 0:
+            continue
+        q_t0, k_t0, v_t0 = q_off // 128, k_off // 128, v_off // 128
+        hd_t = ainfo["head_dim"] // 64
+        if ainfo["group"] * hd_t + 2 * hd_t > 32:
+            continue
+        tiles_m = qkv_info["cols"] // 64
+        if max(q_t0 + ainfo["q_heads"] * hd_t, k_t0 + ainfo["kv_heads"] * hd_t, v_t0 + ainfo["kv_heads"] * hd_t) > tiles_m:
+            continue
+        pub_base_rel = pub_counter_cursor
+        pub_counter_cursor += tiles_m
+        gemm_pub[qkv_gid] = (1, pub_base_rel)
+        flash_qkv_wait[aid] = (pub_base_rel, (q_t0, k_t0, v_t0))
+        skip_global_wait_edges.add((qkv_gid, aid))
+
+    # Persistent 3-warpgroup TMA weight ring (opt-in via MEGABAKE_RING_PAGES=8;
+    # default 0 keeps block=256 and 255 regs/thread for zero register spills).
+    token_tiles = {
+        (ginfo["pkt"].tile_n if ginfo["pkt"].tile_n in (16, 32, 64) else 32)
+        for ginfo in gemm_info.values()
+    }
+    ring_pages_env = int(os.environ.get("MEGABAKE_RING_PAGES", "0"))
+    ring_pages = ring_pages_env if (ring_pages_env > 0 and gemm_info and len(token_tiles) == 1 and shared_capacity >= 160 * 1024) else 0
+    ring_rows = next(iter(token_tiles)) if ring_pages > 0 else 32
+    ring_a_bytes = ring_pages * 64 * 64 * 2
+
+    # Check which GEMM variant keys need fold_role > 0 across all instances of that shape
+    # (so layer 0 QKV with fold_mode=0 and layers 1..15 QKV with fold_mode=2 share ONE variant!)
+    shape_fold_role: dict[tuple[Any, ...], tuple[int, int, float]] = {}
+    for gid, ginfo in gemm_info.items():
+        if gid not in gemm_fold:
+            continue
+        f = gemm_fold[gid]
+        skey = (ginfo["cols"], ginfo["rows"], ginfo["k_dim"], ginfo["paired"])
+        prev = shape_fold_role.get(skey)
+        if prev is None:
+            shape_fold_role[skey] = (f["role"], f["width"], f["eps"])
+        else:
+            shape_fold_role[skey] = (prev[0] | f["role"], f["width"], f["eps"])
 
     gemm_variants: list[dict[str, Any]] = []
     gemm_key_to_vid: dict[tuple[Any, ...], int] = {}
     gemm_rows_raw: list[list[int]] = []
-    gemm_shapes: list[tuple[int, int, int]] = []  # (m=cols, n=rows, k)
 
     flash_variants: list[dict[str, Any]] = []
-    flash_key_to_vid: dict[str, int] = {}
-    flash_rows: list[tuple[int, int, int, int]] = []  # (vid, op_idx, k_slot, v_slot)
+    flash_key_to_vid: dict[tuple[Any, ...], int] = {}
+    flash_rows: list[tuple[int, int, int, int, int, int]] = []  # (vid, op_idx, k_slot, v_slot, pub_base_rel, qkv_wait_base_rel)
 
     map_variants: list[dict[str, Any]] = []
     map_key_to_vid: dict[str, int] = {}
@@ -169,93 +433,131 @@ def _extract_all_ops(
     op_rows_raw: list[list[int]] = []
     # region_id -> (opcode, table_idx, aux_idx)
     region_dispatch: dict[str, tuple[int, int, int]] = {}
+    # Extra outputs produced by folded producer GEMMs (so _pack_cute_tapes links producer -> consumer!)
+    extra_region_outputs: dict[str, tuple[str, ...]] = {}
     flash_q_bytes = 0
     flash_desc_bytes_per_layer = 256
+    cta_rot = 0
 
     for reg in vm.tpdg.regions:
         prog = reg.program
         if prog.family == "view" and prog.store is not None and len(prog.loads) == 1:
-            out_id = reg.outputs[0] if reg.outputs else prog.store.value_id
-            elem_off = _view_elem_offset(reg, vm.tpdg.graph)
-            byte_off = elem_off * elem_bytes(prog.store.dtype)
-            union(out_id, prog.loads[0].value_id, byte_off)
+            continue
+        if reg.region_id in folded_rms_regions:
             continue
 
         # 1. Contraction -> QuackGemmSm90
-        if prog.family == "contraction" and prog.store is not None and len(prog.store.shape) >= 2:
-            rows = prod(int(d) for d in prog.store.shape[:-1])
-            cols = int(prog.store.shape[-1])
-            red = [int(d.size) for d in prog.iteration_domains if d.axis in prog.reduction_axes]
-            k_dim = prod(red) if red else 64
-            pkt = pkt_by_region.get(reg.region_id)
-            if pkt is not None and rows <= 64 and cols % 64 == 0 and k_dim % 64 == 0:
-                paired = pkt.kind == PacketKind.GEMM_PAIRED
-                # Distinguish 1D bias (shape (cols,), e.g. Qwen2 Q/K/V addmm) from 2D residual (rows, cols).
-                bias_slot = 0
-                bias_features = 0
-                if not paired and len(prog.loads) >= 3:
-                    b_ld = prog.loads[2]
-                    bv = vm.tpdg.graph.values.get(b_ld.value_id)
-                    if bv is not None and bv.shape is not None and prod(int(d) for d in bv.shape) == cols and rows > 1:
-                        bias_slot = tensor_index.get(b_ld.value_id, 0)
-                        bias_features = cols
-                has_res = bool(pkt.epilogue_flags & EpilogueFlags.RESIDUAL_ADD) and not paired and bias_features == 0
+        if reg.region_id in gemm_info:
+            ginfo = gemm_info[reg.region_id]
+            rows, cols, k_dim = ginfo["rows"], ginfo["cols"], ginfo["k_dim"]
+            pkt = ginfo["pkt"]
+            paired = ginfo["paired"]
 
-                # Universal Stream-K: use when severely under-occupied (<= 1/3 SMs, e.g. Qwen2 14/60)
-                # or moderately under-occupied with deep K (K >= 4096, e.g. Llama Down-proj 32/60),
-                # provided there are enough K-tiles to feed all workers.
-                tiles_m = cols // 64
-                total_k_tiles = tiles_m * (k_dim // 64)
-                use_sk = (
-                    bool(pkt.epilogue_flags & EpilogueFlags.STREAM_K_REDUCE)
-                    and not paired
-                    and total_k_tiles >= vm.num_leaves
-                    and (
-                        tiles_m <= vm.num_leaves // 3
-                        or (tiles_m < vm.num_leaves and k_dim >= 4096)
-                    )
+            bias_slot = 0
+            bias_features = 0
+            if not paired and len(prog.loads) >= 3:
+                b_ld = prog.loads[2]
+                bv = vm.tpdg.graph.values.get(b_ld.value_id)
+                if bv is not None and bv.shape is not None and prod(int(d) for d in bv.shape) == cols and rows > 1:
+                    bias_slot = tensor_index.get(b_ld.value_id, 0)
+                    bias_features = cols
+            has_res = bool(pkt.epilogue_flags & EpilogueFlags.RESIDUAL_ADD) and not paired and bias_features == 0
+
+            tiles_m = cols // 64
+            total_k_tiles = tiles_m * (k_dim // 64)
+            # Universal Stream-K for non-paired narrow GEMMs (<= 1/3 SMs, e.g. Qwen2 14/60)
+            # or deep-K under-occupied GEMMs (Llama Down-proj 32/60, K=8192).
+            use_sk = (
+                bool(pkt.epilogue_flags & EpilogueFlags.STREAM_K_REDUCE)
+                and not paired
+                and total_k_tiles >= vm.num_leaves
+                and (
+                    tiles_m <= vm.num_leaves // 3
+                    or (tiles_m < vm.num_leaves and k_dim >= 4096)
                 )
-                token_tile = pkt.tile_n if pkt.tile_n in (16, 32, 64) else 32
+            )
+            token_tile = pkt.tile_n if pkt.tile_n in (16, 32, 64) else 32
 
-                act_slot = tensor_index.get(prog.loads[0].value_id, 0) if len(prog.loads) >= 1 else 0
-                w0_slot = tensor_index.get(prog.loads[1].value_id, 0) if len(prog.loads) >= 2 else 0
-                w1_slot = tensor_index.get(prog.loads[2].value_id, 0) if (paired and len(prog.loads) >= 3) else 0
-                res_slot = tensor_index.get(prog.loads[2].value_id, 0) if (has_res and not paired and len(prog.loads) >= 3) else bias_slot
-                out_slot = tensor_index.get(reg.outputs[0], 0) if reg.outputs else 0
+            act_slot = tensor_index.get(prog.loads[0].value_id, 0) if len(prog.loads) >= 1 else 0
+            w0_slot = tensor_index.get(prog.loads[1].value_id, 0) if len(prog.loads) >= 2 else 0
+            w1_slot = tensor_index.get(prog.loads[2].value_id, 0) if (paired and len(prog.loads) >= 3) else 0
+            res_slot = tensor_index.get(prog.loads[2].value_id, 0) if (has_res and not paired and len(prog.loads) >= 3) else bias_slot
+            out_slot = tensor_index.get(reg.outputs[0], 0) if reg.outputs else 0
 
-                key = (token_tile, cols, rows, k_dim, paired, has_res, bias_features, use_sk)
-                if key not in gemm_key_to_vid:
-                    vid = len(gemm_variants)
-                    gemm_key_to_vid[key] = vid
-                    gemm_variants.append(
-                        {
-                            "id": vid,
-                            "symbol": f"_quack_v{vid}",
-                            "token_tile": token_tile,
-                            "mnk": (cols, rows, k_dim),
-                            "paired": paired,
-                            "has_res": has_res,
-                            "bias_features": bias_features,
-                            "stream_k": use_sk,
-                        }
-                    )
-                vid = gemm_key_to_vid[key]
-                g_idx = len(gemm_rows_raw)
-                # Columns 6..9 filled below with next GEMM's prefetch descriptor
-                gemm_rows_raw.append([vid, w0_slot, act_slot, out_slot, w1_slot, res_slot, 0, 0, 0, 0])
-                gemm_shapes.append((cols, rows, k_dim))
-                region_dispatch[reg.region_id] = (OP_GEMM, g_idx, 0)
-                continue
+            skey = (cols, rows, k_dim, paired)
+            v_fold_role, v_fold_width, v_fold_eps = shape_fold_role.get(skey, (0, 0, 1e-5))
+            f_inst = gemm_fold.get(reg.region_id)
+            f_mode = f_inst["role"] if f_inst is not None else 0
+            f_base = f_inst["base"] if f_inst is not None else 0
+            f_count = (f_inst["width"] // 64) if f_inst is not None else 0
+            f_w_slot = f_inst["w_slot"] if f_inst is not None else 0
+            f_out_slot = f_inst["out_slot"] if f_inst is not None else 0
+            if f_inst is not None and f_inst["role"] == 1:
+                extra_region_outputs[reg.region_id] = (f_inst["out_root"],)
+
+            pub_flag, pub_base = gemm_pub.get(reg.region_id, (0, 0))
+            wait_flag, wait_base = gemm_wait.get(reg.region_id, (0, 0))
+            has_pub = pub_flag > 0
+            has_wait = wait_flag > 0
+
+            key = (token_tile, cols, rows, k_dim, paired, has_res, bias_features, use_sk, v_fold_role, v_fold_width, v_fold_eps, has_pub, has_wait)
+            if key not in gemm_key_to_vid:
+                vid = len(gemm_variants)
+                gemm_key_to_vid[key] = vid
+                gemm_variants.append(
+                    {
+                        "id": vid,
+                        "symbol": f"_quack_v{vid}",
+                        "token_tile": token_tile,
+                        "mnk": (cols, rows, k_dim),
+                        "paired": paired,
+                        "has_res": has_res,
+                        "bias_features": bias_features,
+                        "stream_k": use_sk,
+                        "fold_role": v_fold_role,
+                        "fold_width": v_fold_width,
+                        "fold_eps": v_fold_eps,
+                        "has_pub": has_pub,
+                        "has_wait": has_wait,
+                    }
+                )
+            vid = gemm_key_to_vid[key]
+            g_idx = len(gemm_rows_raw)
+            rot_add = gemm_rot.get(reg.region_id, 0)
+            # 16 columns:
+            # 0:vid, 1:w0, 2:act, 3:out, 4:w1, 5:res/bias,
+            # 6:f_mode, 7:f_base, 8:f_count, 9:f_w_slot, 10:f_out_slot,
+            # 11:pub_flag, 12:pub_base, 13:wait_flag, 14:wait_base, 15:rot_add
+            gemm_rows_raw.append([
+                vid, w0_slot, act_slot, out_slot, w1_slot, res_slot,
+                f_mode, f_base, f_count, f_w_slot, f_out_slot,
+                pub_flag, pub_base, wait_flag, wait_base, rot_add,
+            ])
+            region_dispatch[reg.region_id] = (OP_GEMM, g_idx, 0)
+            continue
 
         # 2. Attention decode -> FlashDecodeSm90
-        if prog.family == "attention" and reg.semantics is not None and prog.store is not None:
-            attn_key = program_structural_key(prog, "flash_decode")
+        if reg.region_id in attn_info:
+            pub_heads = reg.region_id in flash_pub
+            qkv_w = flash_qkv_wait.get(reg.region_id)
+            qkv_wait_tiles = qkv_w[1] if qkv_w is not None else None
+            qkv_wait_base_rel = qkv_w[0] if qkv_w is not None else 0
+            attn_key = (program_structural_key(prog, "flash_decode"), pub_heads, qkv_wait_tiles)
             if attn_key not in flash_key_to_vid:
                 vid = len(flash_variants)
                 flash_key_to_vid[attn_key] = vid
                 fn_name = f"_flash_fn_v{vid}"
                 flash_sym = f"_flash_v{vid}"
-                fn_src, meta = emit_flash_decode_fn(fn_name, flash_sym, reg, vm.num_leaves, shared_capacity)
+                fn_src, meta = emit_flash_decode_fn(
+                    fn_name,
+                    flash_sym,
+                    reg,
+                    vm.num_leaves,
+                    shared_capacity,
+                    publish_heads=pub_heads,
+                    qkv_wait_tiles=qkv_wait_tiles,
+                    ring_a_bytes=ring_a_bytes,
+                )
                 flash_variants.append(
                     {
                         "id": vid,
@@ -276,8 +578,9 @@ def _extract_all_ops(
             fv = flash_variants[vid]
             k_slot = row[fv["k_slot_col"]]
             v_slot = row[fv["v_slot_col"]]
+            pub_base_rel = flash_pub.get(reg.region_id, 0)
             f_layer_idx = len(flash_rows)
-            flash_rows.append((vid, op_idx, k_slot, v_slot))
+            flash_rows.append((vid, op_idx, k_slot, v_slot, pub_base_rel, qkv_wait_base_rel))
             region_dispatch[reg.region_id] = (OP_FLASH, op_idx, f_layer_idx)
             continue
 
@@ -288,7 +591,7 @@ def _extract_all_ops(
                 vid = len(red_variants)
                 red_key_to_vid[r_key] = vid
                 fn_name = f"_red_fn_v{vid}"
-                fn_src, n_in = emit_reduction_fn(fn_name, prog, threads=256)
+                fn_src, n_in = emit_reduction_fn(fn_name, prog, threads=256, ring_a_bytes=ring_a_bytes)
                 red_variants.append({"id": vid, "fn_name": fn_name, "source": fn_src, "num_inputs": n_in})
             vid = red_key_to_vid[r_key]
             inputs = ordered_program_inputs(prog)
@@ -316,20 +619,10 @@ def _extract_all_ops(
             op_rows_raw.append(row)
             region_dispatch[reg.region_id] = (OP_MAP, op_idx, 0)
 
-    # Wire L2 weight prefetch: GEMM g warms GEMM (g+1)'s first-wave weight rows via idle warps.
-    for g in range(len(gemm_rows_raw) - 1):
-        next_w0 = gemm_rows_raw[g + 1][1]
-        next_m, _, next_k = gemm_shapes[g + 1]
-        gemm_rows_raw[g][6] = next_w0
-        gemm_rows_raw[g][7] = next_m
-        gemm_rows_raw[g][8] = next_k * 2
-        gemm_rows_raw[g][9] = next_k * 2
-
     gemm_rows = tuple(tuple(r) for r in gemm_rows_raw)
     op_width = max((len(r) for r in op_rows_raw), default=2)
     op_rows = tuple(tuple(r + [0] * (op_width - len(r))) for r in op_rows_raw)
 
-    # Collect alias equivalence classes and per-value byte offsets relative to class root
     groups_map: dict[str, list[str]] = {}
     alias_byte_offsets: dict[str, int] = {}
     for v in tensor_index:
@@ -350,11 +643,17 @@ def _extract_all_ops(
         "op_rows": op_rows,
         "op_width": op_width,
         "region_dispatch": region_dispatch,
+        "extra_region_outputs": extra_region_outputs,
+        "skip_global_wait_edges": skip_global_wait_edges,
         "alias_groups": alias_groups,
         "alias_byte_offsets": alias_byte_offsets,
         "alias_find": find,
         "flash_q_bytes": flash_q_bytes,
         "flash_desc_bytes": 128 + max(1, len(flash_rows)) * flash_desc_bytes_per_layer,
+        "fold_float_count": max(1, fold_float_cursor),
+        "pub_counter_count": max(1, pub_counter_cursor),
+        "ring_pages": ring_pages,
+        "ring_rows": ring_rows,
     }
 
 
@@ -362,45 +661,81 @@ def _pack_cute_tapes(
     vm: VMProgram,
     region_dispatch: dict[str, tuple[int, int, int]],
     alias_find: Any,
+    extra_region_outputs: dict[str, tuple[str, ...]],
+    skip_global_wait_edges: set[tuple[str, str]],
 ) -> tuple[list[int], list[list[int]], list[list[int]], list[list[int]]]:
     """Pack per-SM ``StaticTape`` into compact 7-column Int32 table for CuTe TD-VM.
 
     Counter IDs are shifted by +2 (counter 0 = TMA desc ready, counter 1 = exit reset).
-    Skips ``signal_epoch`` on leaf/dead-end ops that have zero downstream waiters.
+    Skips global waits on edges handled by per-tile/per-head counters, and skips
+    ``signal_epoch`` on ops that have zero global waiters.
     """
     workers = vm.num_leaves
     emitted_regions = [r for r in vm.tpdg.regions if r.region_id in region_dispatch]
     emitted_cids = {reg.region_id: idx + 2 for idx, reg in enumerate(emitted_regions)}
 
-    val_to_cid: dict[str, int] = {}
+    val_to_prod: dict[str, tuple[str, int]] = {}
     reg_waits: dict[str, list[tuple[int, int]]] = {}
     waited_cids: set[int] = set()
     for reg in emitted_regions:
         waits: list[tuple[int, int]] = []
         seen_c: set[int] = set()
         for inp in reg.inputs:
-            cid = val_to_cid.get(alias_find(inp))
-            if cid is not None and cid not in seen_c:
-                seen_c.add(cid)
-                waits.append((cid, workers))
-                waited_cids.add(cid)
+            prod = val_to_prod.get(alias_find(inp))
+            if prod is not None:
+                prod_rid, cid = prod
+                if (prod_rid, reg.region_id) in skip_global_wait_edges:
+                    continue
+                if cid not in seen_c:
+                    seen_c.add(cid)
+                    waits.append((cid, workers))
+                    waited_cids.add(cid)
         my_cid = emitted_cids[reg.region_id]
         for out in reg.outputs:
-            prev_cid = val_to_cid.get(alias_find(out))
-            if prev_cid is not None and prev_cid != my_cid and prev_cid not in seen_c:
-                seen_c.add(prev_cid)
-                waits.append((prev_cid, workers))
-                waited_cids.add(prev_cid)
-            val_to_cid[alias_find(out)] = my_cid
+            prev = val_to_prod.get(alias_find(out))
+            if prev is not None and prev[1] != my_cid and prev[1] not in seen_c:
+                seen_c.add(prev[1])
+                waits.append((prev[1], workers))
+                waited_cids.add(prev[1])
+            val_to_prod[alias_find(out)] = (reg.region_id, my_cid)
         if reg.program.store is not None:
             st_root = alias_find(reg.program.store.value_id)
-            prev_cid = val_to_cid.get(st_root)
-            if prev_cid is not None and prev_cid != my_cid and prev_cid not in seen_c:
-                seen_c.add(prev_cid)
-                waits.append((prev_cid, workers))
-                waited_cids.add(prev_cid)
-            val_to_cid[st_root] = my_cid
+            prev = val_to_prod.get(st_root)
+            if prev is not None and prev[1] != my_cid and prev[1] not in seen_c:
+                seen_c.add(prev[1])
+                waits.append((prev[1], workers))
+                waited_cids.add(prev[1])
+            val_to_prod[st_root] = (reg.region_id, my_cid)
+        for extra_root in extra_region_outputs.get(reg.region_id, ()):
+            val_to_prod[extra_root] = (reg.region_id, my_cid)
         reg_waits[reg.region_id] = waits
+
+    # Defer dead-end side-effecting map ops (like StaticCache cumulative_length += 1)
+    # to the end of the tape so they NEVER sit between FlashDecode -> O-proj and
+    # force a global 60-SM barrier that blocks per-head producer-consumer overlap!
+    main_regions = []
+    deferred_regions = []
+    for reg in emitted_regions:
+        opcode, _, _ = region_dispatch[reg.region_id]
+        my_cid = emitted_cids[reg.region_id]
+        if opcode == OP_MAP and my_cid not in waited_cids:
+            deferred_regions.append(reg)
+        else:
+            main_regions.append(reg)
+
+    # Recompute waited_cids for main_regions only: deferred ops run at the very end
+    # after the final layer (so their producers are already globally finished!).
+    active_waited_cids: set[int] = set()
+    for reg in main_regions:
+        for cid, _ in reg_waits[reg.region_id]:
+            active_waited_cids.add(cid)
+    # Put a single barrier on the last main op before deferred_regions so all main
+    # ops are guaranteed complete before deferred side-effecting ops write!
+    last_main_cid = emitted_cids[main_regions[-1].region_id] if (main_regions and deferred_regions) else None
+    if last_main_cid is not None:
+        active_waited_cids.add(last_main_cid)
+
+    ordered_regions = main_regions + deferred_regions
 
     tape_offsets: list[int] = []
     tape_data: list[list[int]] = []
@@ -409,15 +744,19 @@ def _pack_cute_tapes(
 
     for leaf in range(workers):
         tape_offsets.append(len(tape_data))
-        for reg in emitted_regions:
+        for r_idx_ord, reg in enumerate(ordered_regions):
             opcode, tbl_idx, aux_idx = region_dispatch[reg.region_id]
             w_off = len(wait_data)
-            waits = reg_waits[reg.region_id]
+            if r_idx_ord >= len(main_regions):
+                # First deferred op waits once on last_main_cid; remaining deferred ops need no waits.
+                waits = [(last_main_cid, workers)] if (r_idx_ord == len(main_regions) and last_main_cid is not None) else []
+            else:
+                waits = reg_waits[reg.region_id]
             for cid, thr in waits:
                 wait_data.append([cid, thr])
             my_cid = emitted_cids[reg.region_id]
             s_off = len(signal_data)
-            s_cnt = 1 if my_cid in waited_cids else 0
+            s_cnt = 1 if my_cid in active_waited_cids else 0
             if s_cnt:
                 signal_data.append([my_cid, 1])
             tape_data.append([opcode, w_off, len(waits), s_off, s_cnt, tbl_idx, aux_idx])
@@ -443,12 +782,16 @@ def _emit_cute_td_vm_source(
     flash_variants = ops["flash_variants"]
     map_variants = ops["map_variants"]
     red_variants = ops["red_variants"]
+    ring_pages = ops["ring_pages"]
+    ring_rows = ops["ring_rows"]
+    threads_per_block = 384 if ring_pages > 0 else 256
 
     var_defs: list[str] = []
     prep_lines: list[str] = []
     desc_cases: list[str] = []
     flash_desc_cases: list[str] = []
     gemm_dispatch: list[str] = []
+    ring_produce_dispatch: list[str] = []
     flash_dispatch: list[str] = []
     map_dispatch: list[str] = []
     red_dispatch: list[str] = []
@@ -467,6 +810,20 @@ def _emit_cute_td_vm_source(
         elif v["has_res"]:
             epi_arg = "    epilogues=(_residual_add_epilogue,),\n"
             c_op_arg = "0"
+        fold_args = ""
+        if v["fold_role"] > 0:
+            fold_args = (
+                f"    fold=True,\n"
+                f"    fold_role={v['fold_role']},\n"
+                f"    fold_width={v['fold_width']},\n"
+                f"    fold_eps={v['fold_eps']!r},\n"
+                f"    fold_slots={v['fold_width'] // 64},\n"
+            )
+        ring_args = (
+            f"    ring_pages={ring_pages},\n    ring_rows={ring_rows},\n"
+            if ring_pages > 0
+            else ""
+        )
         var_defs.append(
             f"{sym} = QuackGemmSm90(\n"
             f"    {v['token_tile']},\n"
@@ -477,6 +834,8 @@ def _emit_cute_td_vm_source(
             f"    capacity={capacity},\n"
             f"    mnk={(m, n, k)!r},\n"
             f"    stream_k={v['stream_k']!r},\n"
+            f"{ring_args}"
+            f"{fold_args}"
             f")"
         )
         prep_syms.append(f"_prep_g{vid}")
@@ -504,9 +863,24 @@ def _emit_cute_td_vm_source(
             run_extra += ", bias_address=addrs[gemm_table[g, 5]]"
         if v["stream_k"]:
             run_extra += ", split_state=(scratch_f32, counters, Int32(0), Int32(sk_sem_base + g * 256))"
+        if v["has_pub"]:
+            run_extra += ", publish=(counters, gemm_table[g, 11], pub_sem_base + gemm_table[g, 12])"
+        if v["has_wait"]:
+            run_extra += ", wait=(counters, gemm_table[g, 13], pub_sem_base + gemm_table[g, 14])"
+        if v["fold_role"] > 0:
+            run_extra += (
+                ", fold_state=lambda: ("
+                "gemm_table[g, 6], fold_f32, gemm_table[g, 7], gemm_table[g, 8], "
+                "addrs[gemm_table[g, 9]], addrs[gemm_table[g, 10]]"
+                ")"
+            )
         gemm_dispatch.append(
             f"            {prefix} vid == Int32({vid}):\n"
-            f"                {sym}.run_table(_prep_g{vid}, storage, table_descriptors(descriptors, g), block{run_extra}, caller_syncs=True)"
+            f"                {sym}.run_table(_prep_g{vid}, storage, table_descriptors(descriptors, g), (block + gemm_table[g, 15]) % workers{run_extra}, caller_syncs=True)"
+        )
+        ring_produce_dispatch.append(
+            f"                    {prefix} pvid == Int32({vid}):\n"
+            f"                        page, lap = {sym}.produce_table(_prep_g{vid}, storage, table_descriptors(descriptors, pg), (block + gemm_table[pg, 15]) % workers, page, lap)"
         )
 
     for v in flash_variants:
@@ -524,6 +898,7 @@ def _emit_cute_td_vm_source(
             f"    softmax_scale={v['softmax_scale']!r},\n"
             f"    max_splits={v['max_splits']},\n"
             f"    full_rows={v['full_rows']},\n"
+            f"    head_major={v['head_major']!r},\n"
             f")"
         )
         prep_syms.append(f"_prep_f{vid}")
@@ -536,7 +911,7 @@ def _emit_cute_td_vm_source(
         )
         flash_dispatch.append(
             f"            {prefix} vid == Int32({vid}):\n"
-            f"                {v['fn_name']}(addrs, op_table, g, storage, scratch_f32, flash_descs, aux, counters, flash_sem_base + aux * Int32(64), _prep_f{vid}, block, thread, workers)"
+            f"                {v['fn_name']}(addrs, op_table, g, storage, scratch_f32, flash_descs, aux, counters, flash_sem_base + aux * Int32(64), pub_sem_base + flash_table[aux, 4], pub_sem_base + flash_table[aux, 5], _prep_f{vid}, block, thread, workers)"
         )
 
     for v in map_variants:
@@ -560,9 +935,10 @@ def _emit_cute_td_vm_source(
     var_defs_src = "\n".join(var_defs) if var_defs else "# no variants"
     helpers_src = "\n\n".join(helper_fns) if helper_fns else "# no generic helper fns"
     prep_src = "\n".join(prep_lines) if prep_lines else "    pass"
-    desc_src = "\n".join(desc_cases) if desc_cases else "            pass"
-    flash_desc_src = "\n".join(flash_desc_cases) if flash_desc_cases else "            pass"
+    desc_src = "\n".join("    " + ln for ln in "\n".join(desc_cases).splitlines()) if desc_cases else "                pass"
+    flash_desc_src = "\n".join("    " + ln for ln in "\n".join(flash_desc_cases).splitlines()) if flash_desc_cases else "                pass"
     gemm_disp_src = "\n".join(gemm_dispatch) if gemm_dispatch else "            pass"
+    ring_prod_src = "\n".join(ring_produce_dispatch) if ring_produce_dispatch else "                pass"
     flash_disp_src = "\n".join(flash_dispatch) if flash_dispatch else "            pass"
     map_disp_src = "\n".join(map_dispatch) if map_dispatch else "            pass"
     red_disp_src = "\n".join(red_dispatch) if red_dispatch else "            pass"
@@ -573,6 +949,7 @@ def _emit_cute_td_vm_source(
         if flash_variants
         else ""
     )
+    ring_import = ", quack_ring_init" if ring_pages > 0 else ""
 
     return f'''"""Generated MegaBake v2 (TD-VM) single persistent CuTe-DSL megakernel."""
 from __future__ import annotations
@@ -584,6 +961,8 @@ from cutlass import Int32, Int64, Float32, Float16, BFloat16, Boolean, Uint8
 from cutlass.cute.nvgpu import cpasync
 
 from megabake.bodies.cuda.cute_ops import (
+    body_sync,
+    globaltimer_ns,
     nanosleep,
     signal_epoch,
     table_descriptors,
@@ -592,7 +971,7 @@ from megabake.bodies.cuda.cute_ops import (
 from megabake.bodies.cuda.quack_kernel import (
     QuackGemmSm90,
     build_quack_table_descriptors,
-    quack_shared_storage,
+    quack_shared_storage{ring_import},
 )
 {fa4_import}
 
@@ -614,7 +993,7 @@ def _paired_epi_state():
     return (Int32(1), ((),))
 
 
-QuackSharedStorage = quack_shared_storage({capacity})
+QuackSharedStorage = quack_shared_storage({capacity}, {ring_pages})
 {var_defs_src}
 
 
@@ -634,38 +1013,114 @@ def megabake_cute_td_vm_kernel(
     descriptors: cute.Tensor,
     flash_descs: cute.Tensor,
     scratch_f32: cute.Tensor,
+    fold_f32: cute.Tensor,
     counters: cute.Tensor,
+    prof_ns: cute.Tensor,
     num_gemms: Int32,
     num_flashes: Int32,
     num_counters: Int32,
     sk_sem_base: Int32,
-    flash_sem_base: Int32{prep_args},
+    flash_sem_base: Int32,
+    pub_sem_base: Int32,
+    tma_dirty: Int32{prep_args},
 ):
     smem = cutlass.utils.SmemAllocator()
     storage = smem.allocate(QuackSharedStorage)
     _, _, block = cute.arch.block_idx()
     thread, _, _ = cute.arch.thread_idx()
-    warp = thread // Int32(32)
+    warp = cute.arch.make_warp_uniform(thread // Int32(32))
     workers = Int32({workers})
 
-    # 1. Build ALL GEMM + FlashDecode TMA descriptors in parallel across CTAs (warp 0).
-    if warp == Int32(0):
-        g = block
-        while g < num_gemms:
-            vid = gemm_table[g, 0]
-{desc_src}
-            g = g + workers
-        f = block
-        while f < num_flashes:
-            fvid = flash_table[f, 0]
-{flash_desc_src}
-            f = f + workers
-        cpasync.fence_tma_desc_release()
-    cute.arch.sync_threads()
+    # Persistent 3-warpgroup TMA weight ring: warpgroup 2 (warp 8) streams all GEMM weights
+    # continuously across phases while warpgroups 0-1 (threads 0..255) run the StaticTape!
+    if cutlass.const_expr({1 if ring_pages > 0 else 0}):
+        if warp >= Int32(8):
+            cute.arch.setmaxregister_decrease(64)
+            if warp == Int32(8):
+                cute.arch.barrier(barrier_id=9, number_of_threads=288)
+                page = Int32(0)
+                lap = Int32(0)
+                pg = Int32(0)
+                while pg < num_gemms:
+                    pvid = gemm_table[pg, 0]
+{ring_prod_src}
+                    pg = pg + Int32(1)
+        else:
+            cute.arch.setmaxregister_increase(216)
+            _run_body(
+                storage, block, thread, warp, workers,
+                tape_offsets, tape_data, wait_data, signal_data,
+                gemm_table, flash_table, op_table, addrs,
+                descriptors, flash_descs, scratch_f32, fold_f32,
+                counters, prof_ns, num_gemms, num_flashes, num_counters,
+                sk_sem_base, flash_sem_base, pub_sem_base, tma_dirty{prep_args},
+            )
+    else:
+        _run_body(
+            storage, block, thread, warp, workers,
+            tape_offsets, tape_data, wait_data, signal_data,
+            gemm_table, flash_table, op_table, addrs,
+            descriptors, flash_descs, scratch_f32, fold_f32,
+            counters, prof_ns, num_gemms, num_flashes, num_counters,
+            sk_sem_base, flash_sem_base, pub_sem_base, tma_dirty{prep_args},
+        )
 
-    # Global descriptor-ready epoch on counter 0
-    signal_epoch(counters, Int32(0), Int32(1), thread)
-    wait_epoch(counters, Int32(0), workers, thread)
+
+@cute.jit
+def _run_body(
+    storage,
+    block: Int32,
+    thread: Int32,
+    warp: Int32,
+    workers: Int32,
+    tape_offsets: cute.Tensor,
+    tape_data: cute.Tensor,
+    wait_data: cute.Tensor,
+    signal_data: cute.Tensor,
+    gemm_table: cute.Tensor,
+    flash_table: cute.Tensor,
+    op_table: cute.Tensor,
+    addrs: cute.Tensor,
+    descriptors: cute.Tensor,
+    flash_descs: cute.Tensor,
+    scratch_f32: cute.Tensor,
+    fold_f32: cute.Tensor,
+    counters: cute.Tensor,
+    prof_ns: cute.Tensor,
+    num_gemms: Int32,
+    num_flashes: Int32,
+    num_counters: Int32,
+    sk_sem_base: Int32,
+    flash_sem_base: Int32,
+    pub_sem_base: Int32,
+    tma_dirty: Int32{prep_args},
+):
+    # 1. Build ALL GEMM + FlashDecode TMA descriptors only when pointers changed (tma_dirty != 0).
+    if cutlass.const_expr({1 if ring_pages > 0 else 0}):
+        if thread == Int32(0):
+            quack_ring_init(storage, {ring_pages})
+    if tma_dirty != Int32(0):
+        if warp == Int32(0):
+            g = block
+            while g < num_gemms:
+                vid = gemm_table[g, 0]
+{desc_src}
+                g = g + workers
+            f = block
+            while f < num_flashes:
+                fvid = flash_table[f, 0]
+{flash_desc_src}
+                f = f + workers
+            cpasync.fence_tma_desc_release()
+        body_sync()
+        signal_epoch(counters, Int32(0), Int32(1), thread)
+        wait_epoch(counters, Int32(0), workers, thread)
+    else:
+        if cutlass.const_expr({1 if ring_pages > 0 else 0}):
+            body_sync()
+
+    if cutlass.const_expr({1 if ring_pages > 0 else 0}):
+        cute.arch.barrier_arrive(barrier_id=9, number_of_threads=288)
 
     # 2. Execute this SM's static instruction tape (StaticTape[block]).
     pc = tape_offsets[block]
@@ -678,23 +1133,31 @@ def megabake_cute_td_vm_kernel(
         s_cnt = tape_data[pc, 4]
         g = tape_data[pc, 5]
         aux = tape_data[pc, 6]
+        if cutlass.const_expr({1 if os.environ.get("MEGABAKE_PHASE_PROFILE") == "1" else 0}):
+            if block == Int32(0) and thread == Int32(0):
+                prof_ns[pc * Int32(3)] = globaltimer_ns()
 
         wi = Int32(0)
         while wi < w_cnt:
             wait_epoch(counters, wait_data[w_off + wi, 0], wait_data[w_off + wi, 1], thread)
             wi = wi + Int32(1)
+        if cutlass.const_expr({1 if os.environ.get("MEGABAKE_PHASE_PROFILE") == "1" else 0}):
+            if block == Int32(0) and thread == Int32(0):
+                prof_ns[pc * Int32(3) + Int32(1)] = globaltimer_ns()
 
         if op == Int32(1):
             vid = gemm_table[g, 0]
 {gemm_disp_src}
-            cute.arch.sync_threads()
+            if s_cnt == Int32(0):
+                body_sync()
         elif op == Int32(2):
             vid = op_table[g, 0]
 {flash_disp_src}
         elif op == Int32(3):
             vid = op_table[g, 0]
 {map_disp_src}
-            cute.arch.sync_threads()
+            if s_cnt == Int32(0):
+                body_sync()
         elif op == Int32(4):
             vid = op_table[g, 0]
 {red_disp_src}
@@ -703,6 +1166,9 @@ def megabake_cute_td_vm_kernel(
         while si < s_cnt:
             signal_epoch(counters, signal_data[s_off + si, 0], signal_data[s_off + si, 1], thread)
             si = si + Int32(1)
+        if cutlass.const_expr({1 if os.environ.get("MEGABAKE_PHASE_PROFILE") == "1" else 0}):
+            if block == Int32(0) and thread == Int32(0):
+                prof_ns[pc * Int32(3) + Int32(2)] = globaltimer_ns()
         pc = pc + Int32(1)
 
     # 3. In-kernel counter reset so kernels_per_call == 1.0
@@ -728,7 +1194,9 @@ def launch(
     descriptors: cute.Tensor,
     flash_descs: cute.Tensor,
     scratch_f32: cute.Tensor,
+    fold_f32: cute.Tensor,
     counters: cute.Tensor,
+    prof_ns: cute.Tensor,
     a_dummy: cute.Tensor,
     b_dummy: cute.Tensor,
     c_dummy: cute.Tensor,
@@ -737,6 +1205,8 @@ def launch(
     num_counters: Int32,
     sk_sem_base: Int32,
     flash_sem_base: Int32,
+    pub_sem_base: Int32,
+    tma_dirty: Int32,
     max_active_clusters: cutlass.Constexpr,
     stream: cuda_drv.CUstream,
 ):
@@ -753,15 +1223,19 @@ def launch(
         descriptors,
         flash_descs,
         scratch_f32,
+        fold_f32,
         counters,
+        prof_ns,
         num_gemms,
         num_flashes,
         num_counters,
         sk_sem_base,
-        flash_sem_base{prep_args},
+        flash_sem_base,
+        pub_sem_base,
+        tma_dirty{prep_args},
     ).launch(
         grid=(1, 1, {workers}),
-        block=(256, 1, 1),
+        block=({threads_per_block}, 1, 1),
         cluster=(1, 1, 1),
         smem=QuackSharedStorage.size_in_bytes(),
         stream=stream,
@@ -778,11 +1252,16 @@ def compile_cute_td_vm(
     """Emit, import, and CuTe-DSL JIT-compile a ``VMProgram`` into a single Hopper megakernel."""
     tensor_order = tuple(vm.tpdg.graph.values.keys())
     tensor_index = {name: i for i, name in enumerate(tensor_order)}
-    capacity = min(160 * 1024, max(64 * 1024, vm.psvm.page_bytes * vm.psvm.total_pages))
+    # Use full Hopper SMEM budget (up to 216 KiB out of 228 KiB, leaving room for mbarriers/headers).
+    capacity = min(216 * 1024, max(64 * 1024, vm.psvm.page_bytes * vm.psvm.total_pages))
 
     ops = _extract_all_ops(vm, tensor_index, capacity)
     tape_offsets, tape_data, wait_data, signal_data = _pack_cute_tapes(
-        vm, ops["region_dispatch"], ops["alias_find"]
+        vm,
+        ops["region_dispatch"],
+        ops["alias_find"],
+        ops["extra_region_outputs"],
+        ops["skip_global_wait_edges"],
     )
     source = _emit_cute_td_vm_source(vm, ops, capacity)
 
@@ -824,6 +1303,8 @@ def compile_cute_td_vm(
         alias_byte_offsets=ops["alias_byte_offsets"],
         flash_q_bytes=ops["flash_q_bytes"],
         flash_desc_bytes=ops["flash_desc_bytes"],
+        fold_float_count=ops["fold_float_count"],
+        pub_counter_count=ops["pub_counter_count"],
     )
     session = CuteVMSession(vm, emitted, mod, device)
     return emitted, session
@@ -846,12 +1327,12 @@ class CuteVMSession:
         self.wait_data = torch.tensor(emitted.wait_data, dtype=torch.int32, device=device)
         self.signal_data = torch.tensor(emitted.signal_data, dtype=torch.int32, device=device)
         self.gemm_table = torch.tensor(
-            emitted.gemm_rows if emitted.gemm_rows else ((0, 0, 0, 0, 0, 0, 0, 0, 0, 0),),
+            emitted.gemm_rows if emitted.gemm_rows else (tuple([0] * 16),),
             dtype=torch.int32,
             device=device,
         )
         self.flash_table = torch.tensor(
-            emitted.flash_rows if emitted.flash_rows else ((0, 0, 0, 0),),
+            emitted.flash_rows if emitted.flash_rows else ((0, 0, 0, 0, 0, 0),),
             dtype=torch.int32,
             device=device,
         )
@@ -877,22 +1358,27 @@ class CuteVMSession:
         scratch_floats = max(
             1,
             vm.workspace.scratch_float_elements,
-            vm.num_leaves * 64 * 64,
+            128 * 128 * 64,
             (emitted.flash_q_bytes + 256) // 4,
         )
         self.scratch_f32 = torch.zeros(scratch_floats, dtype=torch.float32, device=device)
+        self.fold_f32 = torch.zeros(max(1, emitted.fold_float_count), dtype=torch.float32, device=device)
         sk_sem_base = len(emitted.tape_data) + 4
         flash_sem_base = sk_sem_base + num_gemms * 256
-        total_counters = flash_sem_base + num_flashes * 64
+        pub_sem_base = flash_sem_base + num_flashes * 64
+        total_counters = pub_sem_base + max(1, emitted.pub_counter_count)
         self.counters = torch.zeros(total_counters, dtype=torch.int32, device=device)
+        self.prof_ns = torch.zeros(
+            max(3, (emitted.tape_offsets[1] if len(emitted.tape_offsets) > 1 else 1) * 3),
+            dtype=torch.int64,
+            device=device,
+        )
 
         self._ext_input_ids = tuple(vm.tpdg.graph.inputs)
         self._ext_output_ids = tuple(vm.tpdg.graph.outputs)
         self._last_in_ptrs: list[int] = [0] * len(self._ext_input_ids)
         self._last_out_ptrs: list[int] = [0] * len(self._ext_output_ids)
 
-        # Precompute exact (slot_idx, delta_byte_offset) driven by each external input/output
-        # so steady-state run_fast() only patches the ~2-3 pointers that actually change!
         in_set = set(self._ext_input_ids)
         out_set = set(self._ext_output_ids)
         self._input_slot_map: list[list[tuple[int, int]]] = [[] for _ in self._ext_input_ids]
@@ -927,13 +1413,29 @@ class CuteVMSession:
                     break
 
         self._used_slots: set[int] = set()
+        tma_slots: set[int] = set()
         for row in emitted.gemm_rows:
             for col in row[1:4]:
                 self._used_slots.add(col)
+                tma_slots.add(col)
+            if row[4] > 0:
+                tma_slots.add(row[4])
+            if row[5] > 0:
+                tma_slots.add(row[5])
+            if row[6] == 1:
+                self._used_slots.add(row[9])
+                self._used_slots.add(row[10])
+        for row in emitted.flash_rows:
+            tma_slots.add(row[2])
+            tma_slots.add(row[3])
         for row in emitted.op_rows:
             for col in row[1:]:
                 if col > 0:
                     self._used_slots.add(col)
+        self._in_touches_tma = [
+            any(slot in tma_slots for slot, _ in slots) for slots in self._input_slot_map
+        ]
+        self._desc_cache: dict[int, tuple[torch.Tensor, torch.Tensor, tuple[Any, ...]]] = {}
 
         self._a_dummy = torch.zeros((64, 64, 1), dtype=torch.bfloat16, device=device)
         self._b_dummy = torch.zeros((64, 64, 1), dtype=torch.bfloat16, device=device)
@@ -954,7 +1456,9 @@ class CuteVMSession:
             from_dlpack(self.descriptors),
             from_dlpack(self.flash_descs),
             from_dlpack(self.scratch_f32),
+            from_dlpack(self.fold_f32),
             from_dlpack(self.counters),
+            from_dlpack(self.prof_ns),
             from_dlpack(self._a_dummy),
             from_dlpack(self._b_dummy),
             from_dlpack(self._c_dummy),
@@ -963,6 +1467,8 @@ class CuteVMSession:
             cutlass.Int32(total_counters),
             cutlass.Int32(sk_sem_base),
             cutlass.Int32(flash_sem_base),
+            cutlass.Int32(pub_sem_base),
+            cutlass.Int32(1),
         )
         stream = cuda_drv.CUstream(torch.cuda.current_stream(device).cuda_stream)
         self._compiled = cute.compile(
@@ -971,13 +1477,18 @@ class CuteVMSession:
             vm.num_leaves,
             stream,
         )
+        self._i32_0 = cutlass.Int32(0)
+        self._i32_1 = cutlass.Int32(1)
+        CuteVMSession._last_session = self
 
     def run_fast(self, args: tuple[Any, ...], outputs: tuple[torch.Tensor, ...]) -> None:
-        """Zero-allocation, async-DMA steady-state launch path."""
+        """Zero-allocation steady-state launch path with cached per-output TMA descriptors."""
         dirty = not self._addrs_initialized
+        tma_in_changed = not self._addrs_initialized
         pinned = self._pinned_addrs
         last_in = self._last_in_ptrs
         in_map = self._input_slot_map
+        in_tma = self._in_touches_tma
         for i, arg in enumerate(args):
             if i >= len(last_in):
                 break
@@ -988,6 +1499,8 @@ class CuteVMSession:
                     for slot, delta in in_map[i]:
                         pinned[slot] = ptr + delta
                     dirty = True
+                    if in_tma[i]:
+                        tma_in_changed = True
         last_out = self._last_out_ptrs
         out_map = self._output_slot_map
         for i, out in enumerate(outputs):
@@ -1008,8 +1521,30 @@ class CuteVMSession:
                 self._addrs_initialized = True
             self.addrs.copy_(pinned, non_blocking=True)
 
+        if tma_in_changed:
+            self._desc_cache.clear()
+        out_key = outputs[0].data_ptr() if len(outputs) == 1 else hash(tuple(o.data_ptr() for o in outputs))
+        cached_desc = self._desc_cache.get(out_key)
         stream = self._cuda_drv.CUstream(torch.cuda.current_stream(self.device).cuda_stream)
-        self._compiled(*self._dl_args, stream)
+        if cached_desc is not None:
+            self._compiled(*cached_desc[2], stream)
+            return
+
+        if len(self._desc_cache) == 0:
+            d_buf, f_buf = self.descriptors, self.flash_descs
+            dl_d, dl_f = self._dl_args[8], self._dl_args[9]
+        elif len(self._desc_cache) < 4:
+            d_buf = torch.zeros_like(self.descriptors)
+            f_buf = torch.zeros_like(self.flash_descs)
+            dl_d, dl_f = from_dlpack(d_buf), from_dlpack(f_buf)
+        else:
+            d_buf, f_buf = self.descriptors, self.flash_descs
+            dl_d, dl_f = self._dl_args[8], self._dl_args[9]
+        dl_args_1 = self._dl_args[:8] + (dl_d, dl_f) + self._dl_args[10:-1] + (self._i32_1,)
+        if len(self._desc_cache) < 4:
+            dl_args_0 = self._dl_args[:8] + (dl_d, dl_f) + self._dl_args[10:-1] + (self._i32_0,)
+            self._desc_cache[out_key] = (d_buf, f_buf, dl_args_0)
+        self._compiled(*dl_args_1, stream)
 
     def run(self, input_tensors: dict[str, torch.Tensor], outputs: dict[str, torch.Tensor]) -> None:
         args = tuple(input_tensors.get(vid) for vid in self._ext_input_ids)

@@ -21,6 +21,21 @@ def nanosleep(ns: int = 128, *, loc=None, ip=None) -> None:
 
 
 @dsl_user_op
+def globaltimer_ns(*, loc=None, ip=None) -> Int64:
+    """Read GPU 64-bit nanosecond global timer (%globaltimer)."""
+    res = llvm.inline_asm(
+        cutlass.Int64.mlir_type,
+        [],
+        "mov.u64 $0, %globaltimer;",
+        "=l",
+        has_side_effects=True,
+        loc=loc,
+        ip=ip,
+    )
+    return Int64(res)
+
+
+@dsl_user_op
 def trap_if(condition, *, loc=None, ip=None) -> None:
     """Warp-uniform trap on fatal runtime invariant failure."""
     llvm.inline_asm(
@@ -58,6 +73,12 @@ def table_descriptors(descriptors: cute.Tensor, gemm: Int32):
 
 
 @cute.jit
+def body_sync():
+    """Synchronize the 256 body threads (warpgroups 0-1) without blocking the ring producer."""
+    cute.arch.barrier(barrier_id=8, number_of_threads=256)
+
+
+@cute.jit
 def wait_epoch(counters: cute.Tensor, cid: Int32, target: Int32, thread: Int32):
     """Block until monotonic L2 atomic epoch counter ``counters[cid] >= target``."""
     if thread == Int32(0):
@@ -68,13 +89,13 @@ def wait_epoch(counters: cute.Tensor, cid: Int32, target: Int32, thread: Int32):
                 done = Int32(1)
             else:
                 nanosleep(32)
-    cute.arch.sync_threads()
+    body_sync()
 
 
 @cute.jit
 def signal_epoch(counters: cute.Tensor, cid: Int32, delta: Int32, thread: Int32):
     """Release-add ``delta`` to monotonic L2 atomic epoch counter ``counters[cid]``."""
-    cute.arch.sync_threads()
+    body_sync()
     if thread == Int32(0):
         cute.arch.red(
             counters.iterator + cid,

@@ -439,7 +439,7 @@ def _referenced_axes(expr: ScalarExpression | None, load_map: dict[str, IndexedL
     return axes
 
 
-def _match_rmsnorm(
+def match_rmsnorm(
     program: TensorProgram,
     red_size: int,
     post_count: int,
@@ -543,7 +543,13 @@ def _match_rmsnorm(
     return x_ld.value_id, w_value_id, eps
 
 
-def emit_reduction_fn(fn_name: str, program: TensorProgram, threads: int = 256) -> tuple[str, int]:
+def emit_reduction_fn(
+    fn_name: str,
+    program: TensorProgram,
+    threads: int = 256,
+    *,
+    ring_a_bytes: int = 0,
+) -> tuple[str, int]:
     """Emit a ``@cute.jit`` warp+SMEM reduction function (handles RMSNorm, LayerNorm, sum, max)."""
     assert program.store is not None
     inputs = ordered_program_inputs(program)
@@ -571,7 +577,7 @@ def emit_reduction_fn(fn_name: str, program: TensorProgram, threads: int = 256) 
     post_count = prod(sz for _, sz in post_domains) if post_domains else 1
 
     # Fast path: single-pass 128-bit vectorized BF16x8 RMSNorm (zero second read of x, hoisted rsqrt).
-    rms = _match_rmsnorm(program, red_size, post_count)
+    rms = match_rmsnorm(program, red_size, post_count)
     if rms is not None and red_size <= threads * 8 and (red_size % 8) == 0:
         x_vid, w_vid, eps = rms
         x_addr = slot_exprs[x_vid]
@@ -593,7 +599,7 @@ def {fn_name}(
     warp = thread // Int32(32)
     lane = thread & Int32(31)
     smem_red = cute.make_tensor(
-        cute.recast_ptr(storage.data.data_ptr(), dtype=Float32),
+        cute.recast_ptr(storage.data.data_ptr() + Int32({ring_a_bytes}), dtype=Float32),
         cute.make_layout({warps}),
     )
     for row in cutlass.range(block, Int32({row_count}), workers, unroll=1):
@@ -610,7 +616,7 @@ def {fn_name}(
         wp = cute.arch.warp_reduction_sum(acc)
         if lane == Int32(0):
             smem_red[warp] = wp
-        cute.arch.sync_threads()
+        body_sync()
         total = Float32(0.0)
         for w in cutlass.range_constexpr({warps}):
             total = total + smem_red[w]
@@ -634,7 +640,7 @@ def {fn_name}(
                 cute.make_ptr(BFloat16, out_addr + _off_b, cute.AddressSpace.gmem, assumed_align=16),
                 cute.make_layout(8),
             ).store(_out_vec.load())
-        cute.arch.sync_threads()
+        body_sync()
 """
         return src, len(inputs)
 
@@ -695,7 +701,7 @@ def {fn_name}(
     warp = thread // Int32(32)
     lane = thread & Int32(31)
     smem_red = cute.make_tensor(
-        cute.recast_ptr(storage.data.data_ptr(), dtype={acc_ct}),
+        cute.recast_ptr(storage.data.data_ptr() + Int32({ring_a_bytes}), dtype={acc_ct}),
         cute.make_layout({warps}),
     )
     for row in cutlass.range(block, Int32({row_count}), workers, unroll=1):
@@ -706,12 +712,12 @@ def {fn_name}(
         wp = {warp_red}
         if lane == Int32(0):
             smem_red[warp] = wp
-        cute.arch.sync_threads()
+        body_sync()
         acc = ({init_expr}).to({acc_ct})
         for w in cutlass.range_constexpr({warps}):
             {merge_op}
 {post_block}
-        cute.arch.sync_threads()
+        body_sync()
 """
     return src, len(inputs)
 
@@ -760,23 +766,26 @@ def _emit_prologue_expr(
     """Evaluate a pure-elementwise attention prologue (e.g. RoPE) at (b, h, 0, d)."""
     op = prologue.operand
 
-    def eval_stage(stage_idx: int, flat_elem_expr: str) -> str:
+    def eval_stage(stage_idx: int, flat_elem_expr: str, direct_axes: dict[str, str] | None = None) -> str:
         stage = prologue.stages[stage_idx]
         sp = stage.program
         assert sp.store is not None
         out_doms = [(d.axis, int(d.size)) for d in sp.iteration_domains if d.axis not in sp.reduction_axes]
-        # Decompose flat_elem_expr into stage output axes
-        stage_axis_vars: dict[str, str] = {}
-        rem = flat_elem_expr
-        for i, (ax, sz) in enumerate(out_doms):
-            st = prod(s for _, s in out_doms[i + 1 :]) if i + 1 < len(out_doms) else 1
-            if sz <= 1:
-                stage_axis_vars[ax] = "Int32(0)"
-            elif st == 1:
-                stage_axis_vars[ax] = rem
-            else:
-                stage_axis_vars[ax] = f"(({rem}) // Int32({st}))"
-                rem = f"(({rem}) % Int32({st}))"
+        # Decompose flat_elem_expr into stage output axes (or bind directly when shapes match!)
+        if direct_axes is not None:
+            stage_axis_vars = direct_axes
+        else:
+            stage_axis_vars = {}
+            rem = flat_elem_expr
+            for i, (ax, sz) in enumerate(out_doms):
+                st = prod(s for _, s in out_doms[i + 1 :]) if i + 1 < len(out_doms) else 1
+                if sz <= 1:
+                    stage_axis_vars[ax] = "Int32(0)"
+                elif st == 1:
+                    stage_axis_vars[ax] = rem
+                else:
+                    stage_axis_vars[ax] = f"(({rem}) // Int32({st}))"
+                    rem = f"(({rem}) % Int32({st}))"
 
         sp_load_map = {ld.id: ld for ld in sp.loads}
 
@@ -856,7 +865,31 @@ def _emit_prologue_expr(
 
         return f"({eval_expr(sp.combine)}).to({cute_type(sp.store.dtype)})"
 
-    # Compute operand flat index from (b, h, 0, d)
+    # Compute operand flat index from (b, h, 0, d) — bind directly without div/mod when contiguous!
+    top_sp = prologue.stages[-1].program
+    top_doms = [(d.axis, int(d.size)) for d in top_sp.iteration_domains if d.axis not in top_sp.reduction_axes]
+    direct_axes: dict[str, str] | None = None
+    if prologue.offset == 0 and len(top_doms) == len(op.axes):
+        matches = True
+        cand: dict[str, str] = {}
+        for i, (ax, sz) in enumerate(top_doms):
+            exp_st = prod(s for _, s in top_doms[i + 1 :]) if i + 1 < len(top_doms) else 1
+            if sz <= 1:
+                cand[ax] = "Int32(0)"
+            else:
+                if int(op.strides[i]) != exp_st:
+                    matches = False
+                    break
+                if i == 0:
+                    cand[ax] = b_var
+                elif i == len(top_doms) - 1:
+                    cand[ax] = d_var
+                else:
+                    cand[ax] = h_var
+        if matches:
+            direct_axes = cand
+    if direct_axes is not None:
+        return eval_stage(len(prologue.stages) - 1, "Int32(0)", direct_axes=direct_axes)
     op_off = _emit_attn_load_offset(op, b_var, h_var, d_var)
     if prologue.offset != 0:
         op_off = f"(({op_off}) + Int64({prologue.offset}))"
@@ -869,6 +902,10 @@ def emit_flash_decode_fn(
     region: Any,
     workers: int,
     shared_capacity: int,
+    *,
+    publish_heads: bool = False,
+    qkv_wait_tiles: tuple[int, int, int] | None = None,
+    ring_a_bytes: int = 0,
 ) -> tuple[str, dict[str, Any]]:
     """Emit a ``@cute.jit`` attention decode function combining RoPE prepass,
     vectorized StaticCache K/V scatter, pre-built K/V TMA descriptors, and
@@ -909,7 +946,9 @@ def emit_flash_decode_fn(
         q_expr = f"cute.make_tensor(cute.make_ptr(BFloat16, {q_addr_ld} + ({q_off}) * Int64(2), cute.AddressSpace.gmem, assumed_align=2), cute.make_layout(1))[0]"
 
     # Stream-KV plan: split K/V across SMs when rows < workers (e.g. batch=1)
-    # or when a small-wave tail leaves >75% of SMs idle (e.g. Qwen2 64/60 -> 4 tail).
+    # or small-wave tail (rows <= 2*workers, e.g. Qwen2 64/60 -> 60 full + 4*4=16 tail);
+    # for multi-wave decode (rows > 2*workers, e.g. Llama 256/60), head_major=True +
+    # FlashDecode->O-proj per-head overlap hides wave 5 without duplicating epilogue!
     rows = batch * kv_heads
     max_splits = 1
     full_rows = 0
@@ -931,11 +970,13 @@ def emit_flash_decode_fn(
         else (batch * max_splits)
     )
 
-    # Compute FlashDecodeSm90 tile_n & smem split inside storage.data
+    # Compute FlashDecodeSm90 tile_n & smem split inside storage.data[ring_a_bytes : shared_capacity]
     from .fa4_kernel import DESCRIPTOR_BYTES, FlashDecodeSm90
 
+    num_stages = 2
+    avail_smem = shared_capacity - ring_a_bytes
     flash_shared_bytes = ((FlashDecodeSm90.shared_bytes_for(head_dim, 2) + 1023) // 1024) * 1024
-    lent_bytes = max(32 * 1024, shared_capacity - flash_shared_bytes - 1024)
+    lent_bytes = max(32 * 1024, avail_smem - flash_shared_bytes - 1024)
     if max_splits > 1 and full_rows == 0:
         tile_n = 64
     else:
@@ -1089,22 +1130,26 @@ def emit_flash_decode_fn(
 """
     else:
         split_setup = f"    active_splits = Int32(1)\n    active_total = Int32({rows})\n"
-        item_decode = f"""        b = item // Int32({kv_heads})
+        use_head_major = publish_heads and not needs_group_unpad and batch > 1
+        if use_head_major:
+            item_decode = f"""        kv_head = item // Int32({batch})
+        b = item - kv_head * Int32({batch})
+        virtual_batch = b
+"""
+        else:
+            item_decode = f"""        b = item // Int32({kv_heads})
         kv_head = item - b * Int32({kv_heads})
         virtual_batch = b
 """
 
     # Split-KV LSE combine epilogue when max_splits > 1
+    zero_copy_unsplit = full_rows > 0 and max_splits > 1 and not needs_group_unpad
     if max_splits > 1:
         if full_rows > 0:
-            combine_block = f"""    if active_splits > Int32(1):
-        cute.arch.fence_proxy("async.global")
-        cute.arch.sync_threads()
-        smem_last = cute.make_tensor(cute.recast_ptr(storage.data.data_ptr(), dtype=Int32), cute.make_layout(1))
-        smem_w = cute.make_tensor(cute.recast_ptr(storage.data.data_ptr() + Int32(16), dtype=Float32), cute.make_layout({group * max_splits}))
-        _fenced = Int32(0)
-        for item in cutlass.range(block, active_total, workers, unroll=1):
-            if item < Int32({full_rows}):
+            unsplit_branch = (
+                "            if item < Int32({full_rows}):\n                pass\n".format(full_rows=full_rows)
+                if zero_copy_unsplit
+                else f"""            if item < Int32({full_rows}):
                 b = item // Int32({kv_heads})
                 kv_head = item - b * Int32({kv_heads})
                 for v_idx in cutlass.range(thread, Int32({group * (head_dim // 8)}), Int32(256), unroll=1):
@@ -1116,7 +1161,16 @@ def emit_flash_decode_fn(
                     off_o = (Int64(b) * Int64({q_heads}) + Int64(h_i)) * Int64({head_dim}) + Int64(d_i)
                     pv = cute.make_tensor(cute.make_ptr(BFloat16, o_partial_addr + off_p * Int64(2), cute.AddressSpace.gmem, assumed_align=16), cute.make_layout(8)).load()
                     cute.make_tensor(cute.make_ptr(BFloat16, out_addr + off_o * Int64(2), cute.AddressSpace.gmem, assumed_align=16), cute.make_layout(8)).store(pv)
-            else:
+"""
+            )
+            combine_block = f"""    if active_splits > Int32(1):
+        cute.arch.fence_proxy("async.global")
+        cute.arch.sync_threads()
+        smem_last = cute.make_tensor(cute.recast_ptr(storage.data.data_ptr(), dtype=Int32), cute.make_layout(1))
+        smem_w = cute.make_tensor(cute.recast_ptr(storage.data.data_ptr() + Int32(16), dtype=Float32), cute.make_layout({group * max_splits}))
+        _fenced = Int32(0)
+        for item in cutlass.range(block, active_total, workers, unroll=1):
+{unsplit_branch}            else:
                 if _fenced == Int32(0):
                     cute.arch.fence_acq_rel_gpu()
                     _fenced = Int32(1)
@@ -1167,6 +1221,10 @@ def emit_flash_decode_fn(
                             ov[_k] = acc_v[_k].to(BFloat16)
                         oo = (Int64(b) * Int64({q_heads}) + Int64(h_i)) * Int64({head_dim}) + Int64(d_i)
                         cute.make_tensor(cute.make_ptr(BFloat16, out_addr + oo * Int64(2), cute.AddressSpace.gmem, assumed_align=16), cute.make_layout(8)).store(ov.load())
+                    {"" if not (publish_heads and zero_copy_unsplit) else f'''body_sync()
+                    if thread < Int32({group}):
+                        cute.arch.fence_acq_rel_gpu()
+                        cute.arch.red(counters.iterator + pub_base + kv_head * Int32({group}) + thread, Int32(1), op="add", dtype="s32", sem="relaxed", scope="gpu")'''}
                     if thread == Int32(0):
                         cute.arch.atomic_exch(counters.iterator + flash_sem_base + c_slot, Int32(0), sem="relaxed", scope="gpu")
                 cute.arch.sync_threads()
@@ -1271,6 +1329,45 @@ def emit_flash_decode_fn(
                 cute.make_tensor(cute.make_ptr(BFloat16, out_addr + off_o * Int64(2), cute.AddressSpace.gmem, assumed_align=16), cute.make_layout(8)).store(pv)
 """
 
+    use_head_major = publish_heads and max_splits == 1 and not needs_group_unpad and batch > 1
+    can_publish = publish_heads and not needs_group_unpad and (max_splits == 1 or zero_copy_unsplit)
+    pub_args = (
+        "            publish_counters=counters,\n"
+        "            publish_base=pub_base,\n"
+        if can_publish
+        else ""
+    )
+    qkv_wait_block = ""
+    if qkv_wait_tiles is not None and head_dim % 64 == 0:
+        q_t0, k_t0, v_t0 = qkv_wait_tiles
+        hd_t = head_dim // 64
+        n_q = group * hd_t
+        n_kv = hd_t
+        n_tot = n_q + 2 * n_kv
+        if n_tot <= 32:
+            qkv_wait_block = f"""        if thread < Int32(32):
+            _wt = Int32(0)
+            if thread < Int32({n_q}):
+                _wt = Int32({q_t0}) + kv_head * Int32({n_q}) + thread
+            elif thread < Int32({n_q + n_kv}):
+                _wt = Int32({k_t0}) + kv_head * Int32({n_kv}) + (thread - Int32({n_q}))
+            elif thread < Int32({n_tot}):
+                _wt = Int32({v_t0}) + kv_head * Int32({n_kv}) + (thread - Int32({n_q + n_kv}))
+            _ws = Int32(1)
+            if thread < Int32({n_tot}):
+                _ws = cute.arch.load(counters.iterator + qkv_wait_base + _wt, Int32, sem="acquire", scope="gpu")
+            while cute.arch.vote_any_sync((thread < Int32({n_tot})) & (_ws < Int32(1))):
+                nanosleep(Int32(32))
+                if thread < Int32({n_tot}):
+                    _ws = cute.arch.load(counters.iterator + qkv_wait_base + _wt, Int32, sem="acquire", scope="gpu")
+        body_sync()
+"""
+    # Replace cute.arch.sync_threads() with body_sync() in flash combine/prepass and offset storage.data by ring_a_bytes
+    combine_block = combine_block.replace("cute.arch.sync_threads()", "body_sync()").replace(
+        "storage.data.data_ptr()", f"(storage.data.data_ptr() + Int32({ring_a_bytes}))"
+    )
+    unsplit_unpad_block = unsplit_unpad_block.replace("cute.arch.sync_threads()", "body_sync()")
+    o_unsplit_arg = "            o_unsplit_address=out_addr,\n" if zero_copy_unsplit else ""
     src = f"""@cute.jit
 def {fn_name}(
     addrs: cute.Tensor,
@@ -1282,6 +1379,8 @@ def {fn_name}(
     flash_layer_idx: Int32,
     counters: cute.Tensor,
     flash_sem_base: Int32,
+    pub_base: Int32,
+    qkv_wait_base: Int32,
     flash_prep,
     block: Int32,
     thread: Int32,
@@ -1296,7 +1395,7 @@ def {fn_name}(
     o_partial_addr = q_addr + Int64({q_buf_bytes})
     lse_addr = o_partial_addr + Int64({o_partial_bytes})
     for item in cutlass.range(block, active_total, workers, unroll=1):
-{item_decode}        for e in cutlass.range(thread, Int32({group * head_dim}), Int32(256), unroll=1):
+{item_decode}{qkv_wait_block}        for e in cutlass.range(thread, Int32({group * head_dim}), Int32(256), unroll=1):
             g_local = e // Int32({head_dim})
             head = kv_head * Int32({group}) + g_local
             head_pad = kv_head * Int32({group_pad}) + g_local
@@ -1307,9 +1406,9 @@ def {fn_name}(
                 cute.make_layout(1),
             )[0] = ({q_expr}).to(BFloat16)
 {kv_scatter_inner}    cute.arch.fence_proxy("async.global")
-    cute.arch.sync_threads()
+    body_sync()
     if block < active_total:
-        _smem_base = storage.data.data_ptr().toint()
+        _smem_base = storage.data.data_ptr().toint() + Int32({ring_a_bytes})
         _lent_addr = ((_smem_base + Int32({flash_shared_bytes}) + Int32(1023)) // Int32(1024)) * Int32(1024)
         _lent_ptr = cute.make_ptr(Uint8, _lent_addr, cute.AddressSpace.smem, assumed_align=1024)
         _layer_desc = ((flash_descs.iterator.toint() + Int64(127)) // Int64(128)) * Int64(128) + Int64(flash_layer_idx) * Int64({DESCRIPTOR_BYTES})
@@ -1322,7 +1421,7 @@ def {fn_name}(
             {v_addr},
             keys,
             _layer_desc,
-            storage.data.data_ptr(),
+            storage.data.data_ptr() + Int32({ring_a_bytes}),
             _lent_ptr,
             block,
             workers,
@@ -1330,8 +1429,8 @@ def {fn_name}(
             active_splits=active_splits,
             lse_address=lse_addr,
             shared_descriptors=True,
-        )
-{combine_block}{unsplit_unpad_block}    cute.arch.sync_threads()
+{pub_args}{o_unsplit_arg}        )
+{combine_block}{unsplit_unpad_block}    body_sync()
 """
     meta = {
         "batch": batch,
@@ -1340,10 +1439,12 @@ def {fn_name}(
         "capacity": capacity,
         "head_dim": head_dim,
         "tile_n": tile_n,
-        "num_stages": 2,
+        "num_stages": num_stages,
         "softmax_scale": float(attn.scale),
         "max_splits": max_splits,
         "full_rows": full_rows,
+        "head_major": use_head_major,
+        "publishes_heads": can_publish,
         "k_slot_col": 2 + inputs.index(k_load.value_id),
         "v_slot_col": 2 + inputs.index(v_load.value_id),
         "num_inputs": len(inputs),
