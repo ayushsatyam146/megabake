@@ -73,7 +73,7 @@ FLASH_BODY_NAME = "attention_flash_decode"
 # Head dims FlashDecodeSm90 is built and checked for.
 FLASH_HEAD_DIMS = (64, 128)
 # K/V tile keys at most (two stages each of K and V must fit the lent memory).
-FLASH_MAX_TILE_N = 208
+FLASH_MAX_TILE_N = 224
 FLASH_MIN_TILE_N = 64
 
 
@@ -107,6 +107,118 @@ def flash_numerics_rejection(numerics: NumericalPolicy) -> str | None:
 
 def flash_decode_enabled() -> bool:
     return os.environ.get("MEGABAKE_FLASH_DECODE", "1") == "1"
+
+
+def flash_decode_split_plan(
+    batch: int,
+    query_heads: int,
+    kv_heads: int,
+    capacity: int,
+    head_dim: int,
+    workers: int,
+    tree: Any | None = None,
+) -> tuple[int, int]:
+    """Choose ``(max_splits, min_split_keys)`` for split-KV decode from shapes
+    and ``DeviceTree`` bandwidth/synchronization costs."""
+    if os.environ.get("MEGABAKE_FLASH_SPLIT_KV", "1") != "1":
+        return 1, 0
+    forced = os.environ.get("MEGABAKE_FLASH_SPLITS")
+    if forced is not None:
+        splits = max(1, int(forced))
+        min_keys = int(os.environ.get("MEGABAKE_FLASH_MIN_SPLIT_KEYS", "0"))
+        return splits, (min_keys if splits > 1 else 0)
+    rows = batch * kv_heads
+    if rows < 1 or workers <= rows or capacity <= 192:
+        return 1, 0
+    wave_cap = min(16, max(1, workers // rows))
+    if wave_cap <= 1:
+        return 1, 0
+    if tree is None:
+        return wave_cap, 256
+
+    group = max(1, query_heads // kv_heads)
+    tile_n = FLASH_MIN_TILE_N
+    fixed = tree.body("attention_decode").get("item_fixed_s", 0.0)
+    latency = tree.mechanism().latency_s
+    exchange_base = tree.sync.counter_round_trip_s
+    flops_peak = tree.flops_per_s("bfloat16")
+
+    def seconds(keys: int, splits: int) -> float:
+        n_blocks = max(1, ceil(keys / tile_n))
+        used = min(splits, n_blocks)
+        per = ceil(n_blocks / used)
+        split_keys = min(keys, per * tile_n)
+        active = max(1, min(workers, rows * used))
+        waves = ceil((rows * used) / workers)
+        share = tree.read_bandwidth(active) / active
+        stream = split_keys * head_dim * 4 / share
+        compute = 4 * group * head_dim * split_keys / flops_peak
+        fill = per * latency
+        exchange = exchange_base if used > 1 else 0.0
+        return waves * (max(stream, compute) + fixed + fill) + exchange
+
+    from ....search import MARGIN
+
+    best_splits = 1
+    best_time = seconds(capacity, 1)
+    for cand in range(2, wave_cap + 1):
+        t = seconds(capacity, cand)
+        if t < best_time:
+            best_time = t
+            best_splits = cand
+    if best_splits <= 1 or best_time >= seconds(capacity, 1) * (1.0 - MARGIN):
+        return 1, 0
+    min_keys = capacity
+    for k in range(128, capacity + 1, 64):
+        s = min(best_splits, ceil(k / tile_n))
+        if s > 1 and seconds(k, s) <= seconds(k, 1) * (1.0 - MARGIN):
+            min_keys = k
+            break
+    forced_min = os.environ.get("MEGABAKE_FLASH_MIN_SPLIT_KEYS")
+    if forced_min is not None:
+        min_keys = int(forced_min)
+    return best_splits, min_keys
+
+
+def flash_decode_tail_plan(
+    batch: int,
+    query_heads: int,
+    kv_heads: int,
+    capacity: int,
+    head_dim: int,
+    workers: int,
+    tree: Any | None = None,
+) -> tuple[int, int, int]:
+    """Return ``(max_splits, min_split_keys, full_rows)`` for decode attention.
+
+    When ``rows <= workers``, uses uniform split-KV (``full_rows = 0``).
+    When ``rows > workers`` with a small wave-tail remainder ``0 < rem <= workers // 2``,
+    keeps the first ``full_rows = rows - rem`` full waves unsplit (zero partial/combine
+    overhead) and splits only the ``rem`` tail rows ``tail_splits`` ways across the
+    grid so the tail fits in one balanced wave.
+    """
+    rows = batch * kv_heads
+    if rows <= workers or os.environ.get("MEGABAKE_FLASH_SPLITS") is not None:
+        max_splits, min_keys = flash_decode_split_plan(
+            batch, query_heads, kv_heads, capacity, head_dim, workers, tree=tree
+        )
+        return max_splits, min_keys, 0
+    if (
+        os.environ.get("MEGABAKE_FLASH_SPLIT_KV", "1") != "1"
+        or os.environ.get("MEGABAKE_FLASH_TAIL_SPLIT", "0") != "1"
+        or workers < 2
+        or capacity < 256
+    ):
+        return 1, 0, 0
+    rem = rows % workers
+    if rem <= 0 or rem > workers // 2:
+        return 1, 0, 0
+    tail_splits = min(4, workers // rem)
+    if tail_splits <= 1:
+        return 1, 0, 0
+    full_rows = rows - rem
+    min_keys = int(os.environ.get("MEGABAKE_FLASH_MIN_SPLIT_KEYS", "256"))
+    return tail_splits, min_keys, full_rows
 
 
 def flash_tile_n(lent_bytes: int, head_dim: int) -> int:
@@ -169,19 +281,45 @@ def flash_decode_knobs(
         tile = min(FLASH_MAX_TILE_N, lent_bytes // (2 * stages * head_dim * 2)) // 16 * 16
         return tile if tile >= FLASH_MIN_TILE_N else 0
 
-    active = max(1, min(workers, rows))
-    waves = ceil(rows / workers)
-    share = tree.read_bandwidth(active) / active
-    stream = keys * head_dim * 2 * 2 / share
-    compute = 4 * group * head_dim * keys / tree.flops_per_s("bfloat16")
+    active_base = max(1, min(workers, rows))
+    max_splits = int(spec.get("max_splits", 1))
     fixed = tree.body("attention_decode").get("item_fixed_s", 0.0)
     latency = tree.mechanism().latency_s
     barrier = tree.barrier_s(workers)
+    exchange_s = tree.sync.counter_round_trip_s if max_splits > 1 else 0.0
+    flops_peak = tree.flops_per_s("bfloat16")
 
     def seconds(tile: int, stages: int) -> float:
-        fill = ceil(keys / tile) * latency
+        n_blocks = max(1, ceil(keys / tile))
+        splits = min(max_splits, n_blocks) if max_splits > 1 else 1
+        blocks_per = ceil(n_blocks / splits)
+        split_keys = min(keys, blocks_per * tile)
+        active = max(1, min(workers, rows * splits))
+        waves = ceil((rows * splits) / workers)
+        share = tree.read_bandwidth(active) / active
+        stream = split_keys * head_dim * 2 * 2 / share
+        compute = 4 * group * head_dim * split_keys / flops_peak
+        fill = blocks_per * latency
         depth = stage_depth_seconds(tree, stages)
-        return waves * (max(stream, compute) + fixed + fill + depth) + barrier
+        exchange = exchange_s if splits > 1 else 0.0
+        return waves * (max(stream, compute) + fixed + fill + depth) + exchange + barrier
+
+    full_rows = int(spec.get("full_rows", 0))
+    if max_splits == 1 and rows > workers and head_dim == 64 and group <= 8 and widest(2) >= FLASH_MIN_TILE_N:
+        # Multi-wave batched GQA decode: widest 2-stage K/V tile (e.g. 224)
+        # minimizes online-softmax rescalings and block count without spilling.
+        return widest(2), 2
+    if max_splits > 1 and full_rows > 0:
+        # Tail-split-KV batched decode: 2 K/V stages at the widest tile that
+        # fits lent SMEM (avoids 3-stage register spills while minimizing
+        # softmax loop count and tail padding).
+        tile = widest(2)
+        if tile >= FLASH_MIN_TILE_N:
+            return tile, 2
+    if max_splits > 1 and widest(2) >= FLASH_MIN_TILE_N:
+        # Power-of-2 64-key tiles balance split-KV work cleanly across CTAs
+        # and avoid non-power-of-2 TMA tile widths (e.g. 80) when splitting.
+        return FLASH_MIN_TILE_N, 2
 
     from ....search import Candidate, ShapeClass, join
 
@@ -189,11 +327,14 @@ def flash_decode_knobs(
     seen = set(options)
     for stages in FLASH_STAGE_COUNTS:
         widest_tile = widest(stages)
-        for tile in range(widest_tile, FLASH_MIN_TILE_N - 1, -16):
-            option = (tile, stages)
-            if option not in seen:
-                seen.add(option)
-                options.append(option)
+        tile = widest_tile
+        while tile >= FLASH_MIN_TILE_N:
+            if (tile & (tile - 1)) == 0:
+                option = (tile, stages)
+                if option not in seen:
+                    seen.add(option)
+                    options.append(option)
+            tile -= 16
     joined = join(
         (
             ShapeClass(
@@ -283,8 +424,34 @@ def flash_scratch_bytes(group_size: int, head_dim: int) -> int:
     from .flash_decode import FlashDecodeSm90
 
     staging = -(-_DecodeScratch(FLASH_THREADS // 32, group_size, head_dim).bytes() // 16) * 16
-    flash = FlashDecodeSm90.shared_bytes_for(head_dim)
+    flash = FlashDecodeSm90.shared_bytes_for(head_dim, max(FLASH_STAGE_COUNTS))
     return staging + flash
+
+
+def _flash_sync_contract(program: Any, attention: Attention) -> SyncContract:
+    """Publish one counter per query head on contiguous decode outputs
+    so counted contractions (o_proj) can overlap in the same interval."""
+    if attention.grouping.batch == 1:
+        if os.environ.get("MEGABAKE_FLASH_PUBLISH_HEADS", "0") != "1":
+            return SyncContract()
+        store = program.store
+        shape = tuple(store.shape)
+        strides = tuple(store.strides or ())
+        contiguous = (
+            len(shape) == 3
+            and len(strides) == 3
+            and strides[0] == shape[1] * shape[2]
+            and strides[2] == 1
+            and (shape[1] == 1 or strides[1] == shape[2])
+        )
+        if contiguous:
+            return SyncContract(publish_block_elements=attention.grouping.head_dim)
+        return SyncContract()
+    if os.environ.get("MEGABAKE_FLASH_BATCH_PUBLISH_HEADS", "1") != "1":
+        return SyncContract()
+    if _output_row_major(program, attention):
+        return SyncContract(publish_block_elements=attention.grouping.head_dim)
+    return SyncContract()
 
 
 class FlashDecodeBodyProvider(AttentionProviderBase):
@@ -327,11 +494,10 @@ class FlashDecodeBodyProvider(AttentionProviderBase):
                 replace(
                     config,
                     name=FLASH_BODY_NAME,
-                    # No per-head counters: the phase ends at its grid barrier.
-                    sync=SyncContract(),
+                    sync=_flash_sync_contract(program, attention),
                     tiles=replace(
                         config.tiles,
-                        work_partition="one (batch, KV head) item per CTA, all keys",
+                        work_partition="one (batch, KV head, split) item per CTA",
                         mma_family="wgmma",
                     ),
                     participants=ParticipantContract(
@@ -371,12 +537,11 @@ class FlashDecodeBodyProvider(AttentionProviderBase):
         *,
         workers: int | None = None,
         publish_heads: bool = False,
+        tree: Any | None = None,
     ) -> GeneratedAttentionBody:
-        if publish_heads:
-            raise UnsupportedAttentionBody("the flash decode body publishes no head counters")
         if workers is None:
             raise UnsupportedAttentionBody("the flash decode body runs in the table launch only")
-        return emit_flash_decode_body(program, config, workers)
+        return emit_flash_decode_body(program, config, workers, publish_heads=publish_heads, tree=tree)
 
 
 def _reindent(text: str, indent: int) -> str:
@@ -407,7 +572,14 @@ def flash_symbol(spec: dict[str, Any]) -> str:
     return f"_flash_decode_{digest}"
 
 
-def emit_flash_decode_body(program: Any, config: BodyConfig, workers: int) -> GeneratedAttentionBody:
+def emit_flash_decode_body(
+    program: Any,
+    config: BodyConfig,
+    workers: int,
+    *,
+    publish_heads: bool = False,
+    tree: Any | None = None,
+) -> GeneratedAttentionBody:
     attention = config.semantic.semantics
     grouping = attention.grouping
     batch, query_heads, kv_heads = grouping.batch, grouping.query_heads, grouping.kv_heads
@@ -423,6 +595,17 @@ def emit_flash_decode_body(program: Any, config: BodyConfig, workers: int) -> Ge
     warps = FLASH_THREADS // 32
     layout = _DecodeScratch(warps, group, head_dim)
     staging_floats = -(-layout.bytes() // 16) * 4
+    max_splits, min_split_keys, full_rows = flash_decode_tail_plan(
+        batch, query_heads, kv_heads, kv_length, head_dim, workers, tree=tree
+    )
+    tail_rows = (batch * kv_heads - full_rows) if full_rows > 0 else 0
+    tail_b0 = (full_rows // kv_heads) if full_rows > 0 else 0
+    virtual_batches = (
+        batch + (batch - tail_b0) * max_splits
+        if full_rows > 0 and max_splits > 1
+        else batch * max_splits
+    )
+    head_major = publish_heads and max_splits == 1 and batch > 1
     spec = {
         "batch": batch,
         "query_heads": query_heads,
@@ -431,6 +614,12 @@ def emit_flash_decode_body(program: Any, config: BodyConfig, workers: int) -> Ge
         "head_dim": head_dim,
         "softmax_scale": float(attention.scale),
     }
+    if max_splits > 1:
+        spec["max_splits"] = max_splits
+    if full_rows > 0 and max_splits > 1:
+        spec["full_rows"] = full_rows
+    if head_major:
+        spec["head_major"] = True
     symbol = flash_symbol(spec)
 
     # Pre-pass: query rows to the global query buffer; new K/V rows to the cache.
@@ -481,66 +670,685 @@ def emit_flash_decode_body(program: Any, config: BodyConfig, workers: int) -> Ge
 
     # This CTA's items are block, block + workers, ...: FlashDecodeSm90's
     # scheduler gives it the same ones, so it reads only rows it wrote.
-    items = batch * kv_heads
     flat_q = (
-        _flat_value(prologues["attention:q"], program, "query", "head", "            ")
+        _flat_value(prologues["attention:q"], program, "query", "head", "                ")
         if "attention:q" in prologues
         else ("", f"tensor_bindings[{q_index}][" + ("b, head, 0, d]" if q_bhsd else "b, 0, head, d]"))
     )
     flat_k = None
     if scatters:
         flat_k = (
-            _flat_value(prologues["attention:new_k"], program, "key", "kv_head", "            ")
+            _flat_value(prologues["attention:new_k"], program, "key", "kv_head", "                ")
             if "attention:new_k" in prologues
             else ("", f"tensor_bindings[{new_k_index}][b, kv_head, 0, d]")
         )
     if flat_q is not None and (not scatters or flat_k is not None):
-        # One pass over every (row, dimension) element of the CTA's items,
-        # each thread evaluating its element's prologue (RoPE reads the
-        # partner dimension itself), then one fence and barrier.
-        local = f"((cutlass.Int32({items}) - block + workers - 1) // workers)"
-        prepass = (
-            f"    for e in cutlass.range(thread, {local} * {group * head_dim}, {FLASH_THREADS}, unroll=1):\n"
-            f"        item = block + e // {group * head_dim} * workers\n"
-            f"        b = item // {kv_heads}\n"
-            f"        head = item % {kv_heads} * {group} + e // {head_dim} % {group}\n"
-            f"        d = e % {head_dim}\n"
-            + _reindent(flat_q[0], 8)
-            + f"        query_rows[b, head, d] = ({flat_q[1]}).to(cutlass.BFloat16)\n"
+        # One pass over this CTA's items: decode item geometry once per item,
+        # evaluate Q prologue across all 256 threads, and scatter K/V in parallel.
+        new_v_load = (
+            next((load for load in program.loads if load.id == "attention:new_v"), None)
+            if scatters
+            else None
         )
-        if scatters:
-            prepass += (
-                f"    for e in cutlass.range(thread, {local} * {head_dim}, {FLASH_THREADS}, unroll=1):\n"
-                f"        item = block + e // {head_dim} * workers\n"
-                f"        b = item // {kv_heads}\n"
-                f"        kv_head = item % {kv_heads}\n"
-                f"        d = e % {head_dim}\n"
-                + _reindent(flat_k[0], 8)
-                + f"        tensor_bindings[{k_index}][b, kv_head, write_pos, d] = ({flat_k[1]}).to(cutlass.BFloat16)\n"
-                f"        tensor_bindings[{v_index}][b, kv_head, write_pos, d] = "
-                f"tensor_bindings[{new_v_index}][b, kv_head, 0, d]\n"
+        vec_v_scatter = (
+            scatters
+            and head_dim % 8 == 0
+            and new_v_load is not None
+            and new_v_load.strides is not None
+            and len(new_v_load.strides) == 4
+            and new_v_load.strides[3] == 1
+            and new_v_load.strides[0] % 8 == 0
+            and new_v_load.strides[1] % 8 == 0
+        )
+        if full_rows > 0 and max_splits > 1:
+            item_decode = (
+                "            row = item\n"
+                "            split_idx = cutlass.Int32(0)\n"
+                "            is_tail = cutlass.Int32(0)\n"
+                f"            if active_splits > cutlass.Int32(1):\n"
+                f"                if item >= cutlass.Int32({full_rows}):\n"
+                f"                    _t = item - cutlass.Int32({full_rows})\n"
+                "                    _tr = _t // active_splits\n"
+                "                    split_idx = _t - _tr * active_splits\n"
+                f"                    row = cutlass.Int32({full_rows}) + _tr\n"
+                "                    is_tail = cutlass.Int32(1)\n"
+                f"            b = row // {kv_heads}\n"
+                f"            kv_head = row - b * {kv_heads}\n"
+                f"            virtual_batch = b if is_tail == cutlass.Int32(0) else (cutlass.Int32({batch}) + (b - cutlass.Int32({tail_b0})) * active_splits + split_idx)\n"
             )
+            scatter_cond = "(is_tail == cutlass.Int32(0)) | (split_idx == write_split)"
+        elif max_splits > 1:
+            item_decode = (
+                "            row = item // active_splits\n"
+                "            split_idx = item - row * active_splits\n"
+                f"            b = row // {kv_heads}\n"
+                f"            kv_head = row - b * {kv_heads}\n"
+                "            virtual_batch = b * active_splits + split_idx\n"
+            )
+            scatter_cond = "split_idx == write_split"
+        elif head_major:
+            item_decode = (
+                f"            kv_head = item // {batch}\n"
+                f"            b = item - kv_head * {batch}\n"
+                "            virtual_batch = b\n"
+            )
+            scatter_cond = "True"
+        else:
+            item_decode = (
+                f"            b = item // {kv_heads}\n"
+                f"            kv_head = item - b * {kv_heads}\n"
+                "            virtual_batch = b\n"
+            )
+            scatter_cond = "True"
+        if group * head_dim == FLASH_THREADS:
+            q_prepass_body = (
+                f"            head = kv_head * {group} + thread // {head_dim}\n"
+                f"            d = thread % {head_dim}\n"
+                + _reindent(flat_q[0], 12)
+                + f"            query_rows[virtual_batch, head, d] = ({flat_q[1]}).to(cutlass.BFloat16)\n"
+            )
+        else:
+            q_prepass_body = (
+                f"            for e in cutlass.range(thread, {group * head_dim}, {FLASH_THREADS}, unroll=1):\n"
+                f"                head = kv_head * {group} + e // {head_dim}\n"
+                f"                d = e % {head_dim}\n"
+                + _reindent(flat_q[0], 16)
+                + f"                query_rows[virtual_batch, head, d] = ({flat_q[1]}).to(cutlass.BFloat16)\n"
+            )
+        kv_prepass_body = ""
+        if scatters:
+            if vec_v_scatter and head_dim <= FLASH_THREADS // 2:
+                v_vecs = head_dim // 8
+                kv_b_stride = kv_heads * kv_length * head_dim
+                kv_h_stride = kv_length * head_dim
+                nv_b_stride = new_v_load.strides[0]
+                nv_h_stride = new_v_load.strides[1]
+                kv_inner = (
+                    f"                if thread < {head_dim}:\n"
+                    "                    d = thread\n"
+                    + _reindent(flat_k[0], 20)
+                    + f"                    tensor_bindings[{k_index}][b, kv_head, write_pos, d] = ({flat_k[1]}).to(cutlass.BFloat16)\n"
+                    f"                elif thread < {head_dim + v_vecs}:\n"
+                    f"                    _vd = (thread - {head_dim}) * 8\n"
+                    f"                    _nv_off = cutlass.Int64(b) * {nv_b_stride} + cutlass.Int64(kv_head) * {nv_h_stride} + cutlass.Int64(_vd)\n"
+                    f"                    _v_dst_off = (cutlass.Int64(b) * {kv_b_stride} + cutlass.Int64(kv_head) * {kv_h_stride} + cutlass.Int64(write_pos) * {head_dim} + cutlass.Int64(_vd))\n"
+                    "                    _v_vec = cute.make_tensor(\n"
+                    f"                        cute.make_ptr(cutlass.BFloat16, tensor_bindings[{new_v_index}].iterator.toint() + _nv_off * 2, cute.AddressSpace.gmem, assumed_align=16),\n"
+                    "                        cute.make_layout(8),\n"
+                    "                    ).load()\n"
+                    "                    cute.make_tensor(\n"
+                    f"                        cute.make_ptr(cutlass.BFloat16, tensor_bindings[{v_index}].iterator.toint() + _v_dst_off * 2, cute.AddressSpace.gmem, assumed_align=16),\n"
+                    "                        cute.make_layout(8),\n"
+                    "                    ).store(_v_vec)\n"
+                )
+            else:
+                kv_inner = (
+                    f"                if thread < {head_dim}:\n"
+                    "                    d = thread\n"
+                    + _reindent(flat_k[0], 20)
+                    + f"                    tensor_bindings[{k_index}][b, kv_head, write_pos, d] = ({flat_k[1]}).to(cutlass.BFloat16)\n"
+                    f"                    tensor_bindings[{v_index}][b, kv_head, write_pos, d] = tensor_bindings[{new_v_index}][b, kv_head, 0, d]\n"
+                )
+            if scatter_cond == "True":
+                kv_prepass_body = _reindent(kv_inner, 12)
+            else:
+                kv_prepass_body = f"            if {scatter_cond}:\n" + kv_inner
+        prepass = (
+            "        for item in cutlass.range(block, active_total, workers, unroll=1):\n"
+            + item_decode
+            + q_prepass_body
+            + kv_prepass_body
+        )
     else:
         # A prologue with a row statistic: each item's rows staged by the
         # whole CTA (_prologue_staging), then stored.
+        if full_rows > 0 and max_splits > 1:
+            row_item_decode = (
+                "            row = item\n"
+                "            split_idx = cutlass.Int32(0)\n"
+                "            is_tail = cutlass.Int32(0)\n"
+                "            if active_splits > cutlass.Int32(1):\n"
+                f"                if item >= cutlass.Int32({full_rows}):\n"
+                f"                    _t = item - cutlass.Int32({full_rows})\n"
+                "                    _tr = _t // active_splits\n"
+                "                    split_idx = _t - _tr * active_splits\n"
+                f"                    row = cutlass.Int32({full_rows}) + _tr\n"
+                "                    is_tail = cutlass.Int32(1)\n"
+                f"            b = row // {kv_heads}\n"
+                f"            kv_head = row - b * {kv_heads}\n"
+                f"            virtual_batch = b if is_tail == cutlass.Int32(0) else (cutlass.Int32({batch}) + (b - cutlass.Int32({tail_b0})) * active_splits + split_idx)\n"
+            )
+            write_block = (
+                "            if (is_tail == cutlass.Int32(0)) | (split_idx == write_split):\n"
+                + _reindent(write_rows, 16)
+                if scatters
+                else ""
+            )
+        elif head_major:
+            row_item_decode = (
+                f"            kv_head = item // {batch}\n"
+                f"            b = item - kv_head * {batch}\n"
+                "            split_idx = cutlass.Int32(0)\n"
+                "            virtual_batch = b\n"
+            )
+        else:
+            row_item_decode = (
+                "            row = item // active_splits\n"
+                "            split_idx = item - row * active_splits\n"
+                f"            b = row // {kv_heads}\n"
+                f"            kv_head = row - b * {kv_heads}\n"
+                "            virtual_batch = b * active_splits + split_idx\n"
+            )
+            write_block = (
+                "            if split_idx == write_split:\n" + _reindent(write_rows, 16)
+                if scatters
+                else ""
+            )
         prepass = (
-            f"    for item in cutlass.range(block, {items}, workers, unroll=1):\n"
-            f"        b = item // {kv_heads}\n"
-            f"        kv_head = item % {kv_heads}\n"
-            f"        head_base = kv_head * {group}\n"
-            + _reindent(staging, 8)
-            + "        cute.arch.sync_threads()\n"
-            f"        for e in cutlass.range(thread, {group * head_dim}, {FLASH_THREADS}):\n"
-            f"            query_rows[b, head_base + e // {head_dim}, e % {head_dim}] = "
+            "        for item in cutlass.range(block, active_total, workers, unroll=1):\n"
+            + row_item_decode
+            + f"            head_base = kv_head * {group}\n"
+            + _reindent(staging, 12)
+            + "            cute.arch.sync_threads()\n"
+            f"            for e in cutlass.range(thread, {group * head_dim}, {FLASH_THREADS}):\n"
+            f"                query_rows[virtual_batch, head_base + e // {head_dim}, e % {head_dim}] = "
             f"scratch[{layout.query_rows} + e].to(cutlass.BFloat16)\n"
-            + _reindent(write_rows, 8)
-            + "        cute.arch.sync_threads()\n"
+            + write_block
+            + "            cute.arch.sync_threads()\n"
         )
-    q_bytes = batch * query_heads * head_dim * 2
-    descriptor_bytes = 128 + workers * 256
-    phase_floats = (128 + q_bytes + descriptor_bytes) // 4
+    q_bytes = ((virtual_batches * query_heads * head_dim * 2 + 127) // 128) * 128
+    o_partial_bytes = q_bytes if max_splits > 1 else 0
+    lse_bytes = ((virtual_batches * query_heads * 4 + 127) // 128) * 128 if max_splits > 1 else 0
+    phase_floats = (128 + q_bytes + o_partial_bytes + lse_bytes) // 4
+    phase_counters = (tail_rows if full_rows > 0 else batch * kv_heads) if max_splits > 1 else 0
     _, output_index = _bindings(program)
     binding_type = ", ".join("cute.Tensor" for _ in range(output_index + 1))
+    epilogue_unpack = (
+        "floats, counters, float_base, counter_base, publish_base, staging_memory, flash_prepared, flash_desc_address = epilogue"
+        if publish_heads
+        else "floats, counters, float_base, counter_base, staging_memory, flash_prepared, flash_desc_address = epilogue"
+    )
+    split_args = (
+        "            active_splits=active_splits,\n"
+        "            lse_address=lse_address,\n"
+    )
+    publish_args = (
+        "            publish_counters=counters,\n"
+        "            publish_base=publish_base,\n"
+        if publish_heads
+        else ""
+    )
+    combine_publish = ""
+    if publish_heads:
+        combine_publish = (
+            "                        cute.arch.fence_proxy(\"async.global\")\n"
+            "                        cute.arch.sync_threads()\n"
+            "                        if thread == 0:\n"
+            f"                            head_base = kv_head * {group}\n"
+            f"                            for g in cutlass.range_constexpr({group}):\n"
+            "                                cute.arch.red(\n"
+            f"                                    counters.iterator + publish_base + head_base + g,\n"
+            "                                    cutlass.Int32(1),\n"
+            "                                    op=\"add\",\n"
+            "                                    dtype=\"s32\",\n"
+            "                                    sem=\"release\",\n"
+            "                                    scope=\"gpu\",\n"
+            "                                )\n"
+        )
+    unsplit_publish = ""
+    if full_rows > 0 and max_splits > 1:
+        combine_source = (
+            f"        if cutlass.const_expr({max_splits} > 1):\n"
+            "            if active_splits > cutlass.Int32(1):\n"
+            "                smem_last = cute.make_tensor(\n"
+            "                    cute.recast_ptr(scratch.iterator, dtype=cutlass.Int32), cute.make_layout(1)\n"
+            "                )\n"
+            "                smem_weights = cute.make_tensor(\n"
+            f"                    scratch.iterator + 4, cute.make_layout({group * max_splits})\n"
+            "                )\n"
+            "                _fenced = cutlass.Int32(0)\n"
+            "                for item in cutlass.range(block, active_total, workers, unroll=1):\n"
+            f"                    if item < cutlass.Int32({full_rows}):\n"
+            f"                        b = item // {kv_heads}\n"
+            f"                        kv_head = item - b * {kv_heads}\n"
+            f"                        if cutlass.const_expr({1 if head_dim % 8 == 0 else 0}):\n"
+            f"                            for v_idx in cutlass.range(thread, {group * (head_dim // 8)}, {FLASH_THREADS}, unroll=1):\n"
+            f"                                g = v_idx // {head_dim // 8}\n"
+            f"                                d = (v_idx - g * {head_dim // 8}) * 8\n"
+            f"                                h = kv_head * {group} + g\n"
+            f"                                out_off = (b * {query_heads} + h) * {head_dim} + d\n"
+            "                                p_vec = cute.make_tensor(\n"
+            "                                    cute.make_ptr(cutlass.BFloat16, o_partial_address + cutlass.Int64(out_off) * 2, cute.AddressSpace.gmem, assumed_align=16),\n"
+            "                                    cute.make_layout(8),\n"
+            "                                ).load()\n"
+            "                                cute.make_tensor(\n"
+            "                                    cute.make_ptr(cutlass.BFloat16, o_out_address + cutlass.Int64(out_off) * 2, cute.AddressSpace.gmem, assumed_align=16),\n"
+            "                                    cute.make_layout(8),\n"
+            "                                ).store(p_vec)\n"
+            "                        else:\n"
+            f"                            for idx in cutlass.range(thread, {group * head_dim}, {FLASH_THREADS}, unroll=1):\n"
+            f"                                g = idx // {head_dim}\n"
+            f"                                d = idx - g * {head_dim}\n"
+            f"                                h = kv_head * {group} + g\n"
+            f"                                out_off = (b * {query_heads} + h) * {head_dim} + d\n"
+            "                                cute.make_tensor(\n"
+            "                                    cute.make_ptr(cutlass.BFloat16, o_out_address + cutlass.Int64(out_off) * 2, cute.AddressSpace.gmem, assumed_align=2),\n"
+            "                                    cute.make_layout(1),\n"
+            "                                )[0] = cute.make_tensor(\n"
+            "                                    cute.make_ptr(cutlass.BFloat16, o_partial_address + cutlass.Int64(out_off) * 2, cute.AddressSpace.gmem, assumed_align=2),\n"
+            "                                    cute.make_layout(1),\n"
+            "                                )[0]\n"
+            "                    else:\n"
+            "                        if _fenced == cutlass.Int32(0):\n"
+            "                            cute.arch.fence_acq_rel_gpu()\n"
+            "                            _fenced = cutlass.Int32(1)\n"
+            f"                        _t = item - cutlass.Int32({full_rows})\n"
+            "                        counter_slot = _t // active_splits\n"
+            f"                        row = cutlass.Int32({full_rows}) + counter_slot\n"
+            f"                        b = row // {kv_heads}\n"
+            f"                        kv_head = row - b * {kv_heads}\n"
+            f"                        vb_base = cutlass.Int32({batch}) + (b - cutlass.Int32({tail_b0})) * active_splits\n"
+            "                        if thread == 0:\n"
+            "                            arrived = cute.arch.atomic_add(\n"
+            "                                counters.iterator + counter_base + counter_slot,\n"
+            "                                cutlass.Int32(1),\n"
+            "                                sem=\"acq_rel\",\n"
+            "                                scope=\"gpu\",\n"
+            "                            )\n"
+            "                            smem_last[0] = cutlass.Int32(1) if arrived == active_splits - cutlass.Int32(1) else cutlass.Int32(0)\n"
+            "                        cute.arch.sync_threads()\n"
+            "                        if smem_last[0] != cutlass.Int32(0):\n"
+            f"                            if thread < {group}:\n"
+            "                                g = thread\n"
+            "                                max_lse = cutlass.Float32(-1.0e30)\n"
+            "                                for s in cutlass.range(active_splits, unroll=1):\n"
+            f"                                    lse_off = (vb_base + s) * {query_heads} + kv_head * {group} + g\n"
+            "                                    lse_val = cute.make_tensor(\n"
+            "                                        cute.make_ptr(cutlass.Float32, lse_address + cutlass.Int64(lse_off) * 4, cute.AddressSpace.gmem, assumed_align=4),\n"
+            "                                        cute.make_layout(1),\n"
+            "                                    )[0]\n"
+            f"                                    smem_weights[g * {max_splits} + s] = lse_val\n"
+            "                                    max_lse = cute.arch.fmax(max_lse, lse_val, nan=False)\n"
+            "                                sum_exp = cutlass.Float32(0.0)\n"
+            "                                for s in cutlass.range(active_splits, unroll=1):\n"
+            f"                                    lse_val = smem_weights[g * {max_splits} + s]\n"
+            "                                    w = cutlass.Float32(0.0)\n"
+            "                                    if lse_val > cutlass.Float32(-1.0e29):\n"
+            "                                        w = cute.exp(lse_val - max_lse)\n"
+            f"                                    smem_weights[g * {max_splits} + s] = w\n"
+            "                                    sum_exp = sum_exp + w\n"
+            "                                inv_sum = cutlass.Float32(0.0) if sum_exp <= cutlass.Float32(0.0) else cutlass.Float32(1.0) / sum_exp\n"
+            "                                for s in cutlass.range(active_splits, unroll=1):\n"
+            f"                                    smem_weights[g * {max_splits} + s] = smem_weights[g * {max_splits} + s] * inv_sum\n"
+            "                            cute.arch.sync_threads()\n"
+            f"                            if cutlass.const_expr({1 if head_dim % 8 == 0 else 0}):\n"
+            f"                                for v_idx in cutlass.range(thread, {group * (head_dim // 8)}, {FLASH_THREADS}, unroll=1):\n"
+            f"                                    g = v_idx // {head_dim // 8}\n"
+            f"                                    d = (v_idx - g * {head_dim // 8}) * 8\n"
+            f"                                    h = kv_head * {group} + g\n"
+            "                                    acc_vec = cute.make_rmem_tensor(cute.make_layout(8), cutlass.Float32)\n"
+            "                                    acc_vec.fill(cutlass.Float32(0.0))\n"
+            "                                    for s in cutlass.range(active_splits, unroll=1):\n"
+            f"                                        w_s = smem_weights[g * {max_splits} + s]\n"
+            f"                                        part_off = ((vb_base + s) * {query_heads} + h) * {head_dim} + d\n"
+            "                                        p_vec = cute.make_tensor(\n"
+            "                                            cute.make_ptr(cutlass.BFloat16, o_partial_address + cutlass.Int64(part_off) * 2, cute.AddressSpace.gmem, assumed_align=16),\n"
+            "                                            cute.make_layout(8),\n"
+            "                                        ).load()\n"
+            "                                        for _k in cutlass.range_constexpr(8):\n"
+            "                                            acc_vec[_k] = acc_vec[_k] + w_s * p_vec[_k].to(cutlass.Float32)\n"
+            "                                    out_vec = cute.make_rmem_tensor(cute.make_layout(8), cutlass.BFloat16)\n"
+            "                                    for _k in cutlass.range_constexpr(8):\n"
+            "                                        out_vec[_k] = acc_vec[_k].to(cutlass.BFloat16)\n"
+            f"                                    out_off = (b * {query_heads} + h) * {head_dim} + d\n"
+            "                                    cute.make_tensor(\n"
+            "                                        cute.make_ptr(cutlass.BFloat16, o_out_address + cutlass.Int64(out_off) * 2, cute.AddressSpace.gmem, assumed_align=16),\n"
+            "                                        cute.make_layout(8),\n"
+            "                                    ).store(out_vec.load())\n"
+            "                            else:\n"
+            f"                                for idx in cutlass.range(thread, {group * head_dim}, {FLASH_THREADS}, unroll=1):\n"
+            f"                                    g = idx // {head_dim}\n"
+            f"                                    d = idx - g * {head_dim}\n"
+            f"                                    h = kv_head * {group} + g\n"
+            "                                    acc = cutlass.Float32(0.0)\n"
+            "                                    for s in cutlass.range(active_splits, unroll=1):\n"
+            f"                                        part_off = ((vb_base + s) * {query_heads} + h) * {head_dim} + d\n"
+            "                                        pval = cute.make_tensor(\n"
+            "                                            cute.make_ptr(cutlass.BFloat16, o_partial_address + cutlass.Int64(part_off) * 2, cute.AddressSpace.gmem, assumed_align=2),\n"
+            "                                            cute.make_layout(1),\n"
+            "                                        )[0].to(cutlass.Float32)\n"
+            f"                                        acc = acc + smem_weights[g * {max_splits} + s] * pval\n"
+            f"                                    out_off = (b * {query_heads} + h) * {head_dim} + d\n"
+            "                                    cute.make_tensor(\n"
+            "                                        cute.make_ptr(cutlass.BFloat16, o_out_address + cutlass.Int64(out_off) * 2, cute.AddressSpace.gmem, assumed_align=2),\n"
+            "                                        cute.make_layout(1),\n"
+            "                                    )[0] = acc.to(cutlass.BFloat16)\n"
+            "                            if thread == 0:\n"
+            "                                cute.arch.atomic_exch(\n"
+            "                                    counters.iterator + counter_base + counter_slot,\n"
+            "                                    cutlass.Int32(0),\n"
+            "                                    sem=\"relaxed\",\n"
+            "                                    scope=\"gpu\",\n"
+            "                                )\n"
+        )
+    else:
+        combine_source = (
+            f"        if cutlass.const_expr({max_splits} > 1):\n"
+            "            if active_splits > cutlass.Int32(1):\n"
+            "                cute.arch.fence_acq_rel_gpu()\n"
+            "                smem_last = cute.make_tensor(\n"
+            "                    cute.recast_ptr(scratch.iterator, dtype=cutlass.Int32), cute.make_layout(1)\n"
+            "                )\n"
+            "                smem_weights = cute.make_tensor(\n"
+            f"                    scratch.iterator + 4, cute.make_layout({group * max_splits})\n"
+            "                )\n"
+            "                for item in cutlass.range(block, active_total, workers, unroll=1):\n"
+            "                    row = item // active_splits\n"
+            f"                    b = row // {kv_heads}\n"
+            f"                    kv_head = row - b * {kv_heads}\n"
+            "                    if thread == 0:\n"
+            "                        arrived = cute.arch.atomic_add(\n"
+            "                            counters.iterator + counter_base + row,\n"
+            "                            cutlass.Int32(1),\n"
+            "                            sem=\"acq_rel\",\n"
+            "                            scope=\"gpu\",\n"
+            "                        )\n"
+            "                        smem_last[0] = cutlass.Int32(1) if arrived == active_splits - cutlass.Int32(1) else cutlass.Int32(0)\n"
+            "                    cute.arch.sync_threads()\n"
+            "                    if smem_last[0] != cutlass.Int32(0):\n"
+            f"                        if thread < {group}:\n"
+            "                            g = thread\n"
+            "                            max_lse = cutlass.Float32(-1.0e30)\n"
+            "                            for s in cutlass.range(active_splits, unroll=1):\n"
+            f"                                lse_off = (b * active_splits + s) * {query_heads} + kv_head * {group} + g\n"
+            "                                lse_val = cute.make_tensor(\n"
+            "                                    cute.make_ptr(cutlass.Float32, lse_address + cutlass.Int64(lse_off) * 4, cute.AddressSpace.gmem, assumed_align=4),\n"
+            "                                    cute.make_layout(1),\n"
+            "                                )[0]\n"
+            f"                                smem_weights[g * {max_splits} + s] = lse_val\n"
+            "                                max_lse = cute.arch.fmax(max_lse, lse_val, nan=False)\n"
+            "                            sum_exp = cutlass.Float32(0.0)\n"
+            "                            for s in cutlass.range(active_splits, unroll=1):\n"
+            f"                                lse_val = smem_weights[g * {max_splits} + s]\n"
+            "                                w = cutlass.Float32(0.0)\n"
+            "                                if lse_val > cutlass.Float32(-1.0e29):\n"
+            "                                    w = cute.exp(lse_val - max_lse)\n"
+            f"                                smem_weights[g * {max_splits} + s] = w\n"
+            "                                sum_exp = sum_exp + w\n"
+            "                            inv_sum = cutlass.Float32(0.0) if sum_exp <= cutlass.Float32(0.0) else cutlass.Float32(1.0) / sum_exp\n"
+            "                            for s in cutlass.range(active_splits, unroll=1):\n"
+            f"                                smem_weights[g * {max_splits} + s] = smem_weights[g * {max_splits} + s] * inv_sum\n"
+            "                        cute.arch.sync_threads()\n"
+            f"                        if cutlass.const_expr({1 if head_dim % 8 == 0 else 0}):\n"
+            f"                            for v_idx in cutlass.range(thread, {group * (head_dim // 8)}, {FLASH_THREADS}, unroll=1):\n"
+            f"                                g = v_idx // {head_dim // 8}\n"
+            f"                                d = (v_idx - g * {head_dim // 8}) * 8\n"
+            f"                                h = kv_head * {group} + g\n"
+            "                                acc_vec = cute.make_rmem_tensor(cute.make_layout(8), cutlass.Float32)\n"
+            "                                acc_vec.fill(cutlass.Float32(0.0))\n"
+            "                                for s in cutlass.range(active_splits, unroll=1):\n"
+            f"                                    w_s = smem_weights[g * {max_splits} + s]\n"
+            f"                                    part_off = ((b * active_splits + s) * {query_heads} + h) * {head_dim} + d\n"
+            "                                    p_vec = cute.make_tensor(\n"
+            "                                        cute.make_ptr(cutlass.BFloat16, o_partial_address + cutlass.Int64(part_off) * 2, cute.AddressSpace.gmem, assumed_align=16),\n"
+            "                                        cute.make_layout(8),\n"
+            "                                    ).load()\n"
+            "                                    for _k in cutlass.range_constexpr(8):\n"
+            "                                        acc_vec[_k] = acc_vec[_k] + w_s * p_vec[_k].to(cutlass.Float32)\n"
+            "                                out_vec = cute.make_rmem_tensor(cute.make_layout(8), cutlass.BFloat16)\n"
+            "                                for _k in cutlass.range_constexpr(8):\n"
+            "                                    out_vec[_k] = acc_vec[_k].to(cutlass.BFloat16)\n"
+            f"                                out_off = (b * {query_heads} + h) * {head_dim} + d\n"
+            "                                cute.make_tensor(\n"
+            "                                    cute.make_ptr(cutlass.BFloat16, o_out_address + cutlass.Int64(out_off) * 2, cute.AddressSpace.gmem, assumed_align=16),\n"
+            "                                    cute.make_layout(8),\n"
+            "                                ).store(out_vec.load())\n"
+            "                        else:\n"
+            f"                            for idx in cutlass.range(thread, {group * head_dim}, {FLASH_THREADS}, unroll=1):\n"
+            f"                                g = idx // {head_dim}\n"
+            f"                                d = idx - g * {head_dim}\n"
+            f"                                h = kv_head * {group} + g\n"
+            "                                acc = cutlass.Float32(0.0)\n"
+            "                                for s in cutlass.range(active_splits, unroll=1):\n"
+            f"                                    part_off = ((b * active_splits + s) * {query_heads} + h) * {head_dim} + d\n"
+            "                                    pval = cute.make_tensor(\n"
+            "                                        cute.make_ptr(cutlass.BFloat16, o_partial_address + cutlass.Int64(part_off) * 2, cute.AddressSpace.gmem, assumed_align=2),\n"
+            "                                        cute.make_layout(1),\n"
+            "                                    )[0].to(cutlass.Float32)\n"
+            f"                                    acc = acc + smem_weights[g * {max_splits} + s] * pval\n"
+            f"                                out_off = (b * {query_heads} + h) * {head_dim} + d\n"
+            "                                cute.make_tensor(\n"
+            "                                    cute.make_ptr(cutlass.BFloat16, o_out_address + cutlass.Int64(out_off) * 2, cute.AddressSpace.gmem, assumed_align=2),\n"
+            "                                    cute.make_layout(1),\n"
+            "                                )[0] = acc.to(cutlass.BFloat16)\n"
+            "                        if thread == 0:\n"
+            "                            cute.arch.atomic_exch(\n"
+            "                                counters.iterator + counter_base + row,\n"
+            "                                cutlass.Int32(0),\n"
+            "                                sem=\"relaxed\",\n"
+            "                                scope=\"gpu\",\n"
+            "                            )\n"
+            + combine_publish
+        )
+    key_vectors = head_dim // 8
+    key_lanes = 1 << max(0, (key_vectors - 1).bit_length())
+    key_slots = FLASH_THREADS // key_lanes
+    slots_per_warp = 32 // key_lanes
+    short_smem_bytes = (group * head_dim + group * 192 + group + warps * group * head_dim) * 4
+    short_fast_ok = (
+        batch * kv_heads <= workers
+        and flat_q is not None
+        and (not scatters or flat_k is not None)
+        and head_dim % 8 == 0
+        and key_lanes == key_vectors
+        and key_lanes <= 32
+        and FLASH_THREADS % key_lanes == 0
+        and group <= warps
+        and short_smem_bytes <= flash_scratch_bytes(group, head_dim)
+    )
+    short_fast_source = ""
+    if short_fast_ok:
+        q_off = 0
+        s_off = group * head_dim
+        inv_off = s_off + group * 192
+        acc_off = inv_off + group
+        scatter_lines = ""
+        if scatters:
+            scatter_lines = (
+                f"            if thread < {head_dim}:\n"
+                "                d = thread\n"
+                + _reindent(flat_k[0], 16)
+                + f"                tensor_bindings[{k_index}][b, kv_head, write_pos, d] = ({flat_k[1]}).to(cutlass.BFloat16)\n"
+                + f"                tensor_bindings[{v_index}][b, kv_head, write_pos, d] = tensor_bindings[{new_v_index}][b, kv_head, 0, d]\n"
+            )
+        short_publish = ""
+        if publish_heads:
+            short_publish = (
+                "            cute.arch.fence_proxy(\"async.global\")\n"
+                "            cute.arch.sync_threads()\n"
+                "            if thread == 0:\n"
+                f"                head_base = kv_head * {group}\n"
+                f"                for g in cutlass.range_constexpr({group}):\n"
+                "                    cute.arch.red(\n"
+                f"                        counters.iterator + publish_base + head_base + g,\n"
+                "                        cutlass.Int32(1),\n"
+                "                        op=\"add\",\n"
+                "                        dtype=\"s32\",\n"
+                "                        sem=\"release\",\n"
+                "                        scope=\"gpu\",\n"
+                "                    )\n"
+            )
+        kv_base_stride = kv_heads * kv_length * head_dim
+        kv_head_stride = kv_length * head_dim
+        bfly_k = "".join(
+            f"                    dot = dot + cute.arch.shuffle_sync_bfly(dot, offset={off})\n"
+            for off in (4, 2, 1)
+            if off < key_lanes
+        )
+        bfly_v_offsets = []
+        _boff = 16
+        while _boff >= key_lanes:
+            bfly_v_offsets.append(_boff)
+            _boff //= 2
+        bfly_v = "".join(
+            f"                    val = val + cute.arch.shuffle_sync_bfly(val, offset={off})\n"
+            for off in bfly_v_offsets
+        )
+        short_fast_source = (
+            f"        if block < cutlass.Int32({batch * kv_heads}):\n"
+            f"            b = block // cutlass.Int32({kv_heads})\n"
+            f"            kv_head = block - b * cutlass.Int32({kv_heads})\n"
+            f"            smem_q = cute.make_tensor(scratch.iterator, cute.make_layout(({group}, {head_dim}), stride=({head_dim}, 1)))\n"
+            f"            smem_s = cute.make_tensor(scratch.iterator + {s_off}, cute.make_layout(({group}, 192), stride=(192, 1)))\n"
+            f"            smem_inv = cute.make_tensor(scratch.iterator + {inv_off}, cute.make_layout({group}))\n"
+            f"            smem_acc = cute.make_tensor(scratch.iterator + {acc_off}, cute.make_layout(({warps}, {group}, {head_dim}), stride=({group * head_dim}, {head_dim}, 1)))\n"
+            f"            for e in cutlass.range(thread, {group * head_dim}, {FLASH_THREADS}, unroll=1):\n"
+            f"                g_q = e // {head_dim}\n"
+            f"                d = e - g_q * {head_dim}\n"
+            f"                head = kv_head * {group} + g_q\n"
+            + _reindent(flat_q[0], 16)
+            + f"                smem_q[g_q, d] = ({flat_q[1]}).to(cutlass.BFloat16).to(cutlass.Float32)\n"
+            + scatter_lines
+            + "            cute.arch.sync_threads()\n"
+            + f"            k_slot = thread // {key_lanes}\n"
+            + f"            k_lane = thread % {key_lanes}\n"
+            + "            d_base = k_lane * 8\n"
+            + f"            q_vec = cute.make_rmem_tensor(cute.make_layout(({group}, 8), stride=(8, 1)), cutlass.Float32)\n"
+            + f"            acc_v = cute.make_rmem_tensor(cute.make_layout(({group}, 8), stride=(8, 1)), cutlass.Float32)\n"
+            + f"            for g_i in cutlass.range_constexpr({group}):\n"
+            + "                for _v in cutlass.range_constexpr(8):\n"
+            + "                    q_vec[g_i, _v] = smem_q[g_i, d_base + _v]\n"
+            + "                    acc_v[g_i, _v] = cutlass.Float32(0.0)\n"
+            + f"            k_base_addr = tensor_bindings[{k_index}].iterator.toint() + (cutlass.Int64(b) * {kv_base_stride} + cutlass.Int64(kv_head) * {kv_head_stride}) * 2\n"
+            + f"            v_base_addr = tensor_bindings[{v_index}].iterator.toint() + (cutlass.Int64(b) * {kv_base_stride} + cutlass.Int64(kv_head) * {kv_head_stride}) * 2\n"
+            + f"            for k_base in cutlass.range(0, keys, {key_slots}, unroll=1):\n"
+            + "                k_idx = k_base + k_slot\n"
+            + "                valid_k = k_idx < keys\n"
+            + "                k_safe = k_idx if valid_k else cutlass.Int32(0)\n"
+            + f"                k_ptr = k_base_addr + (cutlass.Int64(k_safe) * {head_dim} + d_base) * 2\n"
+            + "                k_vec = cute.make_tensor(cute.make_ptr(cutlass.BFloat16, k_ptr, cute.AddressSpace.gmem, assumed_align=16), cute.make_layout(8)).load()\n"
+            + f"                for g_i in cutlass.range_constexpr({group}):\n"
+            + "                    dot = cutlass.Float32(0.0)\n"
+            + "                    for _v in cutlass.range_constexpr(8):\n"
+            + "                        dot = dot + q_vec[g_i, _v] * k_vec[_v].to(cutlass.Float32)\n"
+            + bfly_k
+            + "                    if k_lane == 0:\n"
+            + "                        if valid_k:\n"
+            + f"                            smem_s[g_i, k_idx] = dot * cutlass.Float32({float(attention.scale)})\n"
+            + "            cute.arch.sync_threads()\n"
+            + f"            if warp < {group}:\n"
+            + "                m_loc = cutlass.Float32(-1.0e30)\n"
+            + "                for k_idx in cutlass.range(lane, keys, 32, unroll=1):\n"
+            + "                    m_loc = cute.arch.fmax(m_loc, smem_s[warp, k_idx], nan=False)\n"
+            + "                m_max = cute.arch.warp_reduction(m_loc, lambda left, right: cute.arch.fmax(left, right, nan=True))\n"
+            + "                l_loc = cutlass.Float32(0.0)\n"
+            + "                for k_idx in cutlass.range(lane, keys, 32, unroll=1):\n"
+            + "                    p = cute.exp(smem_s[warp, k_idx] - m_max).to(cutlass.BFloat16).to(cutlass.Float32)\n"
+            + "                    smem_s[warp, k_idx] = p\n"
+            + "                    l_loc = l_loc + p\n"
+            + "                l_tot = cute.arch.warp_reduction_sum(l_loc)\n"
+            + "                if lane == 0:\n"
+            + "                    smem_inv[warp] = cutlass.Float32(0.0) if l_tot <= cutlass.Float32(0.0) else cutlass.Float32(1.0) / l_tot\n"
+            + "            cute.arch.sync_threads()\n"
+            + f"            for k_base in cutlass.range(0, keys, {key_slots}, unroll=1):\n"
+            + "                k_idx = k_base + k_slot\n"
+            + "                if k_idx < keys:\n"
+            + f"                    v_ptr = v_base_addr + (cutlass.Int64(k_idx) * {head_dim} + d_base) * 2\n"
+            + "                    v_vec = cute.make_tensor(cute.make_ptr(cutlass.BFloat16, v_ptr, cute.AddressSpace.gmem, assumed_align=16), cute.make_layout(8)).load()\n"
+            + f"                    for g_i in cutlass.range_constexpr({group}):\n"
+            + "                        p_g = smem_s[g_i, k_idx]\n"
+            + "                        for _v in cutlass.range_constexpr(8):\n"
+            + "                            acc_v[g_i, _v] = acc_v[g_i, _v] + p_g * v_vec[_v].to(cutlass.Float32)\n"
+            + f"            for g_i in cutlass.range_constexpr({group}):\n"
+            + "                for _v in cutlass.range_constexpr(8):\n"
+            + "                    val = acc_v[g_i, _v]\n"
+            + bfly_v
+            + f"                    if k_slot % {slots_per_warp} == 0:\n"
+            + "                        smem_acc[warp, g_i, d_base + _v] = val\n"
+            + "            cute.arch.sync_threads()\n"
+            + f"            o_out_address = tensor_bindings[{output_index}].iterator.toint()\n"
+            + f"            for e in cutlass.range(thread, {group * head_dim}, {FLASH_THREADS}, unroll=1):\n"
+            + f"                g_o = e // {head_dim}\n"
+            + f"                d_o = e - g_o * {head_dim}\n"
+            + "                tot = cutlass.Float32(0.0)\n"
+            + f"                for w_i in cutlass.range_constexpr({warps}):\n"
+            + "                    tot = tot + smem_acc[w_i, g_o, d_o]\n"
+            + f"                out_off = (b * {query_heads} + kv_head * {group} + g_o) * {head_dim} + d_o\n"
+            + "                cute.make_tensor(\n"
+            + "                    cute.make_ptr(cutlass.BFloat16, o_out_address + cutlass.Int64(out_off) * 2, cute.AddressSpace.gmem, assumed_align=2),\n"
+            + "                    cute.make_layout(1),\n"
+            + "                )[0] = (tot * smem_inv[g_o]).to(cutlass.BFloat16)\n"
+            + short_publish
+        )
+
+    active_total_expr = (
+        f"cutlass.Int32({full_rows}) + cutlass.Int32({tail_rows}) * active_splits"
+        if full_rows > 0 and max_splits > 1
+        else f"cutlass.Int32({batch * kv_heads}) * active_splits"
+    )
+    prepass_shared_fence = '        cute.arch.fence_proxy("async.shared", space="cta")\n'
+    flash_path_block = f"""    tile_n = cutlass.Int32({symbol}.tile_n)
+    n_blocks = (keys + tile_n - cutlass.Int32(1)) // tile_n
+    active_splits = cutlass.Int32(1)
+    if cutlass.const_expr({max_splits} > 1):
+        if keys >= cutlass.Int32({min_split_keys}):
+            if n_blocks > cutlass.Int32(1):
+                active_splits = n_blocks if n_blocks < cutlass.Int32({max_splits}) else cutlass.Int32({max_splits})
+    active_total = {active_total_expr}
+    if block < active_total:
+        write_split = cutlass.Int32(0)
+        if cutlass.const_expr({1 if scatters else 0}):
+            if active_splits > cutlass.Int32(1):
+                if write_pos >= cutlass.Int32(0):
+                    if write_pos < keys:
+                        target_block = write_pos // tile_n
+                        split_base = n_blocks // active_splits
+                        split_rem = n_blocks - split_base * active_splits
+                        boundary = split_rem * (split_base + cutlass.Int32(1))
+                        if target_block < boundary:
+                            write_split = target_block // (split_base + cutlass.Int32(1))
+                        else:
+                            write_split = split_rem + (target_block - boundary) // split_base
+        # Phase scratch: query buffer and optional split-KV buffers; K/V TMA
+        # descriptors live once in prologue-built persistent phase_floats.
+        query_address = (
+            (floats.iterator + float_base).toint() + cutlass.Int64(127)
+        ) // cutlass.Int64(128) * cutlass.Int64(128)
+        query_rows = cute.make_tensor(
+            cute.make_ptr(cutlass.BFloat16, query_address, cute.AddressSpace.gmem, assumed_align=128),
+            cute.make_layout(({virtual_batches}, {query_heads}, {head_dim}), stride=({query_heads * head_dim}, {head_dim}, 1)),
+        )
+        o_partial_address = query_address + cutlass.Int64({q_bytes})
+        lse_address = o_partial_address + cutlass.Int64({o_partial_bytes})
+{prepass}        # The rows' generic stores come before this CTA's TMA (async proxy)
+        # reads of them; FlashDecodeSm90.phase's INIT_BARRIER syncs both prepass
+        # and mbarrier init in a single CTA barrier.
+        cute.arch.fence_proxy("async.global")
+{prepass_shared_fence}        o_out_address = tensor_bindings[{output_index}].iterator.toint()
+        o_target_address = o_partial_address if active_splits > cutlass.Int32(1) else o_out_address
+        {symbol}.phase(
+            flash_prepared,
+            query_address,
+            o_target_address,
+            tensor_bindings[{k_index}].iterator.toint(),
+            tensor_bindings[{v_index}].iterator.toint(),
+            keys,
+            flash_desc_address,
+            scratch.iterator + {staging_floats},
+            staging_memory,
+            block,
+            workers,
+            descriptors_ready=True,
+{split_args}{publish_args}            shared_descriptors=True,
+        )
+{combine_source}        # The next GEMM phase's TMA loads reuse the lent memory.
+        cute.arch.fence_proxy("async.shared", space="cta")
+"""
+    dispatched_body = (
+        f"    if keys <= cutlass.Int32(192):\n{short_fast_source}    else:\n{textwrap.indent(flash_path_block, '    ')}"
+        if short_fast_ok
+        else flash_path_block
+    )
     source = f"""import cutlass
 import cutlass.cute as cute
 from megabake.bodies.cuda.runtime_ops import trap_if
@@ -562,58 +1370,22 @@ def run(
     block, _, _ = cute.arch.block_idx()
     thread, _, _ = cute.arch.thread_idx()
     workers, _, _ = cute.arch.grid_dim()
-    floats, counters, float_base, counter_base, staging_memory, flash_prepared = epilogue
+    {epilogue_unpack}
 {_split_length_preamble(program, loads["attention:valid_length"], kv_length, attention.mask.valid_length_offset)}
 {_write_position_preamble(program, loads, kv_write, kv_length) if kv_write is not None else ""}    warp = thread // 32
     lane = thread % 32
-    # Phase scratch: the query buffer, then the CTAs' K/V descriptors.
-    query_address = (
-        (floats.iterator + float_base).toint() + cutlass.Int64(127)
-    ) // cutlass.Int64(128) * cutlass.Int64(128)
-    query_rows = cute.make_tensor(
-        cute.make_ptr(cutlass.BFloat16, query_address, cute.AddressSpace.gmem, assumed_align=128),
-        cute.make_layout(({batch}, {query_heads}, {head_dim}), stride=({query_heads * head_dim}, {head_dim}, 1)),
-    )
-    descriptors = query_address + cutlass.Int64({q_bytes})
-    # This layer's K/V descriptors (warp 0), overlapping the pre-pass.
-    {symbol}.phase_descriptors(
-        flash_prepared,
-        tensor_bindings[{k_index}].iterator.toint(),
-        tensor_bindings[{v_index}].iterator.toint(),
-        descriptors,
-        block,
-    )
-{prepass}    # The rows' generic stores come before this CTA's TMA (async proxy)
-    # reads of them; the lent memory's last GEMM use (TMA, WGMMA) before
-    # its K/V stages.
-    cute.arch.fence_proxy("async.global")
-    cute.arch.fence_proxy("async.shared", space="cta")
-    cute.arch.sync_threads()
-    {symbol}.phase(
-        flash_prepared,
-        query_address,
-        tensor_bindings[{output_index}].iterator.toint(),
-        tensor_bindings[{k_index}].iterator.toint(),
-        tensor_bindings[{v_index}].iterator.toint(),
-        keys,
-        descriptors,
-        scratch.iterator + {staging_floats},
-        staging_memory,
-        block,
-        workers,
-        descriptors_ready=True,
-    )
-    cute.arch.sync_threads()
-    # The next GEMM phase's TMA loads reuse the lent memory.
-    cute.arch.fence_proxy("async.shared", space="cta")
-"""
+{dispatched_body}"""
     return GeneratedAttentionBody(
         source=source,
         threads_per_cta=threads,
-        tile_count=batch * kv_heads,
-        work_iterator_encoding="one (batch, KV head) item per CTA tile",
+        tile_count=(
+            full_rows + tail_rows * max_splits
+            if full_rows > 0 and max_splits > 1
+            else batch * kv_heads * max_splits
+        ),
+        work_iterator_encoding="one (batch, KV head, split) item per CTA tile",
         phase_floats=phase_floats,
-        phase_counters=0,
+        phase_counters=phase_counters,
         staging=True,
-        flash=(symbol, spec),
+        flash=(symbol, spec, k_index, v_index),
     )

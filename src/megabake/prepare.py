@@ -408,3 +408,286 @@ def absorb_rms_norms(prepared: Any, *, backend_supported: bool = False) -> tuple
         return prepared, 0
     graph_module.recompile()
     return replace(prepared, graph=graph_module), absorbed
+
+
+def _find_swiglu_mms(graph: torch.fx.Graph) -> set[torch.fx.Node]:
+    """Return ``aten.mm`` nodes participating in a gated-MLP pair such as ``silu(gate) * up``."""
+    passthrough = _VIEW_TARGETS | {"_to_copy", "convert_element_type", "to"}
+    activation_ops = frozenset(
+        {
+            "silu",
+            "sigmoid",
+            "gelu",
+            "tanh",
+            "erf",
+            "exp",
+            "neg",
+            "relu",
+            "rsqrt",
+            "add",
+            "add_",
+            "sub",
+            "sub_",
+            "mul",
+            "mul_",
+            "div",
+            "div_",
+            "truediv",
+            "pow",
+            "clamp",
+        }
+    )
+    memo: dict[torch.fx.Node, tuple[frozenset[torch.fx.Node], bool]] = {}
+
+    def trace(node: torch.fx.Node) -> tuple[frozenset[torch.fx.Node], bool]:
+        cached = memo.get(node)
+        if cached is not None:
+            return cached
+        name = _target_name(node)
+        if name == "mm":
+            result = (frozenset({node}), False)
+        elif node.op not in {"call_function", "call_method"} or not node.all_input_nodes:
+            result = (frozenset(), False)
+        elif name in passthrough and node.args and isinstance(node.args[0], torch.fx.Node):
+            result = trace(node.args[0])
+        elif name in activation_ops:
+            roots: set[torch.fx.Node] = set()
+            valid = True
+            for inp in node.all_input_nodes:
+                sub_roots, _ = trace(inp)
+                if len(sub_roots) != 1:
+                    valid = False
+                    break
+                roots.update(sub_roots)
+            result = (frozenset(roots), True) if valid and len(roots) == 1 else (frozenset(), False)
+        else:
+            result = (frozenset(), False)
+        memo[node] = result
+        return result
+
+    excluded: set[torch.fx.Node] = set()
+    for node in graph.nodes:
+        if _target_name(node) not in {"mul", "mul_"} or len(node.all_input_nodes) != 2:
+            continue
+        lhs, rhs = node.all_input_nodes
+        l_mms, l_act = trace(lhs)
+        r_mms, r_act = trace(rhs)
+        if len(l_mms) == 1 and len(r_mms) == 1 and l_mms != r_mms and l_act != r_act:
+            excluded.update(l_mms)
+            excluded.update(r_mms)
+    return excluded
+
+
+def fuse_sibling_linears(prepared: Any) -> tuple[Any, int]:
+    """Merge >=2 ``aten.mm.default`` nodes sharing the same 2D activation and
+    K-contiguous parameter weights into one concatenated GEMM plus slices."""
+    if os.environ.get("MEGABAKE_FUSE_SIBLING_LINEARS", "1") != "1":
+        return prepared, 0
+
+    graph_module = prepared.graph
+    graph = graph_module.graph
+    placeholders = [node for node in graph.nodes if node.op == "placeholder"]
+    context = prepared.context
+    parameter_nodes: set[torch.fx.Node] = {
+        node
+        for index, (node, value) in enumerate(
+            zip(placeholders, prepared.example_inputs, strict=False)
+        )
+        if isinstance(value, torch.nn.Parameter)
+        or (
+            index < len(context.input_specs)
+            and context.input_specs[index].kind == "parameter"
+        )
+    }
+    if not parameter_nodes:
+        return prepared, 0
+
+    param_only: set[torch.fx.Node] = set(parameter_nodes)
+    for node in graph.nodes:
+        if node in param_only or node.op not in {"call_function", "call_method"}:
+            continue
+        inputs = node.all_input_nodes
+        if inputs and all(item in param_only for item in inputs):
+            param_only.add(node)
+
+    def row_major_weight(
+        weight_arg: Any, k: int, dtype: torch.dtype
+    ) -> tuple[torch.fx.Node, int, Any, bool] | None:
+        if not isinstance(weight_arg, torch.fx.Node):
+            return None
+        name = _target_name(weight_arg)
+        needs_t = False
+        w_src: Any = None
+        if name == "t" and weight_arg.args:
+            w_src = weight_arg.args[0]
+        elif (
+            name == "transpose"
+            and len(weight_arg.args) >= 3
+            and {weight_arg.args[1], weight_arg.args[2]} in ({0, 1}, {-2, -1}, {0, -1}, {1, -2})
+        ):
+            w_src = weight_arg.args[0]
+        elif name == "permute" and len(weight_arg.args) >= 2 and list(weight_arg.args[1]) == [1, 0]:
+            w_src = weight_arg.args[0]
+        else:
+            w_val = _val(weight_arg)
+            if (
+                weight_arg in param_only
+                and isinstance(w_val, torch.Tensor)
+                and w_val.ndim == 2
+                and w_val.shape[0] == k
+                and w_val.stride(0) == 1
+                and w_val.dtype == dtype
+            ):
+                return weight_arg, int(w_val.shape[1]), w_val, True
+            return None
+
+        if not isinstance(w_src, torch.fx.Node) or w_src not in param_only:
+            return None
+        w_val = _val(w_src)
+        if (
+            not isinstance(w_val, torch.Tensor)
+            or w_val.ndim != 2
+            or w_val.shape[1] != k
+            or w_val.stride(1) != 1
+            or w_val.dtype != dtype
+        ):
+            return None
+        return w_src, int(w_val.shape[0]), w_val, needs_t
+
+    swiglu = _find_swiglu_mms(graph)
+    groups: dict[tuple[torch.fx.Node, torch.dtype], list[tuple[torch.fx.Node, torch.fx.Node, int, Any, bool, Any]]] = {}
+    for node in graph.nodes:
+        if (
+            node.op != "call_function"
+            or node.target is not torch.ops.aten.mm.default
+            or node in swiglu
+            or len(node.args) < 2
+        ):
+            continue
+        act, weight_arg = node.args[0], node.args[1]
+        if not isinstance(act, torch.fx.Node):
+            continue
+        act_val = _val(act)
+        mm_val = _val(node)
+        if (
+            not isinstance(act_val, torch.Tensor)
+            or act_val.ndim != 2
+            or not isinstance(mm_val, torch.Tensor)
+            or mm_val.ndim != 2
+        ):
+            continue
+        k = int(act_val.shape[1])
+        parsed = row_major_weight(weight_arg, k, act_val.dtype)
+        if parsed is None:
+            continue
+        w_src, n, w_val, needs_t = parsed
+        groups.setdefault((act, mm_val.dtype), []).append((node, w_src, n, w_val, needs_t, mm_val))
+
+    fused = 0
+    for (act, out_dtype), items in groups.items():
+        if len(items) < 2:
+            continue
+        act_val = _val(act)
+        m, k = int(act_val.shape[0]), int(act_val.shape[1])
+        total_n = sum(item[2] for item in items)
+        first_mm = items[0][0]
+        first_w_val = items[0][3]
+        first_mm_val = items[0][5]
+        fake_mode = (
+            getattr(first_mm_val, "fake_mode", None)
+            or getattr(act_val, "fake_mode", None)
+            or getattr(first_w_val, "fake_mode", None)
+        )
+
+        offsets: list[int] = []
+        offset = 0
+        for _, _, n, _, _, _ in items:
+            offsets.append(offset)
+            offset += n
+
+        def build_metas():
+            w_dev = first_w_val.device if fake_mode is not None or first_w_val.is_meta else "meta"
+            o_dev = first_mm_val.device if fake_mode is not None or first_mm_val.is_meta else "meta"
+            cat_m = torch.empty((total_n, k), dtype=first_w_val.dtype, device=w_dev)
+            t_m = torch.ops.aten.t.default(cat_m)
+            mm_m = torch.empty((m, total_n), dtype=out_dtype, device=o_dev)
+            sl_ms = [
+                torch.ops.aten.slice.Tensor(mm_m, 1, off, off + item[2])
+                for off, item in zip(offsets, items, strict=True)
+            ]
+            return cat_m, t_m, mm_m, sl_ms
+
+        if fake_mode is not None:
+            with fake_mode:
+                cat_meta, t_meta, mm_meta, slice_metas = build_metas()
+        else:
+            cat_meta, t_meta, mm_meta, slice_metas = build_metas()
+
+        with graph.inserting_before(first_mm):
+            cat_inputs: list[torch.fx.Node] = []
+            for _, w_src, n, _, needs_t, _ in items:
+                if needs_t:
+                    t_in = graph.call_function(torch.ops.aten.t.default, (w_src,))
+                    t_in.meta["val"] = _meta_like(first_w_val, (n, k), first_w_val.dtype)
+                    cat_inputs.append(t_in)
+                else:
+                    cat_inputs.append(w_src)
+            cat_w = graph.call_function(torch.ops.aten.cat.default, (cat_inputs, 0))
+            cat_w.meta[ABSORBED_WEIGHT] = True
+            cat_w.meta["val"] = cat_meta
+            t_w = graph.call_function(torch.ops.aten.t.default, (cat_w,))
+            t_w.meta["val"] = t_meta
+            fused_mm = graph.call_function(torch.ops.aten.mm.default, (act, t_w))
+            fused_mm.meta["val"] = mm_meta
+            slices: list[tuple[torch.fx.Node, torch.fx.Node]] = []
+            for (mm_node, _, n, _, _, _), off, sl_meta in zip(items, offsets, slice_metas, strict=True):
+                sl = graph.call_function(torch.ops.aten.slice.Tensor, (fused_mm, 1, off, off + n))
+                sl.meta["val"] = sl_meta
+                slices.append((mm_node, sl))
+
+        dirty_views: set[torch.fx.Node] = set()
+        for mm_node, sl in slices:
+            mm_node.replace_all_uses_with(sl)
+            dirty_views.update(user for user in sl.users if _is_view(user))
+
+        if dirty_views:
+            from torch.utils._pytree import tree_map
+
+            def _node_meta_val(arg: Any) -> Any:
+                return _val(arg) if isinstance(arg, torch.fx.Node) else arg
+
+            for node in graph.nodes:
+                if node not in dirty_views:
+                    continue
+                if node.op == "call_function" and node.target is torch.ops.aten.view.default:
+                    node.target = torch.ops.aten.reshape.default
+                re_args = tree_map(_node_meta_val, node.args)
+                re_kwargs = tree_map(_node_meta_val, node.kwargs)
+                try:
+                    if fake_mode is not None:
+                        with fake_mode:
+                            updated = (
+                                node.target(*re_args, **re_kwargs)
+                                if node.op == "call_function"
+                                else getattr(re_args[0], str(node.target))(*re_args[1:], **re_kwargs)
+                            )
+                    else:
+                        updated = (
+                            node.target(*re_args, **re_kwargs)
+                            if node.op == "call_function"
+                            else getattr(re_args[0], str(node.target))(*re_args[1:], **re_kwargs)
+                        )
+                    node.meta["val"] = updated
+                    if "example_value" in node.meta:
+                        node.meta["example_value"] = updated
+                except Exception:  # noqa: BLE001 - best-effort metadata propagation
+                    pass
+                dirty_views.update(user for user in node.users if _is_view(user))
+
+        fused += 1
+
+    if not fused:
+        return prepared, 0
+    graph.eliminate_dead_code()
+    graph_module.recompile()
+    return replace(prepared, graph=graph_module), fused

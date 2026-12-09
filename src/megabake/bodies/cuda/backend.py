@@ -137,18 +137,21 @@ class CudaTargetBackend:
         quack = environ.get("MEGABAKE_QUACK_GEMM", "0")
         return {
             "cutlass": str(getattr(cutlass, "__version__", "unknown")),
+            "dispatch_opt_version": 5,
             "weight_stream_stages": WEIGHT_STREAM_STAGES,
             "producer_warp": producer_warp_enabled(),
             # quack GEMM bodies (sm90/quack_gemm.py) and their shell knobs.
             "quack_gemm": (
                 quack,
                 environ.get("MEGABAKE_QUACK_SHARED_BYTES"),
-                environ.get("MEGABAKE_QUACK_PRODUCER", "1"),
-                environ.get("MEGABAKE_QUACK_PREFETCH", "1"),
+                environ.get("MEGABAKE_QUACK_PRODUCER", "0"),
+                environ.get("MEGABAKE_QUACK_PREFETCH", "0"),
                 environ.get("MEGABAKE_QUACK_PREFETCH_ROW_BYTES", "512"),
                 environ.get("MEGABAKE_QUACK_SPLIT_K", "1"),
+                environ.get("MEGABAKE_QUACK_STREAM_K", "1"),
                 environ.get("MEGABAKE_STRIDED_PHASES", "1" if quack == "1" else "0"),
-                environ.get("MEGABAKE_ADD_RESIDUAL", "1" if quack == "1" else "0"),
+                environ.get("MEGABAKE_ADD_RESIDUAL", "1"),
+                environ.get("MEGABAKE_FLASH_TAIL_SPLIT", "1"),
             ),
             # The ring with split-K and wide token tiles changes splits and the producer.
             "ring_split": environ.get("MEGABAKE_RING_SPLIT", "1"),

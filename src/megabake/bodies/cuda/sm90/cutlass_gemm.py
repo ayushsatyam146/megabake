@@ -202,6 +202,41 @@ def store_bf16_if(address: cutlass.Int64, value, predicate):
     cute.copy(cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), cutlass.BFloat16), source, destination, pred=guard)
 
 
+class _SmemElement:
+    """Epilogue tensor shim backed by a scalar pre-loaded from shared memory."""
+
+    def __init__(self, value):
+        self.value = value
+
+    def __getitem__(self, coord):
+        return self.value
+
+
+@cute.jit
+def _cp_async_16_ca(
+    shared_address: cutlass.Int32,
+    global_address: cutlass.Int64,
+    valid: cutlass.Boolean,
+    element: cutlass.Constexpr,
+):
+    destination = cute.make_tensor(
+        cute.make_ptr(element, shared_address, cute.AddressSpace.smem, assumed_align=16),
+        cute.make_layout(((8, 1), 1)),
+    )
+    source = cute.make_tensor(
+        cute.make_ptr(element, global_address, cute.AddressSpace.gmem, assumed_align=16),
+        cute.make_layout(((8, 1), 1)),
+    )
+    predicate = cute.make_rmem_tensor(cute.make_layout((1, 1)), cutlass.Boolean)
+    predicate[0] = valid
+    atom = cute.make_copy_atom(
+        cute.nvgpu.cpasync.CopyG2SOp(cache_mode=cute.nvgpu.LoadCacheMode.ALWAYS),
+        element,
+        num_bits_per_copy=128,
+    )
+    cute.copy(atom, source, destination, pred=predicate)
+
+
 # Helpers to parse args
 class HopperWgmmaGemmPersistentKernel:
     """
@@ -268,6 +303,7 @@ class HopperWgmmaGemmPersistentKernel:
         fold_width: int = 0,
         fold_eps: float = 0.0,
         fold_slots: int = 0,
+        c_operand: int | None = None,
     ):
         """
         Initializes the configuration for a Hopper dense GEMM kernel.
@@ -410,6 +446,7 @@ class HopperWgmmaGemmPersistentKernel:
         self.fold_eps = fold_eps
         # The most slots per token of any folded norm of the launch.
         self.fold_slots = fold_slots
+        self.c_operand = c_operand
 
         self.ab_stage = None
         self.epi_stage = None
@@ -2392,6 +2429,46 @@ class HopperWgmmaGemmPersistentKernel:
                 ),
                 cute.make_layout(self.bias_features),
             )
+        sC_res = None
+        if cutlass.const_expr(
+            self.direct_store
+            and self.c_operand is not None
+            and len(self.epilogues) == 1
+            and not self.paired
+            and not self.fold
+        ):
+            # Stage this tile's (tile_n x tile_m) residual in unused sC via
+            # coalesced 128-bit cp.async (padded stride 72 avoids bank conflicts),
+            # replacing 16 scattered global reads per thread with SMEM reads.
+            tile_m = self.tile_shape_mnk[0]
+            tile_n = self.tile_shape_mnk[1]
+            sC_addr = sC.iterator.toint()
+            res_addr = epilogue_state[1][0][self.c_operand].iterator.toint()
+            vecs_per_row = tile_m // 8
+            total_vecs = tile_n * vecs_per_row
+            feat0 = tile_coord_mnl[0] * tile_m
+            tok0 = tile_coord_mnl[1] * tile_n
+            for step in cutlass.range_constexpr(total_vecs // self.num_mma_threads):
+                v = step * self.num_mma_threads + mma_thread
+                v_tok = v // vecs_per_row
+                v_feat = (v % vecs_per_row) * 8
+                g_tok = tok0 + v_tok
+                g_feat = feat0 + v_feat
+                safe_tok = cutlass.min(g_tok, c_extent[1] - 1)
+                safe_feat = cutlass.min(g_feat, c_extent[0] - 1)
+                _cp_async_16_ca(
+                    sC_addr + (v_tok * 72 + v_feat) * 2,
+                    res_addr + (cutlass.Int64(safe_tok) * c_extent[0] + cutlass.Int64(safe_feat)) * 2,
+                    (g_tok < c_extent[1]) and (g_feat < c_extent[0]),
+                    self.c_dtype,
+                )
+            cute.arch.cp_async_commit_group()
+            cute.arch.cp_async_wait_group(0)
+            self.epilog_sync_barrier.arrive_and_wait()
+            sC_res = cute.make_tensor(
+                cute.make_ptr(self.c_dtype, sC_addr, cute.AddressSpace.smem, assumed_align=16),
+                cute.make_layout((tile_n, 72), stride=(72, 1)),
+            )
         for epi_idx in cutlass.range_constexpr(epi_tile_num):
             # Copy from accumulators to D registers
             for epi_v in cutlass.range_constexpr(size_tRS_rD):
@@ -2452,6 +2529,32 @@ class HopperWgmmaGemmPersistentKernel:
                                 fold_words, fold, tRS_rD_out[epi_v],
                                 row, column, feature, token, c_extent,
                             )
+                    elif cutlass.const_expr(
+                        self.c_operand is not None
+                        and len(self.epilogues) == 1
+                        and not self.paired
+                        and not self.fold
+                    ):
+                        safe_feature = cutlass.min(feature, c_extent[0] - 1)
+                        safe_token = cutlass.min(token, c_extent[1] - 1)
+                        elem_state = (
+                            epilogue_state[0],
+                            ((_SmemElement(sC_res[column, row]),),),
+                        )
+                        out = self._apply_epilogue(
+                            tRS_rD_out[epi_v],
+                            tRS_rD[epi_v],
+                            tRS_rD[epi_v],
+                            safe_token,
+                            safe_feature,
+                            elem_state,
+                        )
+                        store_bf16_if(
+                            c_address
+                            + (cutlass.Int64(feature) + cutlass.Int64(token) * c_extent[0]) * 2,
+                            out,
+                            cutlass.Int32(feature < c_extent[0] and token < c_extent[1]),
+                        )
                     elif feature < c_extent[0] and token < c_extent[1]:
                         # swapAB: CUTLASS rows are the source GEMM's columns.
                         out = self._apply_epilogue(
@@ -2525,11 +2628,11 @@ class HopperWgmmaGemmPersistentKernel:
         fold_mode = cutlass.Int32(0)
         if cutlass.const_expr(self.fold):
             fold_mode = fold_state()[0]
-        # swapAB writes C^T, so C is M-major: features are contiguous.
-        out = cute.make_tensor(
-            cute.make_ptr(self.c_dtype, c_address, cute.AddressSpace.gmem, assumed_align=16),
-            cute.make_layout(c_extent, stride=(1, c_extent[0])),
-        )
+            # swapAB writes C^T, so C is M-major: features are contiguous.
+            out = cute.make_tensor(
+                cute.make_ptr(self.c_dtype, c_address, cute.AddressSpace.gmem, assumed_align=16),
+                cute.make_layout(c_extent, stride=(1, c_extent[0])),
+            )
         # The MMA slice is per warpgroup; the register-to-shared copy's source
         # partition locates each of this thread's registers in an epilogue
         # subtile. Subtiles are 64 rows and run M-major after N (see
@@ -2546,15 +2649,33 @@ class HopperWgmmaGemmPersistentKernel:
                     + epi_n * self.epi_tile[1]
                     + coordinate[1]
                 )
-                if feature < c_extent[0] and token < c_extent[1]:
+                if cutlass.const_expr(not self.fold):
                     first = tRS_rAcc[epi_n * size_tRS_rD + epi_v]
                     second = tRS_rAcc[(epi_columns + epi_n) * size_tRS_rD + epi_v]
-                    if cutlass.const_expr(self.fold):
-                        # A folded norm's consumer scales both products.
-                        if fold_mode == 2:
-                            scale = fold_words[epi_n * self.epi_tile[1] + coordinate[1]]
-                            first = first * scale
-                            second = second * scale
+                    safe_feature = cutlass.min(feature, c_extent[0] - 1)
+                    safe_token = cutlass.min(token, c_extent[1] - 1)
+                    out_val = self._apply_epilogue(
+                        first.to(self.c_dtype),
+                        first,
+                        second,
+                        safe_token,
+                        safe_feature,
+                        epilogue_state,
+                    )
+                    store_bf16_if(
+                        c_address
+                        + (cutlass.Int64(feature) + cutlass.Int64(token) * c_extent[0]) * 2,
+                        out_val,
+                        cutlass.Int32(feature < c_extent[0] and token < c_extent[1]),
+                    )
+                elif feature < c_extent[0] and token < c_extent[1]:
+                    first = tRS_rAcc[epi_n * size_tRS_rD + epi_v]
+                    second = tRS_rAcc[(epi_columns + epi_n) * size_tRS_rD + epi_v]
+                    # A folded norm's consumer scales both products.
+                    if fold_mode == 2:
+                        scale = fold_words[epi_n * self.epi_tile[1] + coordinate[1]]
+                        first = first * scale
+                        second = second * scale
                     out[feature, token] = self._apply_epilogue(
                         first.to(self.c_dtype),
                         first,

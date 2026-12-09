@@ -11,6 +11,7 @@ through the same code as an Inductor call compiled with its own CUDA graphs.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -18,6 +19,7 @@ import torch
 import torch.utils._pytree as pytree
 
 from ...diagnostics import CompilerDiagnostic, CompilerError
+from .platform import cuda
 
 
 def mutated_placeholder_positions(graph: torch.fx.GraphModule) -> tuple[int, ...]:
@@ -135,6 +137,15 @@ def wrap_cudagraph_trees(
     if len(placeholders) != input_count or len(original_inputs) != input_count:
         return forward
 
+    if os.environ.get("MEGABAKE_DIRECT_CUDAGRAPH", "1") == "1":
+        return _wrap_direct_cudagraph(
+            forward,
+            inner_compiled,
+            original_inputs,
+            input_count,
+            parameter_positions | state_positions,
+        )
+
     def boxed_forward(inputs: list[Any]) -> Any:
         # cudagraph_trees calls this only to run the model (warm-up, recording
         # or an eager fallback), never to replay.
@@ -185,6 +196,217 @@ def wrap_cudagraph_trees(
         if hasattr(forward, attr):
             setattr(wrapped, attr, getattr(forward, attr))
     return wrapped
+
+
+def _attach_cudagraph_attrs(
+    wrapped: Callable[..., Any],
+    forward: Callable[..., Any],
+    do_cudagraphs: Any,
+) -> Callable[..., Any]:
+    wrapped.megabake_cudagraphs = True
+    wrapped.megabake_disable_cudagraphs = do_cudagraphs
+    wrapped.megabake_eager_callable = forward
+    for attr in (
+        "megabake_compiled",
+        "megabake_trace",
+        "megabake_context",
+        "megabake_compile_us",
+        "megabake_cache_hit",
+        "megabake_hoisted",
+    ):
+        if hasattr(forward, attr):
+            setattr(wrapped, attr, getattr(forward, attr))
+    return wrapped
+
+
+def _same_static_buffers(
+    args: tuple[Any, ...],
+    static_pairs: list[tuple[int, torch.Tensor]],
+    static_ptrs: tuple[int, ...],
+) -> bool:
+    for idx, (pos, expected) in enumerate(static_pairs):
+        arg = args[pos]
+        if arg is expected:
+            continue
+        if (
+            not isinstance(arg, torch.Tensor)
+            or arg.data_ptr() != static_ptrs[idx]
+            or arg.shape != expected.shape
+            or arg.stride() != expected.stride()
+            or arg.dtype != expected.dtype
+            or arg.device != expected.device
+        ):
+            return False
+        static_pairs[idx] = (pos, arg)
+    return True
+
+
+def _wrap_direct_cudagraph(
+    forward: Callable[..., Any],
+    inner_compiled: Callable[..., Any],
+    original_inputs: Sequence[Any],
+    input_count: int,
+    static_positions: set[int],
+) -> Callable[..., Any]:
+    """Capture and replay one direct ``torch.cuda.CUDAGraph`` without
+    ``cudagraph_trees`` per-call Python/tree dispatch overhead."""
+    from torch._inductor.utils import BoxedBool
+
+    from ...runtime import recording_graph_launches
+
+    do_cudagraphs = BoxedBool(True)
+    static_pos = tuple(sorted(static_positions))
+    dynamic_pos = tuple(i for i in range(input_count) if i not in static_positions)
+    device_index = next(
+        (
+            value.device.index or 0
+            for value in original_inputs
+            if isinstance(value, torch.Tensor) and value.device.type == "cuda"
+        ),
+        0,
+    )
+    get_raw_stream = torch._C._cuda_getCurrentRawStream
+    cu_memcpy_dtod_async = cuda.cuMemcpyDtoDAsync
+    cu_stream_cls = cuda.CUstream
+
+    phase = 0  # 0: first eager warmup, 1: capture on next call, 2: direct replay
+    graph: torch.cuda.CUDAGraph | None = None
+    captured_output: Any = None
+    runtime_state: Any = None
+    graph_states: tuple[Any, ...] = ()
+    static_pairs: list[tuple[int, torch.Tensor]] = []
+    static_ptrs: tuple[int, ...] = ()
+    dynamic_items: tuple[
+        tuple[int, torch.Tensor, int, int, torch.Size, tuple[int, ...], torch.dtype, torch.device, bool],
+        ...,
+    ] = ()
+    last_raw_stream = -1
+    last_cu_stream: Any = None
+
+    def wrapped(*args: Any) -> Any:
+        nonlocal phase, graph, captured_output, runtime_state, graph_states
+        nonlocal static_pairs, static_ptrs, dynamic_items, last_raw_stream, last_cu_stream
+
+        if not do_cudagraphs or len(args) != input_count:
+            return forward(*args)
+
+        if phase == 2:
+            for pos, expected in static_pairs:
+                if args[pos] is not expected:
+                    if not _same_static_buffers(args, static_pairs, static_ptrs):
+                        phase = 1
+                        break
+            else:
+                cu_stream = None
+                for (
+                    pos,
+                    cap,
+                    cap_ptr,
+                    nbytes,
+                    cap_shape,
+                    cap_stride,
+                    cap_dtype,
+                    cap_device,
+                    cap_contiguous,
+                ) in dynamic_items:
+                    arg = args[pos]
+                    if arg is cap:
+                        continue
+                    if (
+                        not isinstance(arg, torch.Tensor)
+                        or arg.shape != cap_shape
+                        or arg.stride() != cap_stride
+                        or arg.dtype != cap_dtype
+                        or arg.device != cap_device
+                    ):
+                        phase = 1
+                        break
+                    if nbytes:
+                        if cap_contiguous:
+                            if cu_stream is None:
+                                raw = get_raw_stream(device_index)
+                                if raw != last_raw_stream:
+                                    last_raw_stream = raw
+                                    last_cu_stream = cu_stream_cls(raw)
+                                cu_stream = last_cu_stream
+                            cu_memcpy_dtod_async(
+                                cap_ptr, arg.data_ptr(), nbytes, cu_stream
+                            )
+                        else:
+                            cap.copy_(arg)
+                else:
+                    for state in graph_states:
+                        state.graph_replayed()
+                    graph.replay()
+                    return captured_output
+
+        if phase == 0:
+            outputs = forward(*args)
+            runtime_state = getattr(inner_compiled, "megabake_runtime_state", None)
+            if runtime_state is not None:
+                phase = 1
+            return outputs
+
+        # phase == 1: capture a direct CUDA graph for these static buffers & shapes.
+        if not all(
+            isinstance(arg, torch.Tensor)
+            and arg.device.type == "cuda"
+            and (arg.device.index or 0) == device_index
+            for arg in args
+        ):
+            return forward(*args)
+
+        captured_static = tuple(args[pos] for pos in static_pos)
+        static_pairs = [(pos, tensor) for pos, tensor in zip(static_pos, captured_static, strict=True)]
+        static_ptrs = tuple(tensor.data_ptr() for tensor in captured_static)
+
+        captured_dynamic = []
+        items = []
+        for pos in dynamic_pos:
+            arg = args[pos]
+            cap = torch.empty_strided(
+                arg.shape, arg.stride(), dtype=arg.dtype, device=arg.device
+            )
+            cap.copy_(arg)
+            captured_dynamic.append(cap)
+            items.append(
+                (
+                    pos,
+                    cap,
+                    cap.data_ptr(),
+                    cap.nbytes if cap.is_contiguous() else 0,
+                    cap.shape,
+                    tuple(cap.stride()),
+                    cap.dtype,
+                    cap.device,
+                    cap.is_contiguous(),
+                )
+            )
+        dynamic_items = tuple(items)
+
+        capture_args = [None] * input_count
+        for pos, tensor in static_pairs:
+            capture_args[pos] = tensor
+        for pos, cap in zip(dynamic_pos, captured_dynamic, strict=True):
+            capture_args[pos] = cap
+
+        forward.megabake_prepare_runtime(*capture_args)
+        new_graph = torch.cuda.CUDAGraph()
+        with recording_graph_launches() as launched:
+            with torch.cuda.graph(new_graph):
+                captured_output = forward(*capture_args)
+            graph_states = tuple(dict.fromkeys(launched))
+        if not graph_states:
+            phase = 0
+            return forward(*args)
+        graph = new_graph
+        phase = 2
+        for state in graph_states:
+            state.graph_replayed()
+        graph.replay()
+        return captured_output
+
+    return _attach_cudagraph_attrs(wrapped, forward, do_cudagraphs)
 
 
 class GraphedCall:

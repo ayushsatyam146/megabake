@@ -218,7 +218,13 @@ class _RuntimeState:
 
     def graph_replayed(self) -> None:
         """Account for one replay of a graph that captured this state's launch."""
-        self._wrap_calls()
+        limit = getattr(self, "_wrap_call_limit", None)
+        if limit is None:
+            stride = max(self.generated.launch.barrier_epochs, 1)
+            limit = _MAX_EPOCH // (stride * self.plan.launch.grid_size)
+            self._wrap_call_limit = limit
+        if self._calls + 1 > limit:
+            self._wrap_calls()
         self._calls += 1
 
     def snapshot_bindings(self) -> None:

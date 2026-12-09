@@ -47,11 +47,14 @@ import cutlass
 import cutlass.cute as cute
 import cutlass.pipeline as pipeline
 from cutlass import BFloat16, Boolean, Float32, Int32, Int64, const_expr
+from cutlass._mlir.dialects import nvvm as _nvvm
 from cutlass.cute.nvgpu import cpasync
+from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.utils import LayoutEnum
 
 from quack import copy_utils
 from quack import sm90_utils as quack_sm90_utils
+from quack.gemm_base import Semaphore
 from quack.gemm_config import SplitKMode
 from quack.gemm_default_epi import GemmDefaultSm90
 from quack.pipeline import PipelineTmaAsync, make_pipeline_state
@@ -60,6 +63,11 @@ from quack.tile_scheduler import WorkTileInfo
 
 from ..runtime_ops import trap_if
 from .gemm import table_descriptor
+
+
+@dsl_user_op
+def _nanosleep(ns: Int32, *, loc=None, ip=None) -> None:
+    _nvvm.nanosleep(ns.ir_value(loc=loc, ip=ip), loc=loc, ip=ip)
 
 # Named barrier the 256 body threads meet at after the per-phase mbarrier
 # init and again before the phase returns. The megakernel uses 0 (CTA sync)
@@ -94,6 +102,91 @@ def quack_shared_storage(capacity: int):
 
 def _round_up(value: int, alignment: int = 1024) -> int:
     return -(-value // alignment) * alignment
+
+
+@cute.jit
+def _stream_k_init(
+    rotated_block: Int32,
+    workers: Int32,
+    total_tiles: Int32,
+    k_tile_total: Int32,
+):
+    """Hybrid Data-Parallel + Stream-K partition across ``workers`` CTAs.
+
+    Keeps full waves beyond the last wave-and-a-bit data-parallel (zero split
+    overhead) and splits the remaining ``sk_tiles * k_tile_total`` K-iterations
+    evenly across all CTAs.
+    """
+    dp_tiles = Int32(0)
+    if total_tiles > workers:
+        full_waves = total_tiles // workers
+        if full_waves > Int32(1):
+            dp_tiles = (full_waves - Int32(1)) * workers
+    sk_tiles = total_tiles - dp_tiles
+    total_sk_iters = sk_tiles * k_tile_total
+    base_iters = total_sk_iters // workers
+    rem_iters = total_sk_iters - base_iters * workers
+    extra_before = rotated_block if rotated_block < rem_iters else rem_iters
+    sk_start = rotated_block * base_iters + extra_before
+    extra_self = Int32(1) if rotated_block < rem_iters else Int32(0)
+    sk_end = sk_start + base_iters + extra_self
+    return dp_tiles, sk_start, sk_end
+
+
+@cute.jit
+def _stream_k_current(
+    dp_idx: Int32,
+    dp_tiles: Int32,
+    cur_end: Int32,
+    sk_start: Int32,
+    tiles_m: Int32,
+    k_total: Int32,
+):
+    """Current work slice for this CTA: DP tiles first, then Stream-K slices
+    in reverse K-order (CUTLASS 3.x Stream-K) so every CTA produces its
+    ``k_start == 0`` partial first and overlaps independent work with waits."""
+    valid = (dp_idx < dp_tiles) | (cur_end > sk_start)
+    tile = Int32(0)
+    k_start = Int32(0)
+    k_end = k_total
+    sk_tile = Int32(0)
+    if dp_idx < dp_tiles:
+        tile = dp_idx
+        k_start = Int32(0)
+        k_end = k_total
+        sk_tile = Int32(0)
+    elif cur_end > sk_start:
+        last_iter = cur_end - Int32(1)
+        sk_tile = last_iter // k_total
+        tile_base = sk_tile * k_total
+        k_end = cur_end - tile_base
+        lo = tile_base if tile_base > sk_start else sk_start
+        k_start = lo - tile_base
+        tile = dp_tiles + sk_tile
+    pid_n = tile // tiles_m
+    pid_m = tile - pid_n * tiles_m
+    k_count = k_end - k_start
+    return valid, pid_m, pid_n, k_start, k_count, k_end, sk_tile
+
+
+@cute.jit
+def _stream_k_advance(
+    dp_idx: Int32,
+    dp_tiles: Int32,
+    cur_end: Int32,
+    sk_start: Int32,
+    stride: Int32,
+    k_total: Int32,
+):
+    next_dp = dp_idx
+    next_cur = cur_end
+    if dp_idx < dp_tiles:
+        next_dp = dp_idx + stride
+    elif cur_end > sk_start:
+        last_iter = cur_end - Int32(1)
+        tile_base = (last_iter // k_total) * k_total
+        next_cur = tile_base if tile_base > sk_start else sk_start
+    return next_dp, next_cur
 
 
 class MegakernelTileScheduler:
@@ -218,8 +311,15 @@ class QuackGemmSm90(GemmDefaultSm90):
         mnk: tuple[int, int, int] | None = None,
         split_k: int = 1,
         split_k_mode: int = SplitKMode.SERIAL,
+        stream_k: bool = False,
+        fold: bool = False,
+        fold_width: int = 0,
+        fold_eps: float = 0.0,
+        fold_slots: int = 0,
+        fold_role: int = 3,
     ):
         assert not (paired and split_k > 1), "paired quack GEMMs are unsplit"
+        assert not (stream_k and split_k > 1), "stream_k and uniform split_k are mutually exclusive"
         tile_m = 128 if paired else 64
         super().__init__(
             Float32,
@@ -261,6 +361,27 @@ class QuackGemmSm90(GemmDefaultSm90):
         # get static layouts: shapes, tile counts and offsets are then
         # constants instead of kernel parameters the phase loop keeps live.
         self.mnk = mnk
+        self.stream_k = bool(stream_k)
+        self.fold = bool(fold)
+        self.fold_role = int(fold_role) if self.fold else 0
+        self.fold_produces = bool(self.fold_role & 1)
+        self.fold_consumes = bool(self.fold_role & 2)
+        self.fold_width = int(fold_width)
+        self.fold_eps = float(fold_eps)
+        self.fold_slots = int(fold_slots)
+        # Producer stages a (tile_n, 64) BF16 tile of h (~4 KiB); consumer
+        # needs only tile_n FP32 scales (128 B).
+        self.fold_h_elems = tile_n * 64 if self.fold_produces else 0
+        self.fold_bytes = (
+            _round_up(self.fold_h_elems * 2)
+            if self.fold_produces
+            else (_round_up(tile_n * 4) if self.fold_consumes else 0)
+        )
+        self.fold_lanes = min(32, max(1, 128 // tile_n)) if self.fold_consumes else 1
+        self.fold_levels = self.fold_lanes.bit_length() - 1
+        self._sFoldScale = None
+        self._sFoldH = None
+        self._fold_state = None
         self.shared_storage = quack_shared_storage(capacity)
         # Rows of one output (D) tile: a paired tile's halves make one.
         self.out_tile_m = 64
@@ -270,7 +391,7 @@ class QuackGemmSm90(GemmDefaultSm90):
         """quack's stage heuristic within the lent capacity (its smem budget
         argument is the device's; the mbarriers live outside ``data``)."""
         args = list(args)
-        args[7] = self.capacity + 1024
+        args[7] = self.capacity - self.fold_bytes + 1024
         return GemmDefaultSm90._compute_stages.__func__(type(self), *args, **kwargs)
 
     def _configure(self):
@@ -300,9 +421,10 @@ class QuackGemmSm90(GemmDefaultSm90):
         a_bytes = cute.size_in_bytes(BFloat16, cute.slice_(self.a_smem_layout_staged, (None, None, 0)))
         b_bytes = cute.size_in_bytes(BFloat16, cute.slice_(self.b_smem_layout_staged, (None, None, 0)))
         self.num_tma_load_bytes = a_bytes + b_bytes
-        # Byte offsets in the lent ``data``: D stages, C stages, A, then B.
-        self.d_offset = 0
-        self.c_offset = _round_up(cute.cosize(self.epi_smem_layout_staged) * 2)
+        # Byte offsets in the lent ``data``: optional fold buffer, D, C, A, B.
+        self.fold_offset = 0
+        self.d_offset = self.fold_bytes
+        self.c_offset = self.d_offset + _round_up(cute.cosize(self.epi_smem_layout_staged) * 2)
         self.a_offset = self.c_offset + (
             _round_up(cute.cosize(self.epi_c_smem_layout_staged) * 2) if self.c_operand is not None else 0
         )
@@ -470,14 +592,29 @@ class QuackGemmSm90(GemmDefaultSm90):
         outs = super().epi_visit_subtile(params, epi_loop_tensors, tRS_rD, None)
         if const_expr(self._has_element_epilogue()):
             tDcD, tile_coord_mnkl, state = epi_loop_tensors["_megabake"]
+            fold_mode = (
+                self._fold_state()[0]
+                if const_expr(self.fold and self._fold_state is not None)
+                else Int32(0)
+            )
+            s_fold_scale = self._sFoldScale if const_expr(self.fold_consumes) else None
+            s_fold_h = self._sFoldH if const_expr(self.fold_produces) else None
             for i in cutlass.range_constexpr(cute.size(tRS_rD)):
                 coord = tDcD[i]
                 feature = tile_coord_mnkl[0] * self.cta_tile_shape_mnk[0] + coord[0]
                 token = tile_coord_mnkl[1] * self.cta_tile_shape_mnk[1] + coord[1]
+                val = tRS_rD[i]
+                if const_expr(self.fold_consumes and self._fold_state is not None):
+                    if fold_mode == Int32(2):
+                        val = val * s_fold_scale[coord[1]]
                 element_state = state
                 if const_expr(self.c_operand is not None):
                     element_state = self._with_c(state, tRS_rC[i])
-                tRS_rD[i] = self._finish(tRS_rD[i], Float32(0.0), token, feature, element_state)
+                out_val = self._finish(val, Float32(0.0), token, feature, element_state)
+                tRS_rD[i] = out_val
+                if const_expr(self.fold_produces and self._fold_state is not None):
+                    if fold_mode == Int32(1):
+                        s_fold_h[coord[1] * Int32(64) + coord[0]] = out_val.to(BFloat16)
         return outs
 
     def _with_c(self, state, value):
@@ -492,7 +629,153 @@ class QuackGemmSm90(GemmDefaultSm90):
         return kind, tensors, bias, extent_m, extent_n
 
     def _has_element_epilogue(self) -> bool:
-        return len(self.epilogues) > 0 or self.bias_features > 0
+        return len(self.epilogues) > 0 or self.bias_features > 0 or self.fold
+
+    @cute.jit
+    def _fold_scales(self, fold_words, fold, tidx: Int32):
+        """Consumer (mode 2): compute rsqrt(mean(h^2) + eps) per token row into
+        ``fold_words[0..tile_n-1]`` from the producer's FP32 tile partials."""
+        _, partials, base, count, _, _ = fold
+        lanes = self.fold_lanes
+        per = -(-self.fold_slots // lanes)
+        token = tidx // Int32(lanes)
+        part = tidx - token * Int32(lanes)
+        if token < Int32(self.cta_tile_shape_mnk[1]):
+            first = base + token * count + part * Int32(per)
+            last = base + token * count + count - Int32(1)
+            values = cute.make_rmem_tensor(cute.make_layout(per), Float32)
+            for j in cutlass.range_constexpr(per):
+                idx = first + Int32(j)
+                if idx > last:
+                    idx = last
+                values[j] = cute.arch.load(partials.iterator + idx, Float32, cop="cg")
+            total = Float32(0.0)
+            for j in cutlass.range_constexpr(per):
+                if part * Int32(per) + Int32(j) < count:
+                    total = total + values[j]
+            for level in cutlass.range_constexpr(self.fold_levels):
+                total = total + cute.arch.shuffle_sync_bfly(total, offset=1 << level)
+            if part == Int32(0):
+                fold_words[token] = cute.rsqrt(
+                    total / Float32(self.fold_width) + Float32(self.fold_eps)
+                )
+        self.epilogue_barrier.arrive_and_wait()
+
+    @cute.jit
+    def _fold_finish(self, sH, fold, tidx: Int32, tile_coord_mnkl):
+        """Producer (mode 1): 128-bit vectorized BF16(h * w) global store +
+        8-lane warp-reduced sum(h^2) per token from the (tile_n, 64) BF16 tile
+        staged in ``sH`` (already synchronized by ``epilogue()``'s barrier)."""
+        _, partials, base, count, weight_address, folded_address = fold
+        feat_base = tile_coord_mnkl[0] * Int32(64)
+        tok_base = tile_coord_mnkl[1] * Int32(self.cta_tile_shape_mnk[1])
+        aligned_vec = (
+            (feat_base + Int32(64) <= self._extent_m)
+            & ((self._extent_m % Int32(8)) == Int32(0))
+            & ((folded_address % Int64(16)) == Int64(0))
+            & ((weight_address % Int64(16)) == Int64(0))
+        )
+        if aligned_vec:
+            g_row = tidx >> Int32(3)
+            g_lane = tidx & Int32(7)
+            f_off = feat_base + g_lane * Int32(8)
+            w_vec = cute.make_tensor(
+                cute.make_ptr(
+                    BFloat16,
+                    weight_address + Int64(f_off) * Int64(2),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                cute.make_layout(8),
+            ).load()
+            w_f = cute.make_rmem_tensor(cute.make_layout(8), Float32)
+            for k in cutlass.range_constexpr(8):
+                w_f[k] = w_vec[k].to(Float32)
+            out_vec = cute.make_rmem_tensor(cute.make_layout(8), BFloat16)
+            for t in cutlass.range(g_row, self.cta_tile_shape_mnk[1], 16, unroll=1):
+                token = tok_base + t
+                if token < self._extent_n:
+                    h_base = t * Int32(64) + g_lane * Int32(8)
+                    sq = Float32(0.0)
+                    for k in cutlass.range_constexpr(8):
+                        hk = sH[h_base + Int32(k)].to(Float32)
+                        sq = sq + hk * hk
+                        out_vec[k] = (hk * w_f[k]).to(BFloat16)
+                    dst_addr = (
+                        folded_address
+                        + (Int64(token) * Int64(self._extent_m) + Int64(f_off)) * Int64(2)
+                    )
+                    cute.make_tensor(
+                        cute.make_ptr(BFloat16, dst_addr, cute.AddressSpace.gmem, assumed_align=16),
+                        cute.make_layout(8),
+                    ).store(out_vec.load())
+                    sq = sq + cute.arch.shuffle_sync_bfly(sq, offset=4)
+                    sq = sq + cute.arch.shuffle_sync_bfly(sq, offset=2)
+                    sq = sq + cute.arch.shuffle_sync_bfly(sq, offset=1)
+                    if g_lane == Int32(0):
+                        cute.arch.store(
+                            partials.iterator + base + token * count + tile_coord_mnkl[0],
+                            sq,
+                            cop="cg",
+                        )
+        else:
+            warp = tidx >> Int32(5)
+            lane = tidx & Int32(31)
+            f0 = feat_base + lane
+            f1 = feat_base + lane + Int32(32)
+            v0 = f0 < self._extent_m
+            v1 = f1 < self._extent_m
+            w0 = (
+                cute.make_tensor(
+                    cute.make_ptr(
+                        BFloat16,
+                        weight_address + Int64(f0) * Int64(2),
+                        cute.AddressSpace.gmem,
+                        assumed_align=2,
+                    ),
+                    cute.make_layout(1),
+                )[0].to(Float32)
+                if v0
+                else Float32(0.0)
+            )
+            w1 = (
+                cute.make_tensor(
+                    cute.make_ptr(
+                        BFloat16,
+                        weight_address + Int64(f1) * Int64(2),
+                        cute.AddressSpace.gmem,
+                        assumed_align=2,
+                    ),
+                    cute.make_layout(1),
+                )[0].to(Float32)
+                if v1
+                else Float32(0.0)
+            )
+            for t in cutlass.range(warp, self.cta_tile_shape_mnk[1], 4, unroll=1):
+                token = tok_base + t
+                if token < self._extent_n:
+                    h0 = sH[t * Int32(64) + lane].to(Float32)
+                    h1 = sH[t * Int32(64) + lane + Int32(32)].to(Float32)
+                    row_addr = folded_address + Int64(token) * Int64(self._extent_m) * Int64(2)
+                    if v0:
+                        cute.make_tensor(
+                            cute.make_ptr(BFloat16, row_addr + Int64(f0) * Int64(2), cute.AddressSpace.gmem, assumed_align=2),
+                            cute.make_layout(1),
+                        )[0] = (h0 * w0).to(BFloat16)
+                    if v1:
+                        cute.make_tensor(
+                            cute.make_ptr(BFloat16, row_addr + Int64(f1) * Int64(2), cute.AddressSpace.gmem, assumed_align=2),
+                            cute.make_layout(1),
+                        )[0] = (h1 * w1).to(BFloat16)
+                    sq = (h0 * h0 if v0 else Float32(0.0)) + (h1 * h1 if v1 else Float32(0.0))
+                    sq = cute.arch.warp_reduction_sum(sq)
+                    if lane == Int32(0):
+                        cute.arch.store(
+                            partials.iterator + base + token * count + tile_coord_mnkl[0],
+                            sq,
+                            cop="cg",
+                        )
+        self.epilogue_barrier.arrive_and_wait()
 
     def _phase_epilogue(self):
         """This phase's (kind, tensors, bias, extents) for ``_finish``."""
@@ -553,6 +836,7 @@ class QuackGemmSm90(GemmDefaultSm90):
         tile_scheduler,
         tidx,
         is_tma_warp,
+        sk_state=None,
     ):
         """One 64-row D tile from a 128-row paired accumulator: quack's
         epilogue steps (R2S, fence, barrier, TMA store) per (64, epi_n)
@@ -573,26 +857,186 @@ class QuackGemmSm90(GemmDefaultSm90):
         )
         state = self._phase_epilogue()
         epi_n = self.cta_tile_shape_mnk[1] // self.epi_tile[1]
-        for n in cutlass.range_constexpr(epi_n):
-            self.epi_load_acc_subtile(tRS_rAcc, tRS_rD, (0, n))
-            self.epi_load_acc_subtile(tRS_rAcc, r_up, (1, n))
-            tDcD_n = tDcD[None, None, None, 0, n]
-            for i in cutlass.range_constexpr(cute.size(tRS_rD)):
-                coord = tDcD_n[i]
-                feature = tile_coord_mnkl[0] * 64 + coord[0]
-                token = tile_coord_mnkl[1] * self.cta_tile_shape_mnk[1] + coord[1]
-                tRS_rD[i] = self._finish(tRS_rD[i], r_up[i], token, feature, state)
-            r_out.store(tRS_rD.load().to(self.d_dtype))
-            epi_buffer = (tile_scheduler.num_tiles_executed * epi_n + n) % self.epi_stage
-            if is_tma_warp:
-                epi_store_pipeline.producer_acquire()
-            self.epilogue_barrier.arrive_and_wait()
-            cute.copy(tiled_copy_r2s, r_out, tRS_sD[None, None, None, epi_buffer])
-            cute.arch.fence_view_async_shared()
-            self.epilogue_barrier.arrive_and_wait()
-            if is_tma_warp:
-                copy_D(src_idx=epi_buffer, dst_idx=(0, n))
-                epi_store_pipeline.producer_commit()
+        if const_expr(sk_state is not None):
+            floats, counters, float_base, counter_base, sk_tile, k_start, k_end, k_tile_total = sk_state
+            tile_elems = self.cta_tile_shape_mnk[0] * self.cta_tile_shape_mnk[1]
+            num_epi_threads = self.num_epi_warps * cute.arch.WARP_SIZE
+            frag_elems = cute.size(tRS_rD)
+            ws_ptr = cute.make_ptr(
+                Float32,
+                (floats.iterator + float_base).toint() + Int64(sk_tile) * Int64(tile_elems) * 4,
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            )
+            sem_ptr = cute.make_ptr(
+                Int32,
+                (counters.iterator + counter_base + sk_tile).toint(),
+                cute.AddressSpace.gmem,
+                assumed_align=4,
+            )
+            sem = Semaphore(sem_ptr, tidx, sync=self.epilogue_barrier)
+            if k_end < k_tile_total:
+                sem.wait_eq(k_start, skip_zero=True)
+                for n in cutlass.range_constexpr(epi_n):
+                    self.epi_load_acc_subtile(tRS_rAcc, tRS_rD, (0, n))
+                    self.epi_load_acc_subtile(tRS_rAcc, r_up, (1, n))
+                    base_0 = ws_ptr + n * num_epi_threads * frag_elems
+                    base_1 = ws_ptr + (epi_n + n) * num_epi_threads * frag_elems
+                    if k_start == Int32(0):
+                        self._frag_stripe_op("store", base_0, tidx, num_epi_threads, tRS_rD)
+                        self._frag_stripe_op("store", base_1, tidx, num_epi_threads, r_up)
+                    else:
+                        self._frag_stripe_op("red_add", base_0, tidx, num_epi_threads, tRS_rD)
+                        self._frag_stripe_op("red_add", base_1, tidx, num_epi_threads, r_up)
+                sem.release_store(k_end)
+            else:
+                if k_start > Int32(0):
+                    sem.wait_eq(k_start)
+                for n in cutlass.range_constexpr(epi_n):
+                    self.epi_load_acc_subtile(tRS_rAcc, tRS_rD, (0, n))
+                    self.epi_load_acc_subtile(tRS_rAcc, r_up, (1, n))
+                    if k_start > Int32(0):
+                        self._frag_stripe_op(
+                            "load_add",
+                            ws_ptr + n * num_epi_threads * frag_elems,
+                            tidx,
+                            num_epi_threads,
+                            tRS_rD,
+                        )
+                        self._frag_stripe_op(
+                            "load_add",
+                            ws_ptr + (epi_n + n) * num_epi_threads * frag_elems,
+                            tidx,
+                            num_epi_threads,
+                            r_up,
+                        )
+                    tDcD_n = tDcD[None, None, None, 0, n]
+                    fold_mode = self._fold_state()[0] if const_expr(self.fold_consumes and self._fold_state is not None) else Int32(0)
+                    s_fold_scale = self._sFoldScale if const_expr(self.fold_consumes) else None
+                    for i in cutlass.range_constexpr(cute.size(tRS_rD)):
+                        coord = tDcD_n[i]
+                        feature = tile_coord_mnkl[0] * 64 + coord[0]
+                        token = tile_coord_mnkl[1] * self.cta_tile_shape_mnk[1] + coord[1]
+                        v0 = tRS_rD[i]
+                        v1 = r_up[i]
+                        if const_expr(self.fold_consumes and self._fold_state is not None):
+                            if fold_mode == Int32(2):
+                                sc = s_fold_scale[coord[1]]
+                                v0 = v0 * sc
+                                v1 = v1 * sc
+                        tRS_rD[i] = self._finish(v0, v1, token, feature, state)
+                    r_out.store(tRS_rD.load().to(self.d_dtype))
+                    epi_buffer = (tile_scheduler.num_tiles_executed * epi_n + n) % self.epi_stage
+                    if is_tma_warp:
+                        epi_store_pipeline.producer_acquire()
+                    self.epilogue_barrier.arrive_and_wait()
+                    cute.copy(tiled_copy_r2s, r_out, tRS_sD[None, None, None, epi_buffer])
+                    cute.arch.fence_view_async_shared()
+                    self.epilogue_barrier.arrive_and_wait()
+                    if is_tma_warp:
+                        copy_D(src_idx=epi_buffer, dst_idx=(0, n))
+                        epi_store_pipeline.producer_commit()
+                if k_start > Int32(0):
+                    sem.release_store(Int32(0))
+                    if is_tma_warp:
+                        epi_store_pipeline.producer_tail()
+        else:
+            for n in cutlass.range_constexpr(epi_n):
+                self.epi_load_acc_subtile(tRS_rAcc, tRS_rD, (0, n))
+                self.epi_load_acc_subtile(tRS_rAcc, r_up, (1, n))
+                tDcD_n = tDcD[None, None, None, 0, n]
+                fold_mode = self._fold_state()[0] if const_expr(self.fold_consumes and self._fold_state is not None) else Int32(0)
+                s_fold_scale = self._sFoldScale if const_expr(self.fold_consumes) else None
+                for i in cutlass.range_constexpr(cute.size(tRS_rD)):
+                    coord = tDcD_n[i]
+                    feature = tile_coord_mnkl[0] * 64 + coord[0]
+                    token = tile_coord_mnkl[1] * self.cta_tile_shape_mnk[1] + coord[1]
+                    v0 = tRS_rD[i]
+                    v1 = r_up[i]
+                    if const_expr(self.fold_consumes and self._fold_state is not None):
+                        if fold_mode == Int32(2):
+                            sc = s_fold_scale[coord[1]]
+                            v0 = v0 * sc
+                            v1 = v1 * sc
+                    tRS_rD[i] = self._finish(v0, v1, token, feature, state)
+                r_out.store(tRS_rD.load().to(self.d_dtype))
+                epi_buffer = (tile_scheduler.num_tiles_executed * epi_n + n) % self.epi_stage
+                if is_tma_warp:
+                    epi_store_pipeline.producer_acquire()
+                self.epilogue_barrier.arrive_and_wait()
+                cute.copy(tiled_copy_r2s, r_out, tRS_sD[None, None, None, epi_buffer])
+                cute.arch.fence_view_async_shared()
+                self.epilogue_barrier.arrive_and_wait()
+                if is_tma_warp:
+                    copy_D(src_idx=epi_buffer, dst_idx=(0, n))
+                    epi_store_pipeline.producer_commit()
+
+    @cute.jit
+    def _stream_k_epilogue(
+        self,
+        epi_fn,
+        load_acc_subtile,
+        tRS_rD,
+        epi_read_state,
+        epi_producer_state,
+        epi_store_pipeline,
+        tidx,
+        is_tma_warp,
+        sk_state,
+    ):
+        """Stream-K finalization around ``epi_fn`` for unpaired GEMMs."""
+        floats, counters, float_base, counter_base, sk_tile, k_start, k_end, k_tile_total = sk_state
+        tile_elems = self.cta_tile_shape_mnk[0] * self.cta_tile_shape_mnk[1]
+        num_epi_threads = self.num_epi_warps * cute.arch.WARP_SIZE
+        frag_elems = cute.size(tRS_rD)
+        epi_tile_shape = cute.zipped_divide(
+            cute.make_layout(self.cta_tile_shape_mnk[:2]), self.epi_tile
+        ).shape[1]
+        epi_tile_layout = cute.make_ordered_layout(
+            epi_tile_shape, order=(0, 1) if const_expr(self.epi_m_major) else (1, 0)
+        )
+        ws_ptr = cute.make_ptr(
+            Float32,
+            (floats.iterator + float_base).toint() + Int64(sk_tile) * Int64(tile_elems) * 4,
+            cute.AddressSpace.gmem,
+            assumed_align=16,
+        )
+        sem_ptr = cute.make_ptr(
+            Int32,
+            (counters.iterator + counter_base + sk_tile).toint(),
+            cute.AddressSpace.gmem,
+            assumed_align=4,
+        )
+        sem = Semaphore(sem_ptr, tidx, sync=self.epilogue_barrier)
+        if k_end < k_tile_total:
+            sem.wait_eq(k_start, skip_zero=True)
+            for epi_idx in cutlass.range_constexpr(cute.size(epi_tile_shape)):
+                epi_coord = epi_tile_layout.get_hier_coord(epi_idx)
+                load_acc_subtile(tRS_rD, epi_coord)
+                frag_base = ws_ptr + epi_idx * num_epi_threads * frag_elems
+                if k_start == Int32(0):
+                    self._frag_stripe_op("store", frag_base, tidx, num_epi_threads, tRS_rD)
+                else:
+                    self._frag_stripe_op("red_add", frag_base, tidx, num_epi_threads, tRS_rD)
+            sem.release_store(k_end)
+        else:
+            if k_start > Int32(0):
+                sem.wait_eq(k_start)
+
+            def load_acc_maybe_fold(tRS_rD_, epi_coord, **kwargs):
+                load_acc_subtile(tRS_rD_, epi_coord, **kwargs)
+                if k_start > Int32(0):
+                    epi_idx = cute.crd2idx(epi_coord, epi_tile_layout)
+                    frag_base = ws_ptr + epi_idx * num_epi_threads * cute.size(tRS_rD_)
+                    self._frag_stripe_op("load_add", frag_base, tidx, num_epi_threads, tRS_rD_)
+
+            epi_read_state, epi_producer_state = epi_fn(load_acc_maybe_fold)
+            if k_start > Int32(0):
+                sem.release_store(Int32(0))
+                if const_expr(epi_store_pipeline is not None):
+                    if is_tma_warp:
+                        epi_store_pipeline.producer_tail()
+        return epi_read_state, epi_producer_state
 
     # ---------------------------------------------------------------- shell
     def _split_epilogue_params(self, split_state, tiles_m, tiles_n):
@@ -671,6 +1115,8 @@ class QuackGemmSm90(GemmDefaultSm90):
         epilogue_state=None,
         publish=None,
         prefetch=None,
+        fold_state=None,
+        caller_syncs: cutlass.Constexpr = False,
     ):
         """One table-launched GEMM phase on the 256 body threads: warps 0-3
         run quack's MMA and epilogue, warp 4 its TMA loads. ``descriptors``
@@ -686,12 +1132,13 @@ class QuackGemmSm90(GemmDefaultSm90):
         M, row stride bytes, row bytes); this phase's idle warps warm those
         weight rows into L2 while the mainloop runs."""
         if const_expr(publish is not None):
-            trap_if(publish[1] != 0)
+            trap_if(publish[1] < 0)
         tma_atom_a, mA_mkl, tma_atom_b, mB_nkl, tma_atom_d, mD_mnl = prepared[:6]
         has_c = const_expr(self.c_operand is not None)
         self._configure()
         self._epilogue_state = epilogue_state
         self._bias_address = bias_address
+        self._fold_state = fold_state
         self._extent_m = cute.size(mD_mnl, mode=[0])
         self._extent_n = cute.size(mD_mnl, mode=[1])
         # Slot 3 is the second A of a paired GEMM, C of one with a C operand.
@@ -702,8 +1149,18 @@ class QuackGemmSm90(GemmDefaultSm90):
         tidx, _, _ = cute.arch.thread_idx()
         _, _, workers = cute.arch.grid_dim()
 
-        # The lent shared memory: per-phase mbarriers, D, A and B stages.
+        # The lent shared memory: per-phase mbarriers, optional fold buffer, D, A and B stages.
         data = storage.data.data_ptr()
+        if const_expr(self.fold_produces):
+            self._sFoldH = cute.make_tensor(
+                cute.recast_ptr(data + self.fold_offset, dtype=BFloat16),
+                cute.make_layout(self.fold_h_elems),
+            )
+        if const_expr(self.fold_consumes):
+            self._sFoldScale = cute.make_tensor(
+                cute.recast_ptr(data + self.fold_offset, dtype=Float32),
+                cute.make_layout(self.cta_tile_shape_mnk[1]),
+            )
         sD = cute.make_tensor(
             cute.recast_ptr(data + self.d_offset, self.epi_smem_layout_staged.inner, dtype=BFloat16),
             self.epi_smem_layout_staged.outer,
@@ -765,51 +1222,149 @@ class QuackGemmSm90(GemmDefaultSm90):
                 # Earlier phases wrote the activation with generic stores
                 # before the grid barrier; order them before TMA reads.
                 cute.arch.fence_proxy("async.global")
-                tile_scheduler = TileSchedulerCls()
-                work_tile = tile_scheduler.initial_work_tile_info()
                 ab_producer_state = make_pipeline_state(pipeline.PipelineUserType.Producer, self.ab_stage)
-                while work_tile.is_valid_tile:
-                    tile_coord_mnkl = work_tile.tile_idx
-                    # (64, bK, RestK) weight rows of this tile
-                    gA_mk = cute.local_tile(
-                        mA_mkl[None, None, 0], (64, self.cta_tile_shape_mnk[2]), (tile_coord_mnkl[0], None)
+                if const_expr(self.stream_k):
+                    dp_tiles, sk_start, sk_end = _stream_k_init(
+                        rotated_block, workers, tiles_m * tiles_n, k_tile_total
                     )
-                    copy_A = copy_utils.tma_get_block_copy_fn(
-                        tma_atom_a, src_tensor=gA_mk, dst_tensor=sA_tma, tma_desc_ptr=desc_a
+                    dp_idx = rotated_block
+                    cur_end = sk_end
+                    valid, pid_m, pid_n, k_start, k_count, k_end, sk_tile = _stream_k_current(
+                        dp_idx, dp_tiles, cur_end, sk_start, tiles_m, k_tile_total
                     )
-                    copy_A2 = None
-                    if const_expr(self.paired):
-                        copy_gate = copy_A
-                        copy_up = copy_utils.tma_get_block_copy_fn(
-                            tma_atom_a, src_tensor=gA_mk, dst_tensor=sA_tma, tma_desc_ptr=desc_a2
+                    while valid:
+                        gA_mk = cute.local_tile(
+                            mA_mkl[None, None, 0], (64, self.cta_tile_shape_mnk[2]), (pid_m, None)
                         )
+                        copy_A = copy_utils.tma_get_block_copy_fn(
+                            tma_atom_a, src_tensor=gA_mk, dst_tensor=sA_tma, tma_desc_ptr=desc_a
+                        )
+                        copy_A2 = None
+                        if const_expr(self.paired):
+                            copy_gate = copy_A
+                            copy_up = copy_utils.tma_get_block_copy_fn(
+                                tma_atom_a, src_tensor=gA_mk, dst_tensor=sA_tma, tma_desc_ptr=desc_a2
+                            )
 
-                        def copy_A(src_idx, dst_idx, **kwargs):
-                            copy_gate(src_idx, 2 * dst_idx, **kwargs)
+                            def copy_A(src_idx, dst_idx, **kwargs):
+                                copy_gate(src_idx, 2 * dst_idx, **kwargs)
 
-                        def copy_A2(src_idx, dst_idx, **kwargs):
-                            copy_up(src_idx, 2 * dst_idx + 1, **kwargs)
+                            def copy_A2(src_idx, dst_idx, **kwargs):
+                                copy_up(src_idx, 2 * dst_idx + 1, **kwargs)
 
-                    gB_nk = cute.local_tile(
-                        mB_nkl[None, None, 0],
-                        (self.cta_tile_shape_mnk[1], self.cta_tile_shape_mnk[2]),
-                        (tile_coord_mnkl[1], None),
-                    )
-                    copy_B = copy_utils.tma_get_block_copy_fn(
-                        tma_atom_b, src_tensor=gB_nk, dst_tensor=sB, tma_desc_ptr=desc_b
-                    )
-                    k_start, k_count = tile_scheduler.get_split_k_tile_range(
-                        k_tile_total, tile_coord_mnkl[2]
-                    )
-                    ab_producer_state = self.load_tma(
-                        ab_pipeline,
-                        ab_producer_state,
-                        [copy_A, copy_A2, copy_B],
-                        k_count,
-                        k_tile_start=k_start,
-                    )
-                    tile_scheduler.advance_to_next_work()
-                    work_tile = tile_scheduler.get_current_work()
+                        gB_nk = cute.local_tile(
+                            mB_nkl[None, None, 0],
+                            (self.cta_tile_shape_mnk[1], self.cta_tile_shape_mnk[2]),
+                            (pid_n, None),
+                        )
+                        copy_B = copy_utils.tma_get_block_copy_fn(
+                            tma_atom_b, src_tensor=gB_nk, dst_tensor=sB, tma_desc_ptr=desc_b
+                        )
+                        ab_producer_state = self.load_tma(
+                            ab_pipeline,
+                            ab_producer_state,
+                            [copy_A, copy_A2, copy_B],
+                            k_count,
+                            k_tile_start=k_start,
+                        )
+                        dp_idx, cur_end = _stream_k_advance(
+                            dp_idx, dp_tiles, cur_end, sk_start, workers, k_tile_total
+                        )
+                        valid, pid_m, pid_n, k_start, k_count, k_end, sk_tile = _stream_k_current(
+                            dp_idx, dp_tiles, cur_end, sk_start, tiles_m, k_tile_total
+                        )
+                else:
+                    tile_scheduler = TileSchedulerCls()
+                    work_tile = tile_scheduler.initial_work_tile_info()
+                    while work_tile.is_valid_tile:
+                        tile_coord_mnkl = work_tile.tile_idx
+                        # (64, bK, RestK) weight rows of this tile
+                        gA_mk = cute.local_tile(
+                            mA_mkl[None, None, 0], (64, self.cta_tile_shape_mnk[2]), (tile_coord_mnkl[0], None)
+                        )
+                        copy_A = copy_utils.tma_get_block_copy_fn(
+                            tma_atom_a, src_tensor=gA_mk, dst_tensor=sA_tma, tma_desc_ptr=desc_a
+                        )
+                        copy_A2 = None
+                        if const_expr(self.paired):
+                            copy_gate = copy_A
+                            copy_up = copy_utils.tma_get_block_copy_fn(
+                                tma_atom_a, src_tensor=gA_mk, dst_tensor=sA_tma, tma_desc_ptr=desc_a2
+                            )
+
+                            def copy_A(src_idx, dst_idx, **kwargs):
+                                copy_gate(src_idx, 2 * dst_idx, **kwargs)
+
+                            def copy_A2(src_idx, dst_idx, **kwargs):
+                                copy_up(src_idx, 2 * dst_idx + 1, **kwargs)
+
+                        gB_nk = cute.local_tile(
+                            mB_nkl[None, None, 0],
+                            (self.cta_tile_shape_mnk[1], self.cta_tile_shape_mnk[2]),
+                            (tile_coord_mnkl[1], None),
+                        )
+                        copy_B = copy_utils.tma_get_block_copy_fn(
+                            tma_atom_b, src_tensor=gB_nk, dst_tensor=sB, tma_desc_ptr=desc_b
+                        )
+                        k_start, k_count = tile_scheduler.get_split_k_tile_range(
+                            k_tile_total, tile_coord_mnkl[2]
+                        )
+                        k_done = Int32(0)
+                        while k_done < k_count:
+                            chunk = k_count - k_done
+                            if const_expr(publish is not None):
+                                if publish[1] >= Int32(2):
+                                    wait_target = publish[1] - Int32(1)
+                                    check_n = chunk if chunk < Int32(32) else Int32(32)
+                                    min_chunk = (
+                                        Int32(8) if wait_target == Int32(1) else Int32(4)
+                                    )
+                                    if check_n < min_chunk:
+                                        min_chunk = check_n
+                                    wait_counters, _, wait_base = publish
+                                    lane = cute.arch.lane_idx()
+                                    wait_tile = k_start + k_done + lane
+                                    wait_seen = wait_target
+                                    if lane < check_n:
+                                        wait_seen = cute.arch.load(
+                                            wait_counters.iterator + wait_base + wait_tile,
+                                            Int32,
+                                            sem="acquire",
+                                            scope="gpu",
+                                        )
+                                    while cute.arch.vote_any_sync(
+                                        (lane < min_chunk) & (wait_seen < wait_target)
+                                    ):
+                                        _nanosleep(Int32(64))
+                                        if lane < check_n:
+                                            wait_seen = cute.arch.load(
+                                                wait_counters.iterator + wait_base + wait_tile,
+                                                Int32,
+                                                sem="acquire",
+                                                scope="gpu",
+                                            )
+                                    # Consume the entire contiguous ready prefix up to 32 tiles.
+                                    not_ready = Int32(
+                                        cute.arch.vote_ballot_sync(
+                                            (lane < check_n) & (wait_seen < wait_target)
+                                        )
+                                    )
+                                    if not_ready == Int32(0):
+                                        chunk = check_n
+                                    else:
+                                        lsb = not_ready & (Int32(0) - not_ready)
+                                        chunk = Int32(31) - Int32(cute.arch.clz(lsb))
+                                    cute.arch.fence_proxy("async.global")
+                            ab_producer_state = self.load_tma(
+                                ab_pipeline,
+                                ab_producer_state,
+                                [copy_A, copy_A2, copy_B],
+                                chunk,
+                                k_tile_start=k_start + k_done,
+                            )
+                            k_done = k_done + chunk
+                        tile_scheduler.advance_to_next_work()
+                        work_tile = tile_scheduler.get_current_work()
                 ab_pipeline.producer_tail(ab_producer_state)
             if const_expr(has_c):
                 if warp_idx == self.ab_load_warp_id + 1:
@@ -819,40 +1374,80 @@ class QuackGemmSm90(GemmDefaultSm90):
                     tma_atom_c, mC_mnl = prepared[6:]
                     cpasync.fence_tma_desc_acquire(desc_c)
                     cute.arch.fence_proxy("async.global")
-                    tile_scheduler = TileSchedulerCls()
-                    work_tile = tile_scheduler.initial_work_tile_info()
                     epi_producer_state = make_pipeline_state(
                         pipeline.PipelineUserType.Producer, self.epi_c_stage
                     )
-                    while work_tile.is_valid_tile:
-                        tile_coord_mnkl = work_tile.tile_idx
-                        if const_expr(self.split_k == 1) or (
-                            tile_coord_mnkl[2] == self.split_k - 1
-                        ):
-                            gC = cute.local_tile(
-                                mC_mnl[None, None, 0],
-                                (self.out_tile_m, self.cta_tile_shape_mnk[1]),
-                                (tile_coord_mnkl[0], tile_coord_mnkl[1]),
-                            )
-                            copy_C_fn, _, _ = copy_utils.tma_get_copy_fn(
-                                tma_atom_c,
-                                cta_coord=0,
-                                cta_layout=cute.make_layout(1),
-                                src_tensor=cute.zipped_divide(gC, self.epi_tile),
-                                dst_tensor=sC,
-                                tma_desc_ptr=desc_c,
-                            )
-                            copy_C = copy_utils.tma_producer_copy_fn(copy_C_fn, epi_pipeline)
-                            for epi_idx in cutlass.range_constexpr(epi_tile_num):
-                                epi_pipeline.producer_acquire(epi_producer_state)
-                                copy_C(
-                                    src_idx=epi_tile_layout.get_hier_coord(epi_idx),
-                                    producer_state=epi_producer_state,
+                    if const_expr(self.stream_k):
+                        dp_tiles, sk_start, sk_end = _stream_k_init(
+                            rotated_block, workers, tiles_m * tiles_n, k_tile_total
+                        )
+                        dp_idx = rotated_block
+                        cur_end = sk_end
+                        valid, pid_m, pid_n, k_start, k_count, k_end, sk_tile = _stream_k_current(
+                            dp_idx, dp_tiles, cur_end, sk_start, tiles_m, k_tile_total
+                        )
+                        while valid:
+                            if k_end == k_tile_total:
+                                gC = cute.local_tile(
+                                    mC_mnl[None, None, 0],
+                                    (self.out_tile_m, self.cta_tile_shape_mnk[1]),
+                                    (pid_m, pid_n),
                                 )
-                                epi_pipeline.producer_commit(epi_producer_state)
-                                epi_producer_state.advance()
-                        tile_scheduler.advance_to_next_work()
-                        work_tile = tile_scheduler.get_current_work()
+                                copy_C_fn, _, _ = copy_utils.tma_get_copy_fn(
+                                    tma_atom_c,
+                                    cta_coord=0,
+                                    cta_layout=cute.make_layout(1),
+                                    src_tensor=cute.zipped_divide(gC, self.epi_tile),
+                                    dst_tensor=sC,
+                                    tma_desc_ptr=desc_c,
+                                )
+                                copy_C = copy_utils.tma_producer_copy_fn(copy_C_fn, epi_pipeline)
+                                for epi_idx in cutlass.range_constexpr(epi_tile_num):
+                                    epi_pipeline.producer_acquire(epi_producer_state)
+                                    copy_C(
+                                        src_idx=epi_tile_layout.get_hier_coord(epi_idx),
+                                        producer_state=epi_producer_state,
+                                    )
+                                    epi_pipeline.producer_commit(epi_producer_state)
+                                    epi_producer_state.advance()
+                            dp_idx, cur_end = _stream_k_advance(
+                                dp_idx, dp_tiles, cur_end, sk_start, workers, k_tile_total
+                            )
+                            valid, pid_m, pid_n, k_start, k_count, k_end, sk_tile = _stream_k_current(
+                                dp_idx, dp_tiles, cur_end, sk_start, tiles_m, k_tile_total
+                            )
+                    else:
+                        tile_scheduler = TileSchedulerCls()
+                        work_tile = tile_scheduler.initial_work_tile_info()
+                        while work_tile.is_valid_tile:
+                            tile_coord_mnkl = work_tile.tile_idx
+                            if const_expr(self.split_k == 1) or (
+                                tile_coord_mnkl[2] == self.split_k - 1
+                            ):
+                                gC = cute.local_tile(
+                                    mC_mnl[None, None, 0],
+                                    (self.out_tile_m, self.cta_tile_shape_mnk[1]),
+                                    (tile_coord_mnkl[0], tile_coord_mnkl[1]),
+                                )
+                                copy_C_fn, _, _ = copy_utils.tma_get_copy_fn(
+                                    tma_atom_c,
+                                    cta_coord=0,
+                                    cta_layout=cute.make_layout(1),
+                                    src_tensor=cute.zipped_divide(gC, self.epi_tile),
+                                    dst_tensor=sC,
+                                    tma_desc_ptr=desc_c,
+                                )
+                                copy_C = copy_utils.tma_producer_copy_fn(copy_C_fn, epi_pipeline)
+                                for epi_idx in cutlass.range_constexpr(epi_tile_num):
+                                    epi_pipeline.producer_acquire(epi_producer_state)
+                                    copy_C(
+                                        src_idx=epi_tile_layout.get_hier_coord(epi_idx),
+                                        producer_state=epi_producer_state,
+                                    )
+                                    epi_pipeline.producer_commit(epi_producer_state)
+                                    epi_producer_state.advance()
+                            tile_scheduler.advance_to_next_work()
+                            work_tile = tile_scheduler.get_current_work()
                     epi_pipeline.producer_tail(epi_producer_state)
             if const_expr(prefetch is not None):
                 first_prefetch_warp = self.ab_load_warp_id + (
@@ -862,6 +1457,10 @@ class QuackGemmSm90(GemmDefaultSm90):
                     self._prefetch_weights(prefetch, tidx, first_prefetch_warp)
 
         if warp_idx < self.ab_load_warp_id:
+            if const_expr(self.fold_consumes and fold_state is not None):
+                _fold_init = fold_state()
+                if _fold_init[0] == Int32(2):
+                    self._fold_scales(self._sFoldScale, _fold_init, tidx)
             is_tma_warp = Boolean(warp_idx == 0)
             thr_mma = tiled_mma.get_slice(0)  # one MMA warpgroup (quack: per-warpgroup slice)
             acc, tCrA, tCrB = quack_sm90_utils.partition_fragment_ABC(
@@ -875,97 +1474,228 @@ class QuackGemmSm90(GemmDefaultSm90):
             epi_read_state = make_pipeline_state(pipeline.PipelineUserType.Consumer, self.epi_c_stage)
             epi_producer_state = make_pipeline_state(pipeline.PipelineUserType.Producer, self.epi_c_stage)
             tile_scheduler = TileSchedulerCls()
-            work_tile = tile_scheduler.initial_work_tile_info()
-            while work_tile.is_valid_tile:
-                tile_coord_mnkl = work_tile.tile_idx
-                _, k_tile_cnt = tile_scheduler.get_split_k_tile_range(
-                    k_tile_total, tile_coord_mnkl[2]
+            if const_expr(self.stream_k):
+                floats, counters, float_base, counter_base = split_state
+                dp_tiles, sk_start, sk_end = _stream_k_init(
+                    rotated_block, workers, tiles_m * tiles_n, k_tile_total
                 )
-                ab_read_state = self.mma(
-                    ab_pipeline, ab_read_state, mma_fn, acc, None, k_tile_cnt, Int32(0)
+                dp_idx = rotated_block
+                cur_end = sk_end
+                valid, pid_m, pid_n, k_start, k_count, k_end, sk_tile = _stream_k_current(
+                    dp_idx, dp_tiles, cur_end, sk_start, tiles_m, k_tile_total
                 )
-                # D tile of this work tile (64 output rows), stored by TMA
-                # through the phase's D descriptor.
-                gD = cute.local_tile(
-                    mD_mnl[None, None, 0],
-                    (self.out_tile_m, self.cta_tile_shape_mnk[1]),
-                    (tile_coord_mnkl[0], tile_coord_mnkl[1]),
-                )
-                copy_D, _, _ = copy_utils.tma_get_copy_fn(
-                    tma_atom_d,
-                    cta_coord=0,
-                    cta_layout=cute.make_layout(1),
-                    src_tensor=sD,
-                    dst_tensor=cute.zipped_divide(gD, self.epi_tile),
-                    tma_desc_ptr=desc_d,
-                )
-                if const_expr(self.paired):
-                    self._paired_epilogue(
-                        acc,
-                        tiled_mma,
-                        sD,
-                        copy_D,
-                        epi_store_pipeline,
-                        tile_coord_mnkl,
-                        tile_scheduler,
-                        tidx,
-                        is_tma_warp,
+                while valid:
+                    tile_coord_mnkl = (pid_m, pid_n, Int32(0), Int32(0))
+                    ab_read_state = self.mma(
+                        ab_pipeline, ab_read_state, mma_fn, acc, None, k_count, Int32(0)
                     )
-                else:
-                    tiled_copy_r2s, tRS_rD, tRS_sD = self.epilog_smem_store_and_partition(
-                        tiled_mma, self.d_layout, self.d_dtype, sD, tidx
+                    gD = cute.local_tile(
+                        mD_mnl[None, None, 0],
+                        (self.out_tile_m, self.cta_tile_shape_mnk[1]),
+                        (pid_m, pid_n),
                     )
-                    tRS_rAcc = self.epi_retile_acc(acc, tRS_rD, tiled_copy_r2s)
-                    load_acc_subtile = partial(self.epi_load_acc_subtile, tRS_rAcc)
-                    tiled_copy_s2r, tRS_rC, tSR_rC, tSR_sC = None, None, None, None
-                    if const_expr(has_c):
-                        tiled_copy_s2r, tRS_rC, tSR_rC, tSR_sC = self.epilog_smem_load_and_partition(
-                            tiled_mma, self.c_layout, self.c_dtype, sC, tRS_rD.layout, tidx
+                    copy_D, _, _ = copy_utils.tma_get_copy_fn(
+                        tma_atom_d,
+                        cta_coord=0,
+                        cta_layout=cute.make_layout(1),
+                        src_tensor=sD,
+                        dst_tensor=cute.zipped_divide(gD, self.epi_tile),
+                        tma_desc_ptr=desc_d,
+                    )
+                    sk_state = (
+                        floats,
+                        counters,
+                        float_base,
+                        counter_base,
+                        sk_tile,
+                        k_start,
+                        k_end,
+                        k_tile_total,
+                    )
+                    if const_expr(self.paired):
+                        self._paired_epilogue(
+                            acc,
+                            tiled_mma,
+                            sD,
+                            copy_D,
+                            epi_store_pipeline,
+                            tile_coord_mnkl,
+                            tile_scheduler,
+                            tidx,
+                            is_tma_warp,
+                            sk_state=sk_state,
                         )
-                    # With epi_pipeline and no copy_C, quack's epilogue waits
-                    # for C loaded by the C-load warp.
-                    epi_fn = partial(
-                        self.epilogue,
-                        epilogue_params,
-                        {},
-                        epi_pipeline,
-                        epi_store_pipeline,
-                        epi_read_state,
-                        epi_producer_state,
-                        self.epi_tile,
-                        tRS_rD=tRS_rD,
-                        tRS_rC=tRS_rC,
-                        tiled_copy_t2r=None,
-                        tiled_copy_r2s=tiled_copy_r2s,
-                        tRS_sD=tRS_sD,
-                        tiled_copy_s2r=tiled_copy_s2r,
-                        tSR_rC=tSR_rC,
-                        tSR_sC=tSR_sC,
-                        copy_D=copy_D,
-                        copy_C=None,
-                        tile_coord_mnkl=tile_coord_mnkl,
-                        varlen_manager=None,
-                        epilogue_barrier=self.epilogue_barrier,
-                        tile_scheduler=tile_scheduler,
-                        tidx=tidx,
-                        is_tma_warp=is_tma_warp,
+                    else:
+                        tiled_copy_r2s, tRS_rD, tRS_sD = self.epilog_smem_store_and_partition(
+                            tiled_mma, self.d_layout, self.d_dtype, sD, tidx
+                        )
+                        tRS_rAcc = self.epi_retile_acc(acc, tRS_rD, tiled_copy_r2s)
+                        load_acc_subtile = partial(self.epi_load_acc_subtile, tRS_rAcc)
+                        tiled_copy_s2r, tRS_rC, tSR_rC, tSR_sC = None, None, None, None
+                        if const_expr(has_c):
+                            tiled_copy_s2r, tRS_rC, tSR_rC, tSR_sC = self.epilog_smem_load_and_partition(
+                                tiled_mma, self.c_layout, self.c_dtype, sC, tRS_rD.layout, tidx
+                            )
+                        epi_fn = partial(
+                            self.epilogue,
+                            epilogue_params,
+                            {},
+                            epi_pipeline,
+                            epi_store_pipeline,
+                            epi_read_state,
+                            epi_producer_state,
+                            self.epi_tile,
+                            tRS_rD=tRS_rD,
+                            tRS_rC=tRS_rC,
+                            tiled_copy_t2r=None,
+                            tiled_copy_r2s=tiled_copy_r2s,
+                            tRS_sD=tRS_sD,
+                            tiled_copy_s2r=tiled_copy_s2r,
+                            tSR_rC=tSR_rC,
+                            tSR_sC=tSR_sC,
+                            copy_D=copy_D,
+                            copy_C=None,
+                            tile_coord_mnkl=tile_coord_mnkl,
+                            varlen_manager=None,
+                            epilogue_barrier=self.epilogue_barrier,
+                            tile_scheduler=tile_scheduler,
+                            tidx=tidx,
+                            is_tma_warp=is_tma_warp,
+                        )
+                        epi_read_state, epi_producer_state = self._stream_k_epilogue(
+                            epi_fn,
+                            load_acc_subtile,
+                            tRS_rD,
+                            epi_read_state,
+                            epi_producer_state,
+                            epi_store_pipeline,
+                            tidx,
+                            is_tma_warp,
+                            sk_state,
+                        )
+                    tile_scheduler.num_tiles_executed += Int32(1)
+                    dp_idx, cur_end = _stream_k_advance(
+                        dp_idx, dp_tiles, cur_end, sk_start, workers, k_tile_total
                     )
-                    epi_read_state, epi_producer_state = self.epilogue_split_k(
-                        epilogue_params,
-                        epi_fn,
-                        load_acc_subtile,
-                        tRS_rD,
-                        self.epi_tile,
-                        epi_read_state,
-                        epi_producer_state,
-                        epi_store_pipeline,
-                        tile_coord_mnkl,
-                        self.epilogue_barrier,
-                        tidx,
-                        is_tma_warp,
+                    valid, pid_m, pid_n, k_start, k_count, k_end, sk_tile = _stream_k_current(
+                        dp_idx, dp_tiles, cur_end, sk_start, tiles_m, k_tile_total
                     )
-                tile_scheduler.advance_to_next_work()
-                work_tile = tile_scheduler.get_current_work()
+            else:
+                work_tile = tile_scheduler.initial_work_tile_info()
+                while work_tile.is_valid_tile:
+                    tile_coord_mnkl = work_tile.tile_idx
+                    _, k_tile_cnt = tile_scheduler.get_split_k_tile_range(
+                        k_tile_total, tile_coord_mnkl[2]
+                    )
+                    ab_read_state = self.mma(
+                        ab_pipeline, ab_read_state, mma_fn, acc, None, k_tile_cnt, Int32(0)
+                    )
+                    # D tile of this work tile (64 output rows), stored by TMA
+                    # through the phase's D descriptor.
+                    gD = cute.local_tile(
+                        mD_mnl[None, None, 0],
+                        (self.out_tile_m, self.cta_tile_shape_mnk[1]),
+                        (tile_coord_mnkl[0], tile_coord_mnkl[1]),
+                    )
+                    copy_D, _, _ = copy_utils.tma_get_copy_fn(
+                        tma_atom_d,
+                        cta_coord=0,
+                        cta_layout=cute.make_layout(1),
+                        src_tensor=sD,
+                        dst_tensor=cute.zipped_divide(gD, self.epi_tile),
+                        tma_desc_ptr=desc_d,
+                    )
+                    if const_expr(self.paired):
+                        self._paired_epilogue(
+                            acc,
+                            tiled_mma,
+                            sD,
+                            copy_D,
+                            epi_store_pipeline,
+                            tile_coord_mnkl,
+                            tile_scheduler,
+                            tidx,
+                            is_tma_warp,
+                        )
+                    else:
+                        tiled_copy_r2s, tRS_rD, tRS_sD = self.epilog_smem_store_and_partition(
+                            tiled_mma, self.d_layout, self.d_dtype, sD, tidx
+                        )
+                        tRS_rAcc = self.epi_retile_acc(acc, tRS_rD, tiled_copy_r2s)
+                        load_acc_subtile = partial(self.epi_load_acc_subtile, tRS_rAcc)
+                        tiled_copy_s2r, tRS_rC, tSR_rC, tSR_sC = None, None, None, None
+                        if const_expr(has_c):
+                            tiled_copy_s2r, tRS_rC, tSR_rC, tSR_sC = self.epilog_smem_load_and_partition(
+                                tiled_mma, self.c_layout, self.c_dtype, sC, tRS_rD.layout, tidx
+                            )
+                        # With epi_pipeline and no copy_C, quack's epilogue waits
+                        # for C loaded by the C-load warp.
+                        epi_fn = partial(
+                            self.epilogue,
+                            epilogue_params,
+                            {},
+                            epi_pipeline,
+                            epi_store_pipeline,
+                            epi_read_state,
+                            epi_producer_state,
+                            self.epi_tile,
+                            tRS_rD=tRS_rD,
+                            tRS_rC=tRS_rC,
+                            tiled_copy_t2r=None,
+                            tiled_copy_r2s=tiled_copy_r2s,
+                            tRS_sD=tRS_sD,
+                            tiled_copy_s2r=tiled_copy_s2r,
+                            tSR_rC=tSR_rC,
+                            tSR_sC=tSR_sC,
+                            copy_D=copy_D,
+                            copy_C=None,
+                            tile_coord_mnkl=tile_coord_mnkl,
+                            varlen_manager=None,
+                            epilogue_barrier=self.epilogue_barrier,
+                            tile_scheduler=tile_scheduler,
+                            tidx=tidx,
+                            is_tma_warp=is_tma_warp,
+                        )
+                        epi_read_state, epi_producer_state = self.epilogue_split_k(
+                            epilogue_params,
+                            epi_fn,
+                            load_acc_subtile,
+                            tRS_rD,
+                            self.epi_tile,
+                            epi_read_state,
+                            epi_producer_state,
+                            epi_store_pipeline,
+                            tile_coord_mnkl,
+                            self.epilogue_barrier,
+                            tidx,
+                            is_tma_warp,
+                        )
+                        if const_expr(self.fold_produces and fold_state is not None):
+                            _fold_cur = fold_state()
+                            if _fold_cur[0] == Int32(1):
+                                self._fold_finish(
+                                    self._sFoldH, _fold_cur, tidx, tile_coord_mnkl
+                                )
+                    if const_expr(publish is not None):
+                        pub_counters, pub_flag, pub_base = publish
+                        if pub_flag == 1:
+                            if is_tma_warp:
+                                cute.arch.cp_async_bulk_wait_group(0, read=False)
+                                cute.arch.fence_proxy("async.global")
+                                with cute.arch.elect_one():
+                                    cute.arch.red(
+                                        pub_counters.iterator + pub_base + tile_coord_mnkl[0],
+                                        Int32(1),
+                                        op="add",
+                                        dtype="s32",
+                                        sem="release",
+                                        scope="gpu",
+                                    )
+                    tile_scheduler.advance_to_next_work()
+                    work_tile = tile_scheduler.get_current_work()
+            if const_expr(self.fold_produces and fold_state is not None):
+                if fold_state()[0] == Int32(1):
+                    cute.arch.fence_proxy("async.global")
             if is_tma_warp:
                 epi_store_pipeline.producer_tail()
                 # The tail only waits until shared memory has been read. Other
@@ -974,8 +1704,10 @@ class QuackGemmSm90(GemmDefaultSm90):
                 cute.arch.cp_async_bulk_wait_group(0, read=False)
                 cute.arch.fence_proxy("async.global")
         # Every body thread is done with the mbarriers and stages before the
-        # next phase re-initialises or borrows them.
-        cute.arch.barrier(barrier_id=PHASE_BARRIER, number_of_threads=BODY_THREADS)
+        # next phase re-initialises or borrows them. When the caller immediately
+        # synchronizes the full CTA (single-role launch), skip the duplicate barrier.
+        if const_expr(not caller_syncs):
+            cute.arch.barrier(barrier_id=PHASE_BARRIER, number_of_threads=BODY_THREADS)
 
 
 @cute.jit

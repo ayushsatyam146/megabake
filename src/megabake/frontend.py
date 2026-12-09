@@ -748,6 +748,9 @@ def make_backend(**options: Any) -> Callable[..., Any]:
         prepared, _absorbed_norms = absorb_rms_norms(
             prepared, backend_supported=supports_norm_absorption(target)
         )
+        from .prepare import fuse_sibling_linears
+
+        prepared, _fused_siblings = fuse_sibling_linears(prepared)
         hoisted = None
         if parameter_names:
             from .hoist import hoist_prepared, hoisting_enabled

@@ -258,14 +258,21 @@ def poll_at_least(
     seen = cute.arch.load(address, cutlass.Int32, sem="acquire", scope="gpu")
     unmet = cute.arch.vote_any_sync(seen < target)
     if unmet:
-        start = cute.arch.globaltimer()
+        iters = cutlass.Int32(0)
+        start = cutlass.Int64(0)
         waiting = unmet
         while waiting:
             seen = cute.arch.load(address, cutlass.Int32, sem="acquire", scope="gpu")
             unmet = cute.arch.vote_any_sync(seen < target)
-            in_time = cute.arch.vote_all_sync(
-                cute.arch.globaltimer() - start <= cutlass.Int64(timeout_ns)
-            )
+            iters = iters + cutlass.Int32(1)
+            in_time = cutlass.Boolean(True)
+            if iters == cutlass.Int32(128):
+                start = cute.arch.globaltimer()
+            elif iters > cutlass.Int32(128):
+                if (iters & cutlass.Int32(127)) == cutlass.Int32(0):
+                    in_time = cute.arch.vote_all_sync(
+                        cute.arch.globaltimer() - start <= cutlass.Int64(timeout_ns)
+                    )
             waiting = unmet & in_time
         # Still unmet after the loop: it ended on the timeout.
         if unmet:

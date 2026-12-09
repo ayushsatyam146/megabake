@@ -105,6 +105,7 @@ class LaunchMetadata:
     producer_warp: bool = False
     # Weight pages of the producer's ring per CTA.
     ring_pages: int = 0
+    folded_region_ids: tuple[str, ...] = ()
 
     @property
     def launch_threads(self) -> int:

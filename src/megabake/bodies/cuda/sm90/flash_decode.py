@@ -35,7 +35,9 @@ from functools import partial
 import cutlass
 import cutlass.cute as cute
 from cutlass import BFloat16, Float32, Int32, Int64, const_expr, pipeline
-from cutlass.cute.nvgpu import cpasync
+from cutlass._mlir.dialects import nvvm as _nvvm
+from cutlass.cute.nvgpu import cpasync, warpgroup
+from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.utils import LayoutEnum, TensorMapManager, TensorMapUpdateMode
 
 from flash_attn.cute import pipeline as pipeline_custom
@@ -43,6 +45,7 @@ from flash_attn.cute import utils as fa_utils
 from flash_attn.cute.block_info import BlockInfo
 from flash_attn.cute.flash_fwd_sm90 import FlashAttentionForwardSm90
 from flash_attn.cute.mask import AttentionMask
+from flash_attn.cute.named_barrier import NamedBarrierFwd
 from flash_attn.cute.pack_gqa import PackGQA, pack_gqa_layout
 from flash_attn.cute.seqlen_info import SeqlenInfoQK
 from flash_attn.cute.tile_scheduler import (
@@ -62,6 +65,11 @@ _TENSORMAPS = TensorMapManager(TensorMapUpdateMode.GMEM, 128)
 INIT_BARRIER = 8
 
 
+@dsl_user_op
+def _mbarrier_inval(mbar_ptr: cute.Pointer, *, loc=None, ip=None) -> None:
+    _nvvm.mbarrier_inval(mbar_ptr.to_llvm_ptr(loc=loc, ip=ip), loc=loc, ip=ip)
+
+
 @cute.jit
 def _write_descriptor(atom: cute.CopyAtom, tensor: cute.Tensor, pointer: cute.Pointer):
     """Copy ``atom``'s template descriptor to ``pointer`` (global) and point
@@ -73,29 +81,109 @@ def _write_descriptor(atom: cute.CopyAtom, tensor: cute.Tensor, pointer: cute.Po
     cute.arch.sync_warp()
 
 
+@cute.jit
+def _decode_work_item(
+    tile_idx: Int32,
+    num_head: Int32,
+    num_splits: Int32,
+    full_rows: Int32,
+    batch: Int32,
+    tail_b0: Int32,
+    head_major: Int32 = Int32(0),
+):
+    row = Int32(0)
+    split_idx = Int32(0)
+    batch_idx = Int32(0)
+    head_idx = Int32(0)
+    virtual_batch = Int32(0)
+    if full_rows > Int32(0):
+        is_unsplit = (tile_idx < full_rows) | (num_splits <= Int32(1))
+        if is_unsplit:
+            row = tile_idx
+            batch_idx = row // num_head
+            head_idx = row - batch_idx * num_head
+            virtual_batch = batch_idx
+            split_idx = Int32(0)
+        else:
+            t = tile_idx - full_rows
+            tail_row = t // num_splits
+            split_idx = t - tail_row * num_splits
+            row = full_rows + tail_row
+            batch_idx = row // num_head
+            head_idx = row - batch_idx * num_head
+            virtual_batch = batch + (batch_idx - tail_b0) * num_splits + split_idx
+    else:
+        row = tile_idx // num_splits
+        split_idx = tile_idx - row * num_splits
+        if head_major != Int32(0):
+            head_idx = row // batch
+            batch_idx = row - head_idx * batch
+        else:
+            batch_idx = row // num_head
+            head_idx = row - batch_idx * num_head
+        virtual_batch = batch_idx * num_splits + split_idx
+    return head_idx, virtual_batch, split_idx
+
+
+@cute.jit
+def _decode_split_batch(
+    batch_idx: Int32,
+    num_splits: Int32,
+    full_rows: cutlass.Constexpr,
+    batch: cutlass.Constexpr,
+    tail_b0: cutlass.Constexpr,
+):
+    if const_expr(full_rows > 0):
+        real_batch = batch_idx
+        split_idx = Int32(0)
+        item_splits = Int32(1)
+        if batch_idx >= Int32(batch):
+            t = batch_idx - Int32(batch)
+            rel_b = t // num_splits
+            real_batch = Int32(tail_b0) + rel_b
+            split_idx = t - rel_b * num_splits
+            item_splits = num_splits
+        return real_batch, split_idx, item_splits
+    real_batch = batch_idx // num_splits
+    split_idx = batch_idx - real_batch * num_splits
+    return real_batch, split_idx, num_splits
+
+
 class MegakernelItemScheduler(StaticPersistentTileScheduler):
     """FlashAttention's static persistent scheduler over the megakernel's
     work split: a CTA takes items ``first, first + stride, ...`` (its rotated
     block and the worker count) instead of ``blockIdx.x + k * gridDim.x``.
-    An item is one (batch, KV head) pair: with PackGQA one M block holds all
-    of a KV head's query heads for a one-token decode."""
+    An item is one (batch, KV head, split) tuple: with PackGQA one M block
+    holds all of a KV head's query heads for a one-token decode."""
 
     @dataclass
     class Params(ParamsBase):
         num_head: Int32
+        num_splits: Int32
         total: Int32
         first: Int32
         stride: Int32
+        full_rows: Int32 = Int32(0)
+        batch: Int32 = Int32(0)
+        tail_b0: Int32 = Int32(0)
+        head_major: Int32 = Int32(0)
 
     @staticmethod
     def create(params, ctx=None, *, loc=None, ip=None):
         return MegakernelItemScheduler(params, params.first, loc=loc, ip=ip)
 
     def get_current_work(self, *, loc=None, ip=None) -> WorkTileInfo:
-        batch_idx = self._tile_idx // self.params.num_head
-        head_idx = self._tile_idx - batch_idx * self.params.num_head
+        head_idx, virtual_batch, split_idx = _decode_work_item(
+            self._tile_idx,
+            self.params.num_head,
+            self.params.num_splits,
+            self.params.full_rows,
+            self.params.batch,
+            self.params.tail_b0,
+            self.params.head_major,
+        )
         return WorkTileInfo(
-            (Int32(0), Int32(head_idx), Int32(batch_idx), Int32(0)),
+            (Int32(0), Int32(head_idx), Int32(virtual_batch), Int32(split_idx)),
             self._tile_idx < self.params.total,
         )
 
@@ -109,6 +197,87 @@ class MegakernelItemScheduler(StaticPersistentTileScheduler):
             obj_list.append(cutlass.new_from_mlir_values(obj, values[:n_items]))
             values = values[n_items:]
         return MegakernelItemScheduler(*obj_list, loc=self._loc)
+
+
+@dataclass(frozen=True)
+class SplitSeqlenInfo(SeqlenInfoQK):
+    """``SeqlenInfoQK`` whose ``batch_idx`` encodes ``real_batch * num_splits + split_idx``
+    so Q/O/LSE index per-split virtual batches while K/V read ``real_batch``."""
+
+    split_idx: Int32 = Int32(0)
+    num_splits: Int32 = Int32(1)
+    real_batch: Int32 = Int32(0)
+
+    @staticmethod
+    def create_split(
+        batch_idx: Int32,
+        seqlen_q_static: Int32,
+        seqlen_k_static: Int32,
+        num_splits: Int32 = Int32(1),
+        full_rows: cutlass.Constexpr = 0,
+        batch: cutlass.Constexpr = 0,
+        tail_b0: cutlass.Constexpr = 0,
+        **kwargs,
+    ):
+        real_batch, split_idx, item_splits = _decode_split_batch(
+            batch_idx, num_splits, full_rows, batch, tail_b0
+        )
+        base = SeqlenInfoQK.create(
+            real_batch,
+            seqlen_q_static=seqlen_q_static,
+            seqlen_k_static=seqlen_k_static,
+            **kwargs,
+        )
+        return SplitSeqlenInfo(
+            offset_q=base.offset_q,
+            offset_k=base.offset_k,
+            padded_offset_q=base.padded_offset_q,
+            padded_offset_k=base.padded_offset_k,
+            seqlen_q=base.seqlen_q,
+            seqlen_k=base.seqlen_k,
+            m_block_offset=base.m_block_offset,
+            block_idx_offset=base.block_idx_offset,
+            num_n_blocks=base.num_n_blocks,
+            has_cu_seqlens_q=base.has_cu_seqlens_q,
+            has_cu_seqlens_k=base.has_cu_seqlens_k,
+            has_seqused_q=base.has_seqused_q,
+            has_seqused_k=base.has_seqused_k,
+            has_cu_block_idx_offsets=base.has_cu_block_idx_offsets,
+            split_idx=split_idx,
+            num_splits=item_splits,
+            real_batch=real_batch,
+        )
+
+
+@dataclass(frozen=True)
+class SplitBlockInfo(BlockInfo):
+    """Balanced split-KV block partitioning: when ``num_splits <= n_blocks``,
+    every split receives at least one K/V tile."""
+
+    @cute.jit
+    def get_n_block_min_max(
+        self,
+        seqlen_info: SeqlenInfoQK,
+        m_block: Int32,
+        split_idx: Int32 = 0,
+        num_splits: Int32 = 1,
+    ):
+        n_blocks = cute.ceil_div(seqlen_info.seqlen_k, self.tile_n)
+        if const_expr(not self.is_split_kv):
+            return Int32(0), n_blocks
+        s_idx = seqlen_info.split_idx
+        n_splits = seqlen_info.num_splits
+        base = n_blocks // n_splits
+        rem = n_blocks - base * n_splits
+        lo = Int32(0)
+        hi = n_blocks
+        if s_idx < rem:
+            lo = s_idx * (base + 1)
+            hi = lo + base + 1
+        else:
+            lo = rem * (base + 1) + (s_idx - rem) * base
+            hi = lo + base
+        return lo, hi
 
 
 class FlashDecodeSm90(FlashAttentionForwardSm90):
@@ -127,6 +296,9 @@ class FlashDecodeSm90(FlashAttentionForwardSm90):
         tile_n: int = 128,
         num_stages: int = 2,
         softmax_scale: float | None = None,
+        max_splits: int = 1,
+        full_rows: int = 0,
+        head_major: bool = False,
     ):
         assert query_heads % kv_heads == 0
         group = query_heads // kv_heads
@@ -154,6 +326,19 @@ class FlashDecodeSm90(FlashAttentionForwardSm90):
         self.capacity = capacity
         self.head_dim = head_dim
         self.softmax_scale = head_dim**-0.5 if softmax_scale is None else softmax_scale
+        self.max_splits = max(1, int(max_splits))
+        self.full_rows = max(0, int(full_rows))
+        self.head_major = bool(head_major) and self.full_rows == 0
+        self._publish_counters = None
+        self._publish_base = Int32(0)
+        self._publish_first = Int32(0)
+        self._publish_stride = Int32(1)
+        self.tail_b0 = self.full_rows // self.kv_heads if self.full_rows > 0 else 0
+        self.virtual_batches = (
+            self.batch + (self.batch - self.tail_b0) * self.max_splits
+            if self.full_rows > 0 and self.max_splits > 1
+            else self.batch * self.max_splits
+        )
 
     # Shared memory the caller lends (each 1024-aligned): Q, O, and the K and
     # V stages. Upstream aliases sO onto sQ, which is safe only with one tile
@@ -183,7 +368,11 @@ class FlashDecodeSm90(FlashAttentionForwardSm90):
 
     def _q_layout(self):
         h, d = self.query_heads, self.head_dim
-        return cute.make_layout((self.batch, 1, h, d), stride=(h * d, h * d, d, 1))
+        return cute.make_layout((self.virtual_batches, 1, h, d), stride=(h * d, h * d, d, 1))
+
+    def _lse_layout(self):
+        h = self.query_heads
+        return cute.make_layout((self.virtual_batches, h, 1), stride=(h, 1, 1))
 
     def _kv_layout(self):
         # FlashAttention's (batch, seqlen, kv_heads, dim) view of the cache.
@@ -198,6 +387,11 @@ class FlashDecodeSm90(FlashAttentionForwardSm90):
     def _bf16(self, address, layout):
         return cute.make_tensor(
             cute.make_ptr(BFloat16, address, cute.AddressSpace.gmem, assumed_align=16), layout
+        )
+
+    def _f32(self, address, layout):
+        return cute.make_tensor(
+            cute.make_ptr(Float32, address, cute.AddressSpace.gmem, assumed_align=4), layout
         )
 
     def _configure(self):
@@ -294,6 +488,11 @@ class FlashDecodeSm90(FlashAttentionForwardSm90):
         block: Int32,
         workers: Int32,
         descriptors_ready: cutlass.Constexpr = False,
+        active_splits: Int32 = Int32(1),
+        lse_address: Int64 = Int64(0),
+        shared_descriptors: cutlass.Constexpr = False,
+        publish_counters=None,
+        publish_base: Int32 = Int32(0),
     ):
         """``run`` on caller memory: ``shared`` holds ``shared_bytes`` of the
         CTA's shared memory, ``lent`` (1024-aligned) ``kv_bytes``, and
@@ -306,7 +505,7 @@ class FlashDecodeSm90(FlashAttentionForwardSm90):
         smem_mbar = cute.make_ptr(
             Int64, base + self.q_bytes + self.o_bytes, cute.AddressSpace.smem, assumed_align=8
         )
-        own = self._own_descriptors(descriptors, block)
+        own = descriptors if const_expr(shared_descriptors) else self._own_descriptors(descriptors, block)
         self.run(
             prepared,
             q_address,
@@ -322,6 +521,11 @@ class FlashDecodeSm90(FlashAttentionForwardSm90):
             block,
             workers,
             descriptors_ready,
+            active_splits,
+            lse_address,
+            shared_descriptors,
+            publish_counters,
+            publish_base,
         )
 
     def _own_descriptors(self, descriptors, block):
@@ -369,6 +573,11 @@ class FlashDecodeSm90(FlashAttentionForwardSm90):
         first: Int32,
         stride: Int32,
         descriptors_ready: cutlass.Constexpr = False,
+        active_splits: Int32 = Int32(1),
+        lse_address: Int64 = Int64(0),
+        shared_descriptors: cutlass.Constexpr = False,
+        publish_counters=None,
+        publish_base: Int32 = Int32(0),
     ):
         """One phase of decode attention on the 256 body threads: warpgroup 0
         loads, warpgroup 1 computes. ``q_address``/``o_address`` hold Q and O
@@ -377,6 +586,10 @@ class FlashDecodeSm90(FlashAttentionForwardSm90):
         DESCRIPTOR_BYTES of global scratch."""
         tma_atom_K, tma_tensor_K, tma_atom_V, tma_tensor_V = prepared
         self._configure()
+        self._publish_counters = publish_counters
+        self._publish_base = publish_base
+        self._publish_first = first
+        self._publish_stride = stride
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         tidx, _, _ = cute.arch.thread_idx()
 
@@ -461,20 +674,33 @@ class FlashDecodeSm90(FlashAttentionForwardSm90):
             self.kv_heads,
             head_idx=2,
         )
-        block_info = BlockInfo(
+        mLSE = None
+        if const_expr(self.max_splits > 1):
+            mLSE = pack_gqa_layout(
+                layout_utils.select(self._f32(lse_address, self._lse_layout()), [2, 1, 0]),
+                self.qhead_per_kvhead,
+                self.kv_heads,
+                head_idx=1,
+            )
+        block_info = SplitBlockInfo(
             self.tile_m,
             self.tile_n,
             False,
             False,
-            False,
+            self.max_splits > 1,
             None,
             None,
             qhead_per_kvhead_packgqa=self.qhead_per_kvhead,
+            num_splits=active_splits,
         )
         SeqlenInfoCls = partial(
-            SeqlenInfoQK.create,
+            SplitSeqlenInfo.create_split,
             seqlen_q_static=mQ.shape[0][1],
             seqlen_k_static=keys,
+            num_splits=active_splits,
+            full_rows=self.full_rows,
+            batch=self.batch,
+            tail_b0=self.tail_b0,
             mCuSeqlensQ=None,
             mCuSeqlensK=None,
             mSeqUsedQ=None,
@@ -488,8 +714,20 @@ class FlashDecodeSm90(FlashAttentionForwardSm90):
             window_size_right=None,
             qhead_per_kvhead_packgqa=self.qhead_per_kvhead,
         )
+        if const_expr(self.full_rows > 0):
+            active_total = Int32(self.full_rows) + Int32(self.batch * self.kv_heads - self.full_rows) * active_splits
+        else:
+            active_total = Int32(self.batch * self.kv_heads) * active_splits
         params = MegakernelItemScheduler.Params(
-            Int32(self.kv_heads), Int32(self.batch * self.kv_heads), first, stride
+            Int32(self.kv_heads),
+            active_splits,
+            active_total,
+            first,
+            stride,
+            Int32(self.full_rows),
+            Int32(self.batch),
+            Int32(self.tail_b0),
+            Int32(1 if self.head_major else 0),
         )
         TileSchedulerCls = partial(MegakernelItemScheduler.create, params)
         softmax_scale_log2, softmax_scale = fa_utils.compute_softmax_scale_log2(
@@ -524,7 +762,7 @@ class FlashDecodeSm90(FlashAttentionForwardSm90):
                 tiled_mma_qk,
                 tiled_mma_pv,
                 mO,
-                None,
+                mLSE,
                 sQ,
                 sK,
                 sVt,
@@ -545,6 +783,11 @@ class FlashDecodeSm90(FlashAttentionForwardSm90):
                 TileSchedulerCls,
                 None,
             )
+        cute.arch.barrier(barrier_id=INIT_BARRIER, number_of_threads=self.num_threads)
+        if tidx == 0:
+            for i in cutlass.range_constexpr(self.mbarrier_count):
+                _mbarrier_inval(smem_mbar + i)
+        cute.arch.mbarrier_init_fence()
 
     @cute.jit
     def load(
@@ -584,8 +827,8 @@ class FlashDecodeSm90(FlashAttentionForwardSm90):
             m_block, head_idx, batch_idx, split_idx = work_tile.tile_idx
             seqlen = SeqlenInfoCls(batch_idx)
             mQ_cur = seqlen.offset_batch_Q(mQ, batch_idx, dim=3)[None, None, head_idx]
-            mK_cur = seqlen.offset_batch_K(mK, batch_idx, dim=3)[None, None, head_idx]
-            mV_cur = seqlen.offset_batch_K(mV, batch_idx, dim=3)[None, None, head_idx]
+            mK_cur = seqlen.offset_batch_K(mK, seqlen.real_batch, dim=3)[None, None, head_idx]
+            mV_cur = seqlen.offset_batch_K(mV, seqlen.real_batch, dim=3)[None, None, head_idx]
             gK = cute.local_tile(mK_cur, (self.tile_n, self.tile_hdim), (None, 0))
             gV = cute.local_tile(mV_cur, (self.tile_n, self.tile_hdimv), (None, 0))
             load_K, _, _ = copy_utils.tma_get_copy_fn(
@@ -631,3 +874,294 @@ class FlashDecodeSm90(FlashAttentionForwardSm90):
             work_tile = tile_scheduler.get_current_work()
         if is_kv_load_warp:
             pipeline_v.producer_tail(kv_producer_state)
+        cute.arch.cp_async_wait_group(0)
+
+    @cute.jit
+    def _fast_online_softmax(
+        self,
+        softmax,
+        acc_S: cute.Tensor,
+        is_first: cutlass.Constexpr = False,
+        check_inf: cutlass.Constexpr = True,
+    ):
+        """Online softmax over only the active M rows of the PackGQA tile."""
+        acc_S_mn = layout_utils.reshape_acc_to_mn(acc_S)
+        row_scale = cute.make_fragment_like(softmax.row_max, Float32)
+        row_max = softmax.row_max
+        row_sum = softmax.row_sum
+        scale_log2 = softmax.scale_log2
+        arch = softmax.arch
+        active_rows = 1 if const_expr(self.qhead_per_kvhead <= 8) else cute.size(row_max)
+        for r in cutlass.range(active_rows, unroll_full=True):
+            acc_S_row = acc_S_mn[r, None].load()
+            row_max_cur = fa_utils.fmax_reduce(
+                acc_S_row,
+                init_val=row_max[r] if cutlass.const_expr(not is_first) else None,
+                arch=arch,
+            )
+            row_max_cur = cute.arch.warp_reduction_max(row_max_cur, threads_in_group=4)
+            row_max_prev = row_max[r]
+            row_max[r] = row_max_cur
+            if cutlass.const_expr(check_inf):
+                row_max_cur = 0.0 if row_max_cur == -Float32.inf else row_max_cur
+            row_max_cur_scaled = row_max_cur * scale_log2
+            acc_S_row_exp = cute.math.exp2(
+                acc_S_row * scale_log2 - row_max_cur_scaled, fastmath=True
+            )
+            if cutlass.const_expr(is_first):
+                acc_S_row_sum = fa_utils.fadd_reduce(acc_S_row_exp, init_val=None, arch=arch)
+                row_scale[r] = 1.0
+            else:
+                row_scale[r] = cute.math.exp2(
+                    (row_max_prev - row_max_cur) * scale_log2, fastmath=True
+                )
+                acc_S_row_sum = fa_utils.fadd_reduce(
+                    acc_S_row_exp, init_val=row_sum[r] * row_scale[r], arch=arch
+                )
+            row_sum[r] = acc_S_row_sum
+            acc_S_mn[r, None].store(acc_S_row_exp)
+        return row_scale
+
+    @cute.jit
+    def mma_one_n_block(
+        self,
+        smem_pipe_read,
+        n_block: Int32,
+        mma_qk_fn,
+        mma_pv_fn,
+        pipeline_k,
+        pipeline_v,
+        acc_O: cute.Tensor,
+        tOrP: cute.Tensor,
+        smem_copy_params,
+        softmax,
+        seqlen,
+        scores_scale=None,
+        score_mod_fn=None,
+        mask_fn=None,
+        is_first_n_block: cutlass.Constexpr = False,
+        check_inf: cutlass.Constexpr = True,
+    ):
+        pipeline_k.consumer_wait(smem_pipe_read, pipeline_k.consumer_try_wait(smem_pipe_read))
+        acc_S = mma_qk_fn(B_idx=smem_pipe_read.index, wg_wait=-1)
+        self.warp_scheduler_barrier_arrive()
+        warpgroup.wait_group(0)
+        pipeline_k.consumer_release(smem_pipe_read)
+
+        active_warps = (self.qhead_per_kvhead + 15) // 16
+        warp_in_wg = cute.arch.make_warp_uniform(cute.arch.warp_idx()) % 4
+        if const_expr(active_warps >= 4):
+            if const_expr(score_mod_fn is not None):
+                score_mod_fn(acc_S, n_block=n_block, seqlen=seqlen)
+            if const_expr(mask_fn is not None):
+                mask_fn(acc_S=acc_S, n_block=n_block)
+            row_scale = softmax.online_softmax(
+                acc_S, is_first=is_first_n_block, check_inf=check_inf
+            )
+            tOrP_acc = layout_utils.reshape_acc_to_frgA(acc_S)
+            tOrP_cur = (
+                tOrP
+                if const_expr(self.mma_pv_is_rs)
+                else cute.make_rmem_tensor_like(tOrP_acc, self.dtype)
+            )
+            fa_utils.cvt_f16(tOrP_acc, tOrP_cur)
+            softmax.rescale_O(acc_O, row_scale)
+        else:
+            if warp_in_wg < active_warps:
+                if const_expr(score_mod_fn is not None):
+                    score_mod_fn(acc_S, n_block=n_block, seqlen=seqlen)
+                if const_expr(mask_fn is not None):
+                    mask_fn(acc_S=acc_S, n_block=n_block)
+                row_scale = self._fast_online_softmax(
+                    softmax, acc_S, is_first=is_first_n_block, check_inf=check_inf
+                )
+                tOrP_acc = layout_utils.reshape_acc_to_frgA(acc_S)
+                tOrP_cur = (
+                    tOrP
+                    if const_expr(self.mma_pv_is_rs)
+                    else cute.make_rmem_tensor_like(tOrP_acc, self.dtype)
+                )
+                fa_utils.cvt_f16(tOrP_acc, tOrP_cur)
+                softmax.rescale_O(acc_O, row_scale)
+        pipeline_v.consumer_wait(smem_pipe_read, pipeline_v.consumer_try_wait(smem_pipe_read))
+        self.warp_scheduler_barrier_sync()
+        mma_pv_fn(B_idx=smem_pipe_read.index, wg_wait=0)
+        pipeline_v.consumer_release(smem_pipe_read)
+        smem_pipe_read.advance()
+        return smem_pipe_read
+
+    @cute.jit
+    def mma_one_n_block_intrawg_overlap(
+        self,
+        smem_pipe_read,
+        n_block: Int32,
+        mma_qk_fn,
+        mma_pv_fn,
+        pipeline_k,
+        pipeline_v,
+        acc_O: cute.Tensor,
+        tOrP: cute.Tensor,
+        smem_copy_params,
+        softmax,
+        seqlen,
+        scores_scale=None,
+        score_mod_fn=None,
+        mask_fn=None,
+        check_inf: cutlass.Constexpr = True,
+    ):
+        smem_pipe_read_v = smem_pipe_read.clone()
+        smem_pipe_read.advance()
+        pipeline_k.consumer_wait(smem_pipe_read, pipeline_k.consumer_try_wait(smem_pipe_read))
+        self.warp_scheduler_barrier_sync()
+        acc_S = mma_qk_fn(B_idx=smem_pipe_read.index, wg_wait=-1)
+        active_warps = (self.qhead_per_kvhead + 15) // 16
+        warp_in_wg = cute.arch.make_warp_uniform(cute.arch.warp_idx()) % 4
+        if const_expr(self.rescale_O_before_gemm):
+            if const_expr(active_warps >= 4):
+                softmax.rescale_O(acc_O, scores_scale)
+            else:
+                if warp_in_wg < active_warps:
+                    softmax.rescale_O(acc_O, scores_scale)
+        pipeline_v.consumer_wait(smem_pipe_read_v, pipeline_v.consumer_try_wait(smem_pipe_read_v))
+        mma_pv_fn(B_idx=smem_pipe_read_v.index, wg_wait=-1)
+        self.warp_scheduler_barrier_arrive()
+        warpgroup.wait_group(1)
+        pipeline_k.consumer_release(smem_pipe_read)
+
+        row_scale = cute.make_fragment_like(softmax.row_max, Float32)
+        if const_expr(active_warps >= 4):
+            if const_expr(score_mod_fn is not None):
+                score_mod_fn(acc_S, n_block=n_block, seqlen=seqlen)
+            if const_expr(mask_fn is not None):
+                mask_fn(acc_S=acc_S, n_block=n_block)
+            rs = softmax.online_softmax(acc_S, check_inf=check_inf)
+            row_scale.store(rs.load())
+        else:
+            if warp_in_wg < active_warps:
+                if const_expr(score_mod_fn is not None):
+                    score_mod_fn(acc_S, n_block=n_block, seqlen=seqlen)
+                if const_expr(mask_fn is not None):
+                    mask_fn(acc_S=acc_S, n_block=n_block)
+                rs = self._fast_online_softmax(softmax, acc_S, check_inf=check_inf)
+                row_scale.store(rs.load())
+        warpgroup.wait_group(0)
+        pipeline_v.consumer_release(smem_pipe_read_v)
+        if const_expr(active_warps >= 4):
+            tOrP_acc = layout_utils.reshape_acc_to_frgA(acc_S)
+            tOrP_cur = (
+                tOrP
+                if const_expr(self.mma_pv_is_rs)
+                else cute.make_rmem_tensor_like(tOrP_acc, self.dtype)
+            )
+            fa_utils.cvt_f16(tOrP_acc, tOrP_cur)
+            if const_expr(not self.rescale_O_before_gemm):
+                softmax.rescale_O(acc_O, row_scale)
+            if const_expr(self.rescale_O_before_gemm):
+                scores_scale.store(row_scale.load())
+        else:
+            if warp_in_wg < active_warps:
+                tOrP_acc = layout_utils.reshape_acc_to_frgA(acc_S)
+                tOrP_cur = (
+                    tOrP
+                    if const_expr(self.mma_pv_is_rs)
+                    else cute.make_rmem_tensor_like(tOrP_acc, self.dtype)
+                )
+                fa_utils.cvt_f16(tOrP_acc, tOrP_cur)
+                if const_expr(not self.rescale_O_before_gemm):
+                    softmax.rescale_O(acc_O, row_scale)
+                if const_expr(self.rescale_O_before_gemm):
+                    scores_scale.store(row_scale.load())
+        return smem_pipe_read
+
+    @cute.jit
+    def epilogue(
+        self,
+        acc_O: cute.Tensor,
+        lse: cute.Tensor,
+        mO: cute.Tensor,
+        mLSE,
+        sO: cute.Tensor,
+        seqlen,
+        gmem_tiled_copy_O: cute.TiledCopy,
+        tma_atom_O,
+        tiled_mma: cute.TiledMma,
+        tidx: Int32,
+        m_block: Int32,
+        head_idx: Int32,
+        batch_idx: Int32,
+    ):
+        super().epilogue(
+            acc_O,
+            lse,
+            mO,
+            mLSE,
+            sO,
+            seqlen,
+            gmem_tiled_copy_O,
+            tma_atom_O,
+            tiled_mma,
+            tidx,
+            m_block,
+            head_idx,
+            batch_idx,
+        )
+        if const_expr(self._publish_counters is not None):
+            if seqlen.num_splits == Int32(1):
+                item_idx = (
+                    head_idx * Int32(self.batch) + batch_idx
+                    if const_expr(self.head_major)
+                    else batch_idx * Int32(self.kv_heads) + head_idx
+                )
+                total = Int32(self.batch * self.kv_heads)
+                stride = self._publish_stride
+                full_waves_end = (total // stride) * stride
+                is_wave_end = (item_idx < full_waves_end) & (
+                    item_idx + stride >= full_waves_end
+                )
+                is_tail_end = item_idx >= full_waves_end
+                if is_wave_end | is_tail_end:
+                    cute.arch.fence_proxy("async.global")
+                    cute.arch.barrier(
+                        barrier_id=int(NamedBarrierFwd.Epilogue),
+                        number_of_threads=self.num_epilogue_threads,
+                    )
+                    if tidx < Int32(32):
+                        cute.arch.fence_acq_rel_gpu()
+                        if is_tail_end:
+                            head_base = head_idx * Int32(self.qhead_per_kvhead)
+                            for g in cutlass.range(tidx, self.qhead_per_kvhead, 32, unroll=1):
+                                cute.arch.red(
+                                    self._publish_counters.iterator
+                                    + self._publish_base
+                                    + head_base
+                                    + g,
+                                    Int32(1),
+                                    op="add",
+                                    dtype="s32",
+                                    sem="relaxed",
+                                    scope="gpu",
+                                )
+                        else:
+                            for prev in cutlass.range(
+                                self._publish_first, full_waves_end, stride, unroll=1
+                            ):
+                                ph = (
+                                    prev // Int32(self.batch)
+                                    if const_expr(self.head_major)
+                                    else prev % Int32(self.kv_heads)
+                                )
+                                head_base = ph * Int32(self.qhead_per_kvhead)
+                                for g in cutlass.range(
+                                    tidx, self.qhead_per_kvhead, 32, unroll=1
+                                ):
+                                    cute.arch.red(
+                                        self._publish_counters.iterator
+                                        + self._publish_base
+                                        + head_base
+                                        + g,
+                                        Int32(1),
+                                        op="add",
+                                        dtype="s32",
+                                        sem="relaxed",
+                                        scope="gpu",
+                                    )

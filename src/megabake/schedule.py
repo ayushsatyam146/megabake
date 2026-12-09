@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import heapq
+import os
 from bisect import bisect_left, bisect_right
 from collections import Counter
 from collections.abc import Mapping, Sequence
@@ -497,9 +498,11 @@ def _fold_norms(
     take part, and every token row in one token tile."""
     from .ops.norm import RMSNorm
 
-    if not (ring and selected_by_region):
+    if not selected_by_region:
         return phases
     if not any(phase.body.norm_fold.can_consume for phase in phases):
+        return phases
+    if not ring and any(phase.body.staging.supports_producer_ring for phase in phases):
         return phases
     if not any(_decode_attention(selected.program) for selected in selected_by_region.values()):
         return phases
@@ -685,9 +688,12 @@ def _counted_source(
     if sync.wait_mechanism == "ring":
         if not (counted_gemm_enabled() and ring and rows <= phase.body.tiles.cta_shape[0]):
             return None
+    elif sync.wait_mechanism == "table":
+        if not (counted_gemm_enabled() and rows <= phase.body.tiles.cta_shape[0]):
+            return None
     elif sync.wait_mechanism != "self":
         return None
-    if rows != 1 and (sync.wait_mechanism != "ring" or not counted_batch_enabled()):
+    if rows != 1 and (sync.wait_mechanism not in ("ring", "table") or not counted_batch_enabled()):
         return None
     activation = program.loads[0].value_id
     sources = [
@@ -712,13 +718,21 @@ def _counted_source(
         # counter per block of output columns means the whole block.
         if shape != (rows, reduction) or rows > producer.body.tiles.cta_shape[0]:
             return None
-    elif sync.wait_mechanism == "self" and rows == 1:
-        # Per-head counters (decode attention): the flattened output is the
-        # consumer's K.
-        if _numel(shape) != reduction:
+    elif producer.program.family == "attention":
+        if sync.wait_mechanism == "self" and rows == 1:
+            # Per-head counters (decode attention): the flattened output is the
+            # consumer's K.
+            if _numel(shape) != reduction:
+                return None
+        elif sync.wait_mechanism == "table":
+            # Batched table consumer: each head counter accumulates across the
+            # ``rows`` batch items (wait target = rows). Output may be 4D
+            # (batch, heads, 1, dim) or 3D (batch * heads, 1, dim).
+            if (shape[0] != rows and shape[0] % rows != 0) or _numel(shape) != rows * reduction:
+                return None
+        else:
             return None
     else:
-        # The ring's B loader reads 64-column tiles of a GEMM output only.
         return None
     return sources[0].producer_region_id
 
@@ -1690,6 +1704,21 @@ _FOLD_MAX_ROUNDS = 6
 _FOLD_MAX_PHASES = 6
 
 
+def _fold_round_limits(device: Any, worker_count: int | None) -> tuple[int, int]:
+    """Max rounds per folded phase and total rounds per interval, priced on ``device``."""
+    if device is None or os.environ.get("MEGABAKE_FOLD_PRICED", "1") == "0":
+        return _FOLD_MAX_ROUNDS_PER_PHASE, _FOLD_MAX_ROUNDS
+    generic = device.bodies.get("generic", {})
+    round_s = float(generic.get("round_s", 0.0))
+    start_s = float(generic.get("start_s", 0.0))
+    if round_s <= 0.0:
+        return _FOLD_MAX_ROUNDS_PER_PHASE, _FOLD_MAX_ROUNDS
+    overhead_s = device.barrier_s(worker_count) + device.sync.interval_skew_s + start_s
+    per_phase = max(_FOLD_MAX_ROUNDS_PER_PHASE, min(4, int(overhead_s / round_s)))
+    total = max(_FOLD_MAX_ROUNDS, per_phase * 2)
+    return per_phase, total
+
+
 def _fold_small_intervals(
     order: tuple[str, ...],
     barrier_after: tuple[bool, ...],
@@ -1713,6 +1742,7 @@ def _fold_small_intervals(
     """
     if device is not None and (device.barrier_s(worker_count) + device.sync.interval_skew_s) <= 0.0:
         return order, barrier_after, frozenset()
+    max_per_phase, max_total = _fold_round_limits(device, worker_count)
     graph = selection.graph
     threads = max(
         (selected.participants.participating_threads for selected in selection.selections),
@@ -1744,7 +1774,7 @@ def _fold_small_intervals(
         ):
             return None
         count = worker_rounds(program, threads, selected.body.recompute.elements_per_thread)
-        return count if count <= _FOLD_MAX_ROUNDS_PER_PHASE else None
+        return count if count <= max_per_phase else None
 
     def storage(region_ids: Sequence[str], *, writes: bool) -> frozenset[str]:
         values: list[str] = []
@@ -1788,7 +1818,7 @@ def _fold_small_intervals(
             def fits() -> bool:
                 phases = sum(len(group) for group in pending) + len(interval)  # noqa: B023  # Called immediately; intentionally reads current pending state after flush().
                 return (
-                    pending_rounds + sum(costs) <= _FOLD_MAX_ROUNDS  # noqa: B023  # Called immediately; intentionally reads current pending state after flush().
+                    pending_rounds + sum(costs) <= max_total  # noqa: B023  # Called immediately; intentionally reads current pending state after flush().
                     and phases <= _FOLD_MAX_PHASES
                 )
 

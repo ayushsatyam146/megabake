@@ -250,7 +250,9 @@ class _TeacherForcedCheck:
         # output's storage holds BF16(h * w), which its consumer GEMMs scale.
         # Those consumers are checked against PyTorch's norm recomputed from
         # the materialized h.
-        folded = {phase.region_id for phase in plan.phases if phase.folded}
+        folded = {phase.region_id for phase in plan.phases if phase.folded} | set(
+            compiled.generated.launch.folded_region_ids
+        )
         hidden = {
             value_id
             for selected in plan.selection.selections
@@ -296,6 +298,23 @@ class _TeacherForcedCheck:
             for key, value in values.items()
             if key not in hidden and storage_of(key) not in hidden_storage
         }
+        for selected in plan.selection.selections:
+            store = selected.program.store
+            target_shape = store.target_shape
+            if (
+                target_shape is not None
+                and len(target_shape) == 4
+                and len(store.shape) == 3
+                and target_shape[0] * target_shape[1] == store.shape[0]
+                and tuple(store.shape[1:]) == tuple(target_shape[2:])
+            ):
+                actual = values.get(store.value_id)
+                if actual is not None and tuple(actual.shape) == tuple(store.shape):
+                    values[store.value_id] = actual.as_strided(
+                        target_shape,
+                        (target_shape[1] * actual.stride(0), *actual.stride()),
+                        actual.storage_offset(),
+                    )
         originals = {id(private): original for private, original in self.snapshot.pairs}
         placeholders = [node.name for node in nodes if node.op == "placeholder"]
         inputs = {

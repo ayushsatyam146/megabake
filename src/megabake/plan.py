@@ -807,8 +807,21 @@ def _pooled_bytes(bodies: Sequence[BodyConfig]) -> int | None:
     return total
 
 
+def _pools_overlap(bodies: Sequence[BodyConfig]) -> bool:
+    """Whether ``bodies`` declare pooled scratch and every pooled body shares
+    one buffer (``pool_mode='max'``)."""
+    pooled = [body.scratch for body in bodies if body.scratch.pool]
+    return bool(pooled) and all(scratch.pool_mode == "max" for scratch in pooled)
+
+
+def _combined_shared_bytes(pooled: int, union_bytes: int, overlap: bool) -> int:
+    """Combine a launch's pooled scratch and unpooled generic union."""
+    return max(pooled, union_bytes) if overlap else pooled + union_bytes
+
+
 def _projected_shared_memory(plan: KernelPlan) -> int:
-    pooled = _pooled_bytes([phase.body for phase in plan.phases])
+    bodies = [phase.body for phase in plan.phases]
+    pooled = _pooled_bytes(bodies)
     if pooled is None:
         return plan.launch.dynamic_shared_memory_bytes
     phase_sizes = {
@@ -823,11 +836,12 @@ def _projected_shared_memory(plan: KernelPlan) -> int:
         ),
         default=0,
     )
-    return pooled + union_bytes
+    return _combined_shared_bytes(pooled, union_bytes, _pools_overlap(bodies))
 
 
 def _selection_projected_shared_memory(selection: BodySelectionPlan) -> int:
-    pooled = _pooled_bytes([selected.body for selected in selection.selections])
+    bodies = [selected.body for selected in selection.selections]
+    pooled = _pooled_bytes(bodies)
     if pooled is None:
         return 0
     union_bytes = max(
@@ -838,4 +852,4 @@ def _selection_projected_shared_memory(selection: BodySelectionPlan) -> int:
         ),
         default=0,
     )
-    return pooled + union_bytes
+    return _combined_shared_bytes(pooled, union_bytes, _pools_overlap(bodies))

@@ -28,11 +28,16 @@ USES_PRODUCER_RING = False
 RUN_TABLE_PREFETCH = True
 # The shell can store D through quack's TMA reduce-add atom instead of C.
 RUN_TABLE_ADD = True
+# The shell supports counted producer/consumer tile counters without a ring.
+RUN_TABLE_COUNTED = True
+# The shell can skip its trailing PHASE_BARRIER when the caller's phase loop
+# immediately synchronizes the full CTA (no producer warpgroup split).
+RUN_TABLE_CALLER_SYNCS = True
 
 
 def prefetch_enabled() -> bool:
-    """MEGABAKE_QUACK_PREFETCH=0 disables the cross-phase weight prefetch."""
-    return os.environ.get("MEGABAKE_QUACK_PREFETCH", "1") == "1"
+    """MEGABAKE_QUACK_PREFETCH=1 enables the cross-phase weight prefetch."""
+    return os.environ.get("MEGABAKE_QUACK_PREFETCH", "0") == "1"
 
 # Largest capacity worth lending: quack's stage heuristic saturates well
 # below it for the decode tiles (64 or 128 weight rows x 64 K per stage).
@@ -42,7 +47,7 @@ MAX_CAPACITY = 200 * 1024
 def keeps_producer_warpgroup() -> bool:
     """Whether the launch keeps MegaBake's 128-thread producer warpgroup (idle
     for quack GEMMs) and its 216/64 register split."""
-    return os.environ.get("MEGABAKE_QUACK_PRODUCER", "1") == "1"
+    return os.environ.get("MEGABAKE_QUACK_PRODUCER", "0") == "1"
 
 
 def validate_launch(event_schedule, table):
@@ -67,6 +72,25 @@ def split_k(body) -> int:
     """K splits of a quack body name; paired GEMMs stay unsplit."""
     match = re.search(r"_k(\d+)(?=_|$)", body.name)
     return int(match.group(1)) if match else 1
+
+
+def is_stream_k(body) -> bool:
+    """Whether a quack body runs hybrid Data-Parallel + Stream-K."""
+    return bool(re.search(r"_sk(?=_|$)", body.name))
+
+
+def stream_k_scratch(
+    output_tiles: int, tile_m: int, tile_n: int, paired: bool, workers: int
+) -> tuple[int, int]:
+    """FP32 workspace elements and Int32 semaphores for hybrid DP + Stream-K."""
+    dp_tiles = 0
+    if output_tiles > workers:
+        full_waves = output_tiles // workers
+        if full_waves > 1:
+            dp_tiles = (full_waves - 1) * workers
+    sk_tiles = output_tiles - dp_tiles
+    tile_elems = (2 * tile_m if paired else tile_m) * tile_n
+    return sk_tiles * tile_elems, sk_tiles
 
 
 def codegen_config(body, program):
@@ -128,6 +152,22 @@ def c_operand_index(fused_loads, fused_layouts, rows: int, columns: int, paired:
     return None
 
 
+def shared_layout(max_shared_bytes: int, worker_scratch_bytes: int) -> tuple[int, int, int]:
+    """Return ``(capacity, storage, offset)`` for a launch's quack storage
+    and worker scratch tail."""
+    max_storage = (max_shared_bytes - 3072) // 1024 * 1024
+    capacity = min(MAX_CAPACITY, max_storage)
+    need = max(0, worker_scratch_bytes)
+    if capacity < 64 * 1024 or need > max_storage:
+        raise ValueError(
+            f"quack GEMM needs at least 64 KiB + {need} B scratch within {max_shared_bytes} B"
+        )
+    scratch_aligned = ((need + 1023) // 1024) * 1024
+    storage = min(max_storage, max(capacity, capacity + scratch_aligned))
+    offset = ((storage - need) // 1024) * 1024
+    return capacity, storage, offset
+
+
 def shared_capacity(free_bytes: int) -> int:
     """Bytes of stage memory the quack variants share, given the shared
     memory left after the generic bodies' scratch (the struct's mbarriers
@@ -154,6 +194,7 @@ def table_import():
         "from megabake.bodies.cuda.sm90.quack_gemm import (\n"
         "    QuackGemmSm90,\n"
         "    build_quack_table_descriptors as build_table_descriptors,\n"
+        "    quack_shared_storage,\n"
         ")\n"
         "from megabake.bodies.cuda.sm90.gemm import table_descriptors\n"
     )
@@ -178,6 +219,14 @@ def table_definition(spec, tile, epilogues):
         + f"    capacity={spec.get('capacity', QUACK_TABLE_SHARED_BYTES)},\n"
         + (f"    mnk={tuple(spec['mnk'])!r},\n" if spec.get("mnk") else "")
         + (f"    split_k={spec['splits']},\n" if spec.get("splits", 1) > 1 else "")
+        + ("    stream_k=True,\n" if spec.get("stream_k") else "")
+        + (
+            f"    fold=True,\n    fold_width={spec['fold'][0]},\n"
+            f"    fold_eps={spec['fold'][1]!r},\n    fold_slots={spec['fold'][2]},\n"
+            f"    fold_role={spec['fold'][3]},\n"
+            if spec.get("fold")
+            else ""
+        )
         + ")"
     )
 

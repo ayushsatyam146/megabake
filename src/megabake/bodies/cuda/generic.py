@@ -1145,14 +1145,62 @@ def _try_vectorized_row_reduction(
         **scalar_hoisted,
         **{lid: f"_p_val_{load_to_group[lid]}" for lid in post_loads if lid in load_to_group},
     }
+    inv_defs: list[tuple[str, str, str]] = []
+
+    def _hoist_post_invariants(expr: ScalarExpression) -> ScalarExpression:
+        """Replace maximal subexpressions of ``post`` that depend only on
+        ``accumulator`` / constants / row-scalars (e.g. ``rsqrt(mean + eps)``)
+        with synthetic loads hoisted before the per-element vector loop."""
+        if isinstance(expr, (Constant, Load, Accumulator)):
+            return expr
+        used = _referenced_load_ids(expr)
+        if not (used & set(load_to_group)):
+            # Non-trivial loop-invariant subexpression (Unary/Binary/Cast/Where
+            # referencing accumulator/scalars only): hoist once per row.
+            token_inv = _HOISTED_LOADS.set(scalar_hoisted)
+            try:
+                emitted = _emit_expression(
+                    expr, load_indices, {**axis_coordinates, post_axis: "_vec_p"}, program.loads
+                )
+            finally:
+                _HOISTED_LOADS.reset(token_inv)
+            inv_id = f"__row_inv_{len(inv_defs)}"
+            inv_defs.append((inv_id, emitted.code, emitted.dtype))
+            post_hoisted[inv_id] = inv_id
+            return Load(inv_id, emitted.dtype)
+        if isinstance(expr, Unary):
+            return replace(expr, operand=_hoist_post_invariants(expr.operand))
+        if isinstance(expr, Cast):
+            return replace(expr, operand=_hoist_post_invariants(expr.operand))
+        if isinstance(expr, Binary):
+            return replace(
+                expr,
+                lhs=_hoist_post_invariants(expr.lhs),
+                rhs=_hoist_post_invariants(expr.rhs),
+            )
+        if isinstance(expr, Where):
+            return replace(
+                expr,
+                condition=_hoist_post_invariants(expr.condition),
+                true_value=_hoist_post_invariants(expr.true_value),
+                false_value=_hoist_post_invariants(expr.false_value),
+            )
+        return expr
+
+    hoisted_post = _hoist_post_invariants(program.post)
+    post_load_indices = {**load_indices, **{inv_id: -1 for inv_id, _, _ in inv_defs}}
+    post_all_loads = (
+        *program.loads,
+        *(IndexedLoad(inv_id, inv_id, (), (), inv_dtype) for inv_id, _, inv_dtype in inv_defs),
+    )
     token = _HOISTED_LOADS.set(post_hoisted)
     try:
         vec_post = _cast_expression(
             _emit_expression(
-                program.post,
-                load_indices,
+                hoisted_post,
+                post_load_indices,
                 {**axis_coordinates, post_axis: "_vec_p"},
-                program.loads,
+                post_all_loads,
             ),
             store.dtype,
         )
@@ -1180,6 +1228,8 @@ def _try_vectorized_row_reduction(
     lines.append(f"{pad}accumulator = {accumulator_type}({vec_init.code})\n")
     lines.append(f"{pad}for warp_index in cutlass.range_constexpr(warps):\n")
     lines.append(f"{pad}    {merge_partial}\n")
+    for inv_id, inv_code, _ in inv_defs:
+        lines.append(f"{pad}{inv_id} = {inv_code}\n")
 
     out_elem_t = _cutlass_type(store.dtype)
     out_align = min(16, vec * _dtype_bytes(store.dtype))
@@ -1848,7 +1898,19 @@ def _emit_expression(
             left = _cast_expression(left, expression.dtype)
             right = _cast_expression(right, expression.dtype)
         if expression.operator == "pow":
-            code = f"cute.pow({left.code}, {right.code})"
+            rhs_unwrapped = expression.rhs
+            while isinstance(rhs_unwrapped, Cast):
+                rhs_unwrapped = rhs_unwrapped.operand
+            if isinstance(rhs_unwrapped, Constant) and rhs_unwrapped.value in (2, 2.0):
+                if expression.dtype in _HALF_DTYPES:
+                    left_f32 = _cast_expression(left, "torch.float32")
+                    return _cast_expression(
+                        _TypedExpression(f"({left_f32.code} * {left_f32.code})", "torch.float32"),
+                        expression.dtype,
+                    )
+                code = f"({left.code} * {left.code})"
+            else:
+                code = f"cute.pow({left.code}, {right.code})"
         elif expression.operator == "maximum":
             code = _maximum_code(left.code, right.code)
         elif expression.operator == "minimum":

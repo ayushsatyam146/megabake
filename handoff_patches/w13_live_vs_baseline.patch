@@ -1,0 +1,431 @@
+diff --git a/src/megabake/bodies/cuda/backend.py b/src/megabake/bodies/cuda/backend.py
+index 9af7f44..c412a62 100644
+--- a/src/megabake/bodies/cuda/backend.py
++++ b/src/megabake/bodies/cuda/backend.py
+@@ -137,6 +137,7 @@ class CudaTargetBackend:
+         quack = environ.get("MEGABAKE_QUACK_GEMM", "0")
+         return {
+             "cutlass": str(getattr(cutlass, "__version__", "unknown")),
++            "dispatch_opt_version": 3,
+             "weight_stream_stages": WEIGHT_STREAM_STAGES,
+             "producer_warp": producer_warp_enabled(),
+             # quack GEMM bodies (sm90/quack_gemm.py) and their shell knobs.
+diff --git a/src/megabake/bodies/cuda/codegen.py b/src/megabake/bodies/cuda/codegen.py
+index 3a7b355..1848552 100644
+--- a/src/megabake/bodies/cuda/codegen.py
++++ b/src/megabake/bodies/cuda/codegen.py
+@@ -575,6 +575,7 @@ def _emit_generic_module(
+     ]
+     if has_g0:
+         launch_arguments.insert(-1, "max_active_clusters: cutlass.Constexpr")
++    cooperative_flag = "True" if os.environ.get("MEGABAKE_COOPERATIVE", "1") == "1" else "False"
+     source = f"""import cutlass
+ import cutlass.cute as cute
+ from cuda.bindings import driver as cuda
+@@ -642,7 +643,7 @@ def launch(
+ {f"        g0_values{chr(10)}" if has_g0 else ""}    ).launch(
+         grid=[1, 1, workers],
+         block=[{plan.launch.threads_per_block}, 1, 1],
+-        cooperative=True,
++        cooperative={cooperative_flag},
+ {launch_smem}        stream=stream,
+     )
+ """
+@@ -2202,7 +2203,9 @@ def _emit_table_module(
+             else ""
+         )
+         + (
+-            "    if _thread == 0:\n        _gemm_0.ring_init(_gemm_scratch, _stall_base)\n" if ring_pages else ""
++            "    if _thread == 0:\n        _gemm_0.ring_init(_gemm_scratch, _stall_base)\n"
++            if ring_pages
++            else ""
+         )
+         + f"    {_grid_barrier('_ordinal + cutlass.Int32(1)', 'cutlass.Int32(-1)', stall_timeout)}\n"
+         + (
+@@ -2230,6 +2233,7 @@ def _emit_table_module(
+             f"phase_table[phase, {width + 1}]", sorted(streamed_variants), stall_timeout
+         )
+     )
++    phase_table_width = len(phase_table[0])
+     if prefetch_rows and not streaming and stall_inject is None and not CTA_TIMER:
+         # Arrive, prefetch the next interval's warp-row weights into L2 while
+         # the other CTAs arrive, then wait (_l2_prefetch_rows).
+@@ -2253,7 +2257,6 @@ def _emit_table_module(
+             )
+             + f"            {_grid_barrier('_ordinal + phase_table[phase, 1]', 'phase', stall_timeout, wait_only=True)}\n"
+         )
+-    phase_table_width = len(phase_table[0])
+     gemm_import = (
+         "from megabake.bodies.cuda.sm90.gemm import (\n"
+         "    HopperWgmmaGemmPersistentKernel,\n"
+@@ -2267,6 +2270,29 @@ def _emit_table_module(
+     if gemm_impl is not None:
+         gemm_import = gemm_impl.table_import()
+         gemm_splits = list(gemm_impl.descriptor_splits(gemm_splits))
++    stride_dispatch = (
++        f"        _stride = phase_table[phase, {stride_column}]\n"
++        "        if _stride > 1:\n"
++        "            _strided = _block // _stride\n"
++        "            _rotated = _units\n"
++        "            if (_block % _stride) == 0:\n"
++        "                if _strided < _units:\n"
++        "                    _rotated = _strided\n"
++        "            _workers = workers\n"
++        if stride_columns
++        else ""
++    )
++    has_recompute = any(phase.recompute for phase in plan.phases)
++    recompute_dispatch = (
++        "        if _rotation < 0:\n"
++        "            # A recompute phase: this CTA runs every tile itself.\n"
++        "            _rotated = cutlass.Int32(0)\n"
++        "            _workers = cutlass.Int32(1)\n"
++        if has_recompute
++        else ""
++    )
++    recompute_fence = _recompute_proxy_fence(plan) if has_recompute else ""
++    cooperative_flag = "True" if os.environ.get("MEGABAKE_COOPERATIVE", "1") == "1" else "False"
+     source = f"""import cutlass
+ import cutlass.cute as cute
+ from cuda.bindings import driver as cuda
+@@ -2382,23 +2408,13 @@ def megabake_kernel(
+         variant = cute.arch.make_warp_uniform(phase_table[phase, 0])
+         _rotation = cute.arch.make_warp_uniform(phase_table[phase, 2])
+         _units = cute.arch.make_warp_uniform(phase_table[phase, {width}])
+-{_cta_timer_stamp(f"{1 + 2 * len(plan.phases)} + phase", "        ") if 3 * len(plan.phases) + 1 <= CTA_TIMER_STRIDE else ""}        _rotated = (_block + workers - _rotation) % workers
++{_cta_timer_stamp(f"{1 + 2 * len(plan.phases)} + phase", "        ") if 3 * len(plan.phases) + 1 <= CTA_TIMER_STRIDE else ""}        _rotated = _block - _rotation
++        if _rotated < 0:
++            _rotated = _rotated + workers
+         _workers = workers
+-{_partition_source(cap_column) if partitions else ""}        _stride = phase_table[phase, {stride_column}]
+-        if _stride > 1:
+-            _strided = _block // _stride
+-            _rotated = _units
+-            if (_block % _stride) == 0:
+-                if _strided < _units:
+-                    _rotated = _strided
+-            _workers = workers
+-        if _rotation < 0:
+-            # A recompute phase: this CTA runs every tile itself.
+-            _rotated = cutlass.Int32(0)
+-            _workers = cutlass.Int32(1)
+-        if _rotated < _units:
++{_partition_source(cap_column) if partitions else ""}{stride_dispatch}{recompute_dispatch}        if _rotated < _units:
+ {dispatch}
+-{_recompute_proxy_fence(plan)}{_descriptor_prefetch(runner_variants, paired_variants, len(plan.phases))}{_cta_timer_stamp("1 + 2 * phase", "        ", synchronize=True)}        if phase_table[phase, 1] != 0:
++{recompute_fence}{_descriptor_prefetch(runner_variants, paired_variants, len(plan.phases))}{_cta_timer_stamp("1 + 2 * phase", "        ", synchronize=True)}        if phase_table[phase, 1] != 0:
+ {phase_barrier}{_phase_timer_stamp("phase", "            ")}{_interval_sync()}
+ {_cta_timer_stamp("2 + 2 * phase", "        ", ordered=True)}
+ 
+@@ -2428,7 +2444,7 @@ def launch(
+ {gemm_kernel_call}{flash_kernel_call}    ).launch(
+         grid=[1, 1, workers],
+         block=[{launch_threads}, 1, 1],
+-        cooperative=True,
++        cooperative={cooperative_flag},
+ {launch_smem}        stream=stream,
+     )
+ """
+diff --git a/src/megabake/bodies/cuda/cudagraphs.py b/src/megabake/bodies/cuda/cudagraphs.py
+index 4f7fda5..a26591d 100644
+--- a/src/megabake/bodies/cuda/cudagraphs.py
++++ b/src/megabake/bodies/cuda/cudagraphs.py
+@@ -11,6 +11,7 @@ through the same code as an Inductor call compiled with its own CUDA graphs.
+ 
+ from __future__ import annotations
+ 
++import os
+ from collections.abc import Callable, Sequence
+ from typing import Any
+ 
+@@ -18,6 +19,7 @@ import torch
+ import torch.utils._pytree as pytree
+ 
+ from ...diagnostics import CompilerDiagnostic, CompilerError
++from .platform import cuda
+ 
+ 
+ def mutated_placeholder_positions(graph: torch.fx.GraphModule) -> tuple[int, ...]:
+@@ -135,6 +137,15 @@ def wrap_cudagraph_trees(
+     if len(placeholders) != input_count or len(original_inputs) != input_count:
+         return forward
+ 
++    if os.environ.get("MEGABAKE_DIRECT_CUDAGRAPH", "1") == "1":
++        return _wrap_direct_cudagraph(
++            forward,
++            inner_compiled,
++            original_inputs,
++            input_count,
++            parameter_positions | state_positions,
++        )
++
+     def boxed_forward(inputs: list[Any]) -> Any:
+         # cudagraph_trees calls this only to run the model (warm-up, recording
+         # or an eager fallback), never to replay.
+@@ -187,6 +198,217 @@ def wrap_cudagraph_trees(
+     return wrapped
+ 
+ 
++def _attach_cudagraph_attrs(
++    wrapped: Callable[..., Any],
++    forward: Callable[..., Any],
++    do_cudagraphs: Any,
++) -> Callable[..., Any]:
++    wrapped.megabake_cudagraphs = True
++    wrapped.megabake_disable_cudagraphs = do_cudagraphs
++    wrapped.megabake_eager_callable = forward
++    for attr in (
++        "megabake_compiled",
++        "megabake_trace",
++        "megabake_context",
++        "megabake_compile_us",
++        "megabake_cache_hit",
++        "megabake_hoisted",
++    ):
++        if hasattr(forward, attr):
++            setattr(wrapped, attr, getattr(forward, attr))
++    return wrapped
++
++
++def _same_static_buffers(
++    args: tuple[Any, ...],
++    static_pairs: list[tuple[int, torch.Tensor]],
++    static_ptrs: tuple[int, ...],
++) -> bool:
++    for idx, (pos, expected) in enumerate(static_pairs):
++        arg = args[pos]
++        if arg is expected:
++            continue
++        if (
++            not isinstance(arg, torch.Tensor)
++            or arg.data_ptr() != static_ptrs[idx]
++            or arg.shape != expected.shape
++            or arg.stride() != expected.stride()
++            or arg.dtype != expected.dtype
++            or arg.device != expected.device
++        ):
++            return False
++        static_pairs[idx] = (pos, arg)
++    return True
++
++
++def _wrap_direct_cudagraph(
++    forward: Callable[..., Any],
++    inner_compiled: Callable[..., Any],
++    original_inputs: Sequence[Any],
++    input_count: int,
++    static_positions: set[int],
++) -> Callable[..., Any]:
++    """Capture and replay one direct ``torch.cuda.CUDAGraph`` without
++    ``cudagraph_trees`` per-call Python/tree dispatch overhead."""
++    from torch._inductor.utils import BoxedBool
++
++    from ...runtime import recording_graph_launches
++
++    do_cudagraphs = BoxedBool(True)
++    static_pos = tuple(sorted(static_positions))
++    dynamic_pos = tuple(i for i in range(input_count) if i not in static_positions)
++    device_index = next(
++        (
++            value.device.index or 0
++            for value in original_inputs
++            if isinstance(value, torch.Tensor) and value.device.type == "cuda"
++        ),
++        0,
++    )
++    get_raw_stream = torch._C._cuda_getCurrentRawStream
++    cu_memcpy_dtod_async = cuda.cuMemcpyDtoDAsync
++    cu_stream_cls = cuda.CUstream
++
++    phase = 0  # 0: first eager warmup, 1: capture on next call, 2: direct replay
++    graph: torch.cuda.CUDAGraph | None = None
++    captured_output: Any = None
++    runtime_state: Any = None
++    graph_states: tuple[Any, ...] = ()
++    static_pairs: list[tuple[int, torch.Tensor]] = []
++    static_ptrs: tuple[int, ...] = ()
++    dynamic_items: tuple[
++        tuple[int, torch.Tensor, int, int, torch.Size, tuple[int, ...], torch.dtype, torch.device, bool],
++        ...,
++    ] = ()
++    last_raw_stream = -1
++    last_cu_stream: Any = None
++
++    def wrapped(*args: Any) -> Any:
++        nonlocal phase, graph, captured_output, runtime_state, graph_states
++        nonlocal static_pairs, static_ptrs, dynamic_items, last_raw_stream, last_cu_stream
++
++        if not do_cudagraphs or len(args) != input_count:
++            return forward(*args)
++
++        if phase == 2:
++            for pos, expected in static_pairs:
++                if args[pos] is not expected:
++                    if not _same_static_buffers(args, static_pairs, static_ptrs):
++                        phase = 1
++                        break
++            else:
++                cu_stream = None
++                for (
++                    pos,
++                    cap,
++                    cap_ptr,
++                    nbytes,
++                    cap_shape,
++                    cap_stride,
++                    cap_dtype,
++                    cap_device,
++                    cap_contiguous,
++                ) in dynamic_items:
++                    arg = args[pos]
++                    if arg is cap:
++                        continue
++                    if (
++                        not isinstance(arg, torch.Tensor)
++                        or arg.shape != cap_shape
++                        or arg.stride() != cap_stride
++                        or arg.dtype != cap_dtype
++                        or arg.device != cap_device
++                    ):
++                        phase = 1
++                        break
++                    if nbytes:
++                        if cap_contiguous:
++                            if cu_stream is None:
++                                raw = get_raw_stream(device_index)
++                                if raw != last_raw_stream:
++                                    last_raw_stream = raw
++                                    last_cu_stream = cu_stream_cls(raw)
++                                cu_stream = last_cu_stream
++                            cu_memcpy_dtod_async(
++                                cap_ptr, arg.data_ptr(), nbytes, cu_stream
++                            )
++                        else:
++                            cap.copy_(arg)
++                else:
++                    for state in graph_states:
++                        state.graph_replayed()
++                    graph.replay()
++                    return captured_output
++
++        if phase == 0:
++            outputs = forward(*args)
++            runtime_state = getattr(inner_compiled, "megabake_runtime_state", None)
++            if runtime_state is not None:
++                phase = 1
++            return outputs
++
++        # phase == 1: capture a direct CUDA graph for these static buffers & shapes.
++        if not all(
++            isinstance(arg, torch.Tensor)
++            and arg.device.type == "cuda"
++            and (arg.device.index or 0) == device_index
++            for arg in args
++        ):
++            return forward(*args)
++
++        captured_static = tuple(args[pos] for pos in static_pos)
++        static_pairs = [(pos, tensor) for pos, tensor in zip(static_pos, captured_static, strict=True)]
++        static_ptrs = tuple(tensor.data_ptr() for tensor in captured_static)
++
++        captured_dynamic = []
++        items = []
++        for pos in dynamic_pos:
++            arg = args[pos]
++            cap = torch.empty_strided(
++                arg.shape, arg.stride(), dtype=arg.dtype, device=arg.device
++            )
++            cap.copy_(arg)
++            captured_dynamic.append(cap)
++            items.append(
++                (
++                    pos,
++                    cap,
++                    cap.data_ptr(),
++                    cap.nbytes if cap.is_contiguous() else 0,
++                    cap.shape,
++                    tuple(cap.stride()),
++                    cap.dtype,
++                    cap.device,
++                    cap.is_contiguous(),
++                )
++            )
++        dynamic_items = tuple(items)
++
++        capture_args = [None] * input_count
++        for pos, tensor in static_pairs:
++            capture_args[pos] = tensor
++        for pos, cap in zip(dynamic_pos, captured_dynamic, strict=True):
++            capture_args[pos] = cap
++
++        forward.megabake_prepare_runtime(*capture_args)
++        new_graph = torch.cuda.CUDAGraph()
++        with recording_graph_launches() as launched:
++            with torch.cuda.graph(new_graph):
++                captured_output = forward(*capture_args)
++            graph_states = tuple(dict.fromkeys(launched))
++        if not graph_states:
++            phase = 0
++            return forward(*args)
++        graph = new_graph
++        phase = 2
++        for state in graph_states:
++            state.graph_replayed()
++        graph.replay()
++        return captured_output
++
++    return _attach_cudagraph_attrs(wrapped, forward, do_cudagraphs)
++
++
+ class GraphedCall:
+     """One MegaBake call captured in a CUDA graph; made by ``graphed``."""
+ 
+diff --git a/src/megabake/bodies/cuda/runtime_ops.py b/src/megabake/bodies/cuda/runtime_ops.py
+index 09159bc..fc1f6a6 100644
+--- a/src/megabake/bodies/cuda/runtime_ops.py
++++ b/src/megabake/bodies/cuda/runtime_ops.py
+@@ -258,14 +258,21 @@ def poll_at_least(
+     seen = cute.arch.load(address, cutlass.Int32, sem="acquire", scope="gpu")
+     unmet = cute.arch.vote_any_sync(seen < target)
+     if unmet:
+-        start = cute.arch.globaltimer()
++        iters = cutlass.Int32(0)
++        start = cutlass.Int64(0)
+         waiting = unmet
+         while waiting:
+             seen = cute.arch.load(address, cutlass.Int32, sem="acquire", scope="gpu")
+             unmet = cute.arch.vote_any_sync(seen < target)
+-            in_time = cute.arch.vote_all_sync(
+-                cute.arch.globaltimer() - start <= cutlass.Int64(timeout_ns)
+-            )
++            iters = iters + cutlass.Int32(1)
++            in_time = cutlass.Boolean(True)
++            if iters == cutlass.Int32(128):
++                start = cute.arch.globaltimer()
++            elif iters > cutlass.Int32(128):
++                if (iters & cutlass.Int32(127)) == cutlass.Int32(0):
++                    in_time = cute.arch.vote_all_sync(
++                        cute.arch.globaltimer() - start <= cutlass.Int64(timeout_ns)
++                    )
+             waiting = unmet & in_time
+         # Still unmet after the loop: it ended on the timeout.
+         if unmet:
+diff --git a/src/megabake/bodies/cuda/session.py b/src/megabake/bodies/cuda/session.py
+index 96fd91d..edcdaf8 100644
+--- a/src/megabake/bodies/cuda/session.py
++++ b/src/megabake/bodies/cuda/session.py
+@@ -218,7 +218,13 @@ class _RuntimeState:
+ 
+     def graph_replayed(self) -> None:
+         """Account for one replay of a graph that captured this state's launch."""
+-        self._wrap_calls()
++        limit = getattr(self, "_wrap_call_limit", None)
++        if limit is None:
++            stride = max(self.generated.launch.barrier_epochs, 1)
++            limit = _MAX_EPOCH // (stride * self.plan.launch.grid_size)
++            self._wrap_call_limit = limit
++        if self._calls + 1 > limit:
++            self._wrap_calls()
+         self._calls += 1
+ 
+     def snapshot_bindings(self) -> None:

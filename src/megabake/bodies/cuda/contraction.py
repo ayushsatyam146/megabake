@@ -56,17 +56,17 @@ from ..interface import (
 PROVIDER_NAME = "contraction"
 WARP_ROW_THREADS = 256
 WARP_ROW_WARPS = WARP_ROW_THREADS // 32
-# Output columns per warp (1-3) and per paired warp (1-2: two weight rows each).
-WARP_ROW_MAX_ROWS = 3
+# Output columns per warp (1-7) and per paired warp (1-2: two weight rows each).
+WARP_ROW_MAX_ROWS = 7
 WARP_ROW_PAIRED_MAX_ROWS = 2
 # 16-byte vectors per lane, row and stage, and the stage bounds.
 WARP_ROW_VECTORS = 2
 WARP_ROW_MIN_STAGES = 2
-WARP_ROW_MAX_STAGES = 3
+WARP_ROW_MAX_STAGES = 4
 # Shared memory one warp-row body may take: the producer ring sizes itself
 # from what generic bodies leave free, and its gain saturates at 20-24 pages
 # of 10 KiB (codegen), so the stages stay well below half the SM.
-WARP_ROW_MAX_SHARED_BYTES = 72 * 1024
+WARP_ROW_MAX_SHARED_BYTES = 76 * 1024
 
 _ELEMENT_TYPES = {"torch.bfloat16": "cutlass.BFloat16", "torch.float16": "cutlass.Float16"}
 
@@ -255,7 +255,7 @@ def warp_row_with_columns(
 # size, so the scratch union does not grow next to a table GEMM's own
 # staging (Llama-3.2-1B's LM head: 148 KiB). o (K = 2048) then holds its
 # whole tile in flight while the attention runs.
-WARP_ROW_COUNTED_BYTES = int(os.environ.get("MEGABAKE_WARP_ROW_COUNTED_BYTES", str(68 * 1024)))
+WARP_ROW_COUNTED_BYTES = int(os.environ.get("MEGABAKE_WARP_ROW_COUNTED_BYTES", str(76 * 1024)))
 
 
 def warp_row_counted_stages(config: BodyConfig) -> BodyConfig:
@@ -506,13 +506,51 @@ def _stage_normalized_activation(
         _HOISTED_LOADS.reset(token)
     unroll = ", unroll_full=True" if -(-reduction // threads) <= 16 else ""
     indent = "            "
+    cached_loads = [load for load in reduce_loads if load in post_loads]
+    post_only_loads = [load for load in post_loads if load not in cached_loads]
+    if cached_loads and reduction % threads == 0 and (reduction // threads) <= 32:
+        per_thread = reduction // threads
+        reduce_lines: list[str] = []
+        for idx in range(per_thread):
+            k_line = f"{indent}norm_k = thread + {idx * threads}" if idx else f"{indent}norm_k = thread"
+            reduce_lines.append(k_line)
+            for line in bind(reduce_loads):
+                reduce_lines.append(f"{indent}{line}")
+            for load in cached_loads:
+                reduce_lines.append(f"{indent}norm_saved_{load.id}_{idx} = {hoisted[load.id]}")
+            reduce_lines.append(f"{indent}accumulator = norm_total")
+            reduce_lines.append(
+                f"{indent}norm_total = {_cast_expression(combine, 'torch.float32').code}"
+            )
+        post_lines: list[str] = []
+        for idx in range(per_thread):
+            k_line = f"{indent}norm_k = thread + {idx * threads}" if idx else f"{indent}norm_k = thread"
+            post_lines.append(k_line)
+            for load in cached_loads:
+                post_lines.append(f"{indent}{hoisted[load.id]} = norm_saved_{load.id}_{idx}")
+            for line in bind(post_only_loads):
+                post_lines.append(f"{indent}{line}")
+            post_lines.append(f"{indent}norm_value = {post.code}")
+            post_lines.append(
+                f"{indent}cute.make_tensor(ring + {offset} + norm_k, cute.make_layout(1))[0] = norm_value.to({element})"
+            )
+    else:
+        reduce_lines = [
+            f"{indent}for norm_k in cutlass.range(thread, {reduction}, {threads}{unroll}):",
+            *(f"{indent}    {line}" for line in bind(reduce_loads)),
+            f"{indent}    accumulator = norm_total",
+            f"{indent}    norm_total = {_cast_expression(combine, 'torch.float32').code}",
+        ]
+        post_lines = [
+            f"{indent}for norm_k in cutlass.range(thread, {reduction}, {threads}{unroll}):",
+            *(f"{indent}    {line}" for line in bind(post_loads)),
+            f"{indent}    norm_value = {post.code}",
+            f"{indent}    cute.make_tensor(ring + {offset} + norm_k, cute.make_layout(1))[0] = norm_value.to({element})",
+        ]
     return [
         f"{indent}norm_zero = cutlass.Int32(0)",
         f"{indent}norm_total = {_cast_expression(init, 'torch.float32').code}",
-        f"{indent}for norm_k in cutlass.range(thread, {reduction}, {threads}{unroll}):",
-        *(f"{indent}    {line}" for line in bind(reduce_loads)),
-        f"{indent}    accumulator = norm_total",
-        f"{indent}    norm_total = {_cast_expression(combine, 'torch.float32').code}",
+        *reduce_lines,
         f"{indent}norm_total = cute.arch.warp_reduction_sum(norm_total)",
         f"{indent}if lane == 0:",
         f"{indent}    {partials}[warp] = norm_total",
@@ -520,10 +558,7 @@ def _stage_normalized_activation(
         f"{indent}accumulator = {partials}[0]",
         f"{indent}for norm_warp in cutlass.range_constexpr(1, {threads // 32}):",
         f"{indent}    accumulator = accumulator + {partials}[norm_warp]",
-        f"{indent}for norm_k in cutlass.range(thread, {reduction}, {threads}{unroll}):",
-        *(f"{indent}    {line}" for line in bind(post_loads)),
-        f"{indent}    norm_value = {post.code}",
-        f"{indent}    cute.make_tensor(ring + {offset} + norm_k, cute.make_layout(1))[0] = norm_value.to({element})",
+        *post_lines,
         f"{indent}cute.arch.sync_threads()",
     ]
 

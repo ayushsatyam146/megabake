@@ -1,0 +1,250 @@
+diff --git a/src/megabake/bodies/cuda/codegen.py b/src/megabake/bodies/cuda/codegen.py
+index 3a7b355..4b636ff 100644
+--- a/src/megabake/bodies/cuda/codegen.py
++++ b/src/megabake/bodies/cuda/codegen.py
+@@ -862,7 +862,7 @@ def _emit_table_module(
+             head_publish_bases[producer_index] = offset
+         else:
+             raise UnsupportedCodegen(f"phase {phase.index} counts on an unsupported producer")
+-        if sync.wait_mechanism == "ring":
++        if sync.wait_mechanism in ("ring", "table"):
+             if sync.required_wait_block and block != sync.required_wait_block:
+                 raise UnsupportedCodegen(
+                     f"GEMM phase {phase.index} waits on {sync.required_wait_block}-column tiles only"
+@@ -1589,7 +1589,11 @@ def _emit_table_module(
+             producer, ring_pages = False, 0
+         else:
+             scratch_elements = ring_scratch
+-    if gemm_wait_bases and not ring_pages:
++    if (
++        gemm_wait_bases
++        and not ring_pages
++        and not (gemm_impl is not None and getattr(gemm_impl, "RUN_TABLE_COUNTED", False))
++    ):
+         raise UnsupportedCodegen(
+             "counted GEMMs wait in the ring-mode B loader; set MEGABAKE_COUNTED_GEMM=0"
+         )
+diff --git a/src/megabake/bodies/cuda/contraction.py b/src/megabake/bodies/cuda/contraction.py
+index 4c328e7..3dfbaac 100644
+--- a/src/megabake/bodies/cuda/contraction.py
++++ b/src/megabake/bodies/cuda/contraction.py
+@@ -56,17 +56,17 @@ from ..interface import (
+ PROVIDER_NAME = "contraction"
+ WARP_ROW_THREADS = 256
+ WARP_ROW_WARPS = WARP_ROW_THREADS // 32
+-# Output columns per warp (1-3) and per paired warp (1-2: two weight rows each).
+-WARP_ROW_MAX_ROWS = 3
++# Output columns per warp (1-7) and per paired warp (1-2: two weight rows each).
++WARP_ROW_MAX_ROWS = 7
+ WARP_ROW_PAIRED_MAX_ROWS = 2
+ # 16-byte vectors per lane, row and stage, and the stage bounds.
+ WARP_ROW_VECTORS = 2
+ WARP_ROW_MIN_STAGES = 2
+-WARP_ROW_MAX_STAGES = 3
++WARP_ROW_MAX_STAGES = 4
+ # Shared memory one warp-row body may take: the producer ring sizes itself
+ # from what generic bodies leave free, and its gain saturates at 20-24 pages
+ # of 10 KiB (codegen), so the stages stay well below half the SM.
+-WARP_ROW_MAX_SHARED_BYTES = 72 * 1024
++WARP_ROW_MAX_SHARED_BYTES = 76 * 1024
+ 
+ _ELEMENT_TYPES = {"torch.bfloat16": "cutlass.BFloat16", "torch.float16": "cutlass.Float16"}
+ 
+@@ -255,7 +255,7 @@ def warp_row_with_columns(
+ # size, so the scratch union does not grow next to a table GEMM's own
+ # staging (Llama-3.2-1B's LM head: 148 KiB). o (K = 2048) then holds its
+ # whole tile in flight while the attention runs.
+-WARP_ROW_COUNTED_BYTES = int(os.environ.get("MEGABAKE_WARP_ROW_COUNTED_BYTES", str(68 * 1024)))
++WARP_ROW_COUNTED_BYTES = int(os.environ.get("MEGABAKE_WARP_ROW_COUNTED_BYTES", str(76 * 1024)))
+ 
+ 
+ def warp_row_counted_stages(config: BodyConfig) -> BodyConfig:
+diff --git a/src/megabake/bodies/cuda/sm90/gemm.py b/src/megabake/bodies/cuda/sm90/gemm.py
+index b011bff..6bc6e29 100644
+--- a/src/megabake/bodies/cuda/sm90/gemm.py
++++ b/src/megabake/bodies/cuda/sm90/gemm.py
+@@ -588,12 +588,20 @@ class QuackGemmBodyProvider:
+         def reject(reason: str) -> CandidateSet:
+             return CandidateSet((), (ProviderRejection(self.provider_name, reason),))
+ 
+-        if not quack_gemm_enabled():
++        env_quack = os.environ.get("MEGABAKE_QUACK_GEMM")
++        if env_quack == "0":
+             return reject("MEGABAKE_QUACK_GEMM=0")
+         if not policy.table_launch or not launch_options_of(policy).swap_ab:
+             return reject("quack GEMM bodies run in swapAB table launches")
+         if norm_fold_enabled():
+             return reject("quack GEMMs do not implement G0's folded-norm epilogue")
++        options = launch_options_of(policy)
++        # Batched swapAB decode (>= 32 token tile) hits high register pressure
++        # under G0's direct-store epilogues; select quack's TMA R2S/store path
++        # automatically unless disabled by MEGABAKE_QUACK_GEMM=0.
++        batched_decode_quack = policy.mode == "decode" and options.swap_ab_rows >= 32
++        if not quack_gemm_enabled() and not batched_decode_quack:
++            return reject("MEGABAKE_QUACK_GEMM=0")
+         base = G0RangeBodyProvider().get_candidates(region, target, policy)
+         if not base.configurations:
+             return CandidateSet(
+@@ -610,7 +618,7 @@ class QuackGemmBodyProvider:
+             return reject("quack GEMM tiles are 64 features x 16/32/64 tokens")
+         program = region.tensor_programs[0]
+         paired = paired_contraction(program)
+-        residual = add_residual_enabled() and residual_add_input(program) is not None
++        residual = (os.environ.get("MEGABAKE_ADD_RESIDUAL", "1") == "1") and residual_add_input(program) is not None
+         suffix = config.name[len("g0_range_") :]
+         # quack split-K is on by default; the fitted split fixup rate decides
+         # where it pays. MEGABAKE_QUACK_SPLIT_K=0 turns it off (or force splits
+@@ -632,8 +640,12 @@ class QuackGemmBodyProvider:
+                     config,
+                     provider=self.provider_name,
+                     name=name,
+-                    # No counters: the phase ends at its grid barrier.
+-                    sync=SyncContract(),
++                    sync=SyncContract(
++                        publish_block_elements=64 if quack_splits == 1 else 0,
++                        supports_counted_wait=(quack_splits == 1),
++                        required_wait_block=64,
++                        wait_mechanism="table",
++                    ),
+                     # quack takes no producer ring pages and folds no norms.
+                     staging=StagingContract(),
+                     norm_fold=NormFoldContract(),
+diff --git a/src/megabake/bodies/cuda/sm90/quack_gemm.py b/src/megabake/bodies/cuda/sm90/quack_gemm.py
+index 0b77fb2..4e1cd04 100644
+--- a/src/megabake/bodies/cuda/sm90/quack_gemm.py
++++ b/src/megabake/bodies/cuda/sm90/quack_gemm.py
+@@ -686,7 +686,7 @@ class QuackGemmSm90(GemmDefaultSm90):
+         M, row stride bytes, row bytes); this phase's idle warps warm those
+         weight rows into L2 while the mainloop runs."""
+         if const_expr(publish is not None):
+-            trap_if(publish[1] != 0)
++            trap_if((publish[1] < 0) or (publish[1] > 2))
+         tma_atom_a, mA_mkl, tma_atom_b, mB_nkl, tma_atom_d, mD_mnl = prepared[:6]
+         has_c = const_expr(self.c_operand is not None)
+         self._configure()
+@@ -801,13 +801,41 @@ class QuackGemmSm90(GemmDefaultSm90):
+                     k_start, k_count = tile_scheduler.get_split_k_tile_range(
+                         k_tile_total, tile_coord_mnkl[2]
+                     )
+-                    ab_producer_state = self.load_tma(
+-                        ab_pipeline,
+-                        ab_producer_state,
+-                        [copy_A, copy_A2, copy_B],
+-                        k_count,
+-                        k_tile_start=k_start,
+-                    )
++                    k_done = Int32(0)
++                    while k_done < k_count:
++                        chunk = k_count - k_done
++                        if const_expr(publish is not None):
++                            if publish[1] == 2:
++                                if chunk > Int32(32):
++                                    chunk = Int32(32)
++                                wait_counters, _, wait_base = publish
++                                lane = cute.arch.lane_idx()
++                                wait_tile = k_start + k_done + lane
++                                wait_seen = Int32(1)
++                                if lane < chunk:
++                                    wait_seen = cute.arch.load(
++                                        wait_counters.iterator + wait_base + wait_tile,
++                                        Int32,
++                                        sem="acquire",
++                                        scope="gpu",
++                                    )
++                                while cute.arch.vote_any_sync(wait_seen < Int32(1)):
++                                    if lane < chunk:
++                                        wait_seen = cute.arch.load(
++                                            wait_counters.iterator + wait_base + wait_tile,
++                                            Int32,
++                                            sem="acquire",
++                                            scope="gpu",
++                                        )
++                                cute.arch.fence_proxy("async.global")
++                        ab_producer_state = self.load_tma(
++                            ab_pipeline,
++                            ab_producer_state,
++                            [copy_A, copy_A2, copy_B],
++                            chunk,
++                            k_tile_start=k_start + k_done,
++                        )
++                        k_done = k_done + chunk
+                     tile_scheduler.advance_to_next_work()
+                     work_tile = tile_scheduler.get_current_work()
+                 ab_pipeline.producer_tail(ab_producer_state)
+@@ -964,6 +992,21 @@ class QuackGemmSm90(GemmDefaultSm90):
+                         tidx,
+                         is_tma_warp,
+                     )
++                if const_expr(publish is not None):
++                    pub_counters, pub_flag, pub_base = publish
++                    if pub_flag == 1:
++                        if is_tma_warp:
++                            cute.arch.cp_async_bulk_wait_group(0, read=False)
++                            cute.arch.fence_proxy("async.global")
++                            with cute.arch.elect_one():
++                                cute.arch.red(
++                                    pub_counters.iterator + pub_base + tile_coord_mnkl[0],
++                                    Int32(1),
++                                    op="add",
++                                    dtype="s32",
++                                    sem="release",
++                                    scope="gpu",
++                                )
+                 tile_scheduler.advance_to_next_work()
+                 work_tile = tile_scheduler.get_current_work()
+             if is_tma_warp:
+diff --git a/src/megabake/bodies/cuda/sm90/quack_table.py b/src/megabake/bodies/cuda/sm90/quack_table.py
+index 535a966..81662a9 100644
+--- a/src/megabake/bodies/cuda/sm90/quack_table.py
++++ b/src/megabake/bodies/cuda/sm90/quack_table.py
+@@ -28,11 +28,13 @@ USES_PRODUCER_RING = False
+ RUN_TABLE_PREFETCH = True
+ # The shell can store D through quack's TMA reduce-add atom instead of C.
+ RUN_TABLE_ADD = True
++# The shell supports counted producer/consumer tile counters without a ring.
++RUN_TABLE_COUNTED = True
+ 
+ 
+ def prefetch_enabled() -> bool:
+-    """MEGABAKE_QUACK_PREFETCH=0 disables the cross-phase weight prefetch."""
+-    return os.environ.get("MEGABAKE_QUACK_PREFETCH", "1") == "1"
++    """MEGABAKE_QUACK_PREFETCH=1 enables the cross-phase weight prefetch."""
++    return os.environ.get("MEGABAKE_QUACK_PREFETCH", "0") == "1"
+ 
+ # Largest capacity worth lending: quack's stage heuristic saturates well
+ # below it for the decode tiles (64 or 128 weight rows x 64 K per stage).
+diff --git a/src/megabake/bodies/interface.py b/src/megabake/bodies/interface.py
+index fa1475f..1a7df31 100644
+--- a/src/megabake/bodies/interface.py
++++ b/src/megabake/bodies/interface.py
+@@ -168,10 +168,10 @@ class SyncContract:
+     publish_block_elements: int = 0
+     supports_counted_wait: bool = False
+     required_wait_block: int = 0
+-    wait_mechanism: str = "none"  # "none" | "self" | "ring"
++    wait_mechanism: str = "none"  # "none" | "self" | "ring" | "table"
+ 
+     def __post_init__(self) -> None:
+-        if self.wait_mechanism not in {"none", "self", "ring"}:
++        if self.wait_mechanism not in {"none", "self", "ring", "table"}:
+             raise ValueError(f"unknown wait mechanism {self.wait_mechanism!r}")
+         if self.supports_counted_wait and self.wait_mechanism == "none":
+             raise ValueError("a counted wait needs a wait mechanism")
+diff --git a/src/megabake/schedule.py b/src/megabake/schedule.py
+index 04dda58..ca480aa 100644
+--- a/src/megabake/schedule.py
++++ b/src/megabake/schedule.py
+@@ -686,9 +686,12 @@ def _counted_source(
+     if sync.wait_mechanism == "ring":
+         if not (counted_gemm_enabled() and ring and rows <= phase.body.tiles.cta_shape[0]):
+             return None
++    elif sync.wait_mechanism == "table":
++        if not (counted_gemm_enabled() and rows <= phase.body.tiles.cta_shape[0]):
++            return None
+     elif sync.wait_mechanism != "self":
+         return None
+-    if rows != 1 and (sync.wait_mechanism != "ring" or not counted_batch_enabled()):
++    if rows != 1 and (sync.wait_mechanism not in ("ring", "table") or not counted_batch_enabled()):
+         return None
+     activation = program.loads[0].value_id
+     sources = [

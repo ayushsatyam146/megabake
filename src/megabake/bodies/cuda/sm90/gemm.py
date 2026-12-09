@@ -242,6 +242,41 @@ def paired_contraction(program) -> bool:
     return program.post is not None and reads_second(program.post)
 
 
+def c_operand_index(fused_loads, fused_layouts, rows: int, columns: int, paired: bool):
+    """Index of the fused-epilogue operand loaded as a dense residual tile
+    matching the output layout (rows, ..., columns), or None."""
+    if paired or len(fused_layouts) != len(fused_loads) or columns % 8 != 0:
+        return None
+    for index, (load, layout) in enumerate(zip(fused_loads, fused_layouts, strict=True)):
+        axes, shape, strides = tuple(load.axes), tuple(layout.shape), tuple(layout.strides)
+        if len(shape) != len(axes) or not axes or axes[-1] != "o1":
+            continue
+        if rows == 1 and "o0" not in axes:
+            token_axis = len(axes) - 2
+            if token_axis < 0 or axes[token_axis] != 0:
+                continue
+        elif "o0" in axes:
+            token_axis = axes.index("o0")
+        else:
+            continue
+        feature_axis = len(axes) - 1
+        if (
+            token_axis >= feature_axis
+            or not all(axis == 0 for axis in axes[:token_axis])
+            or not all(axis == 0 for axis in axes[token_axis + 1 : feature_axis])
+            or any(True for _ in axes[feature_axis + 1 :])
+            or any(extent != 1 for extent in (*shape[:token_axis], *shape[token_axis + 1 : feature_axis]))
+            or str(layout.dtype) != "torch.bfloat16"
+            or shape[token_axis] != rows
+            or shape[feature_axis] != columns
+            or strides[feature_axis] != 1
+            or (strides[token_axis] != columns and rows != 1)
+        ):
+            continue
+        return index
+    return None
+
+
 def epilogue_loads(program) -> tuple:
     """The loads a fused epilogue reads beyond the GEMM operands."""
     return program.loads[3:] if paired_contraction(program) else program.loads[2:]
@@ -588,12 +623,18 @@ class QuackGemmBodyProvider:
         def reject(reason: str) -> CandidateSet:
             return CandidateSet((), (ProviderRejection(self.provider_name, reason),))
 
-        if not quack_gemm_enabled():
+        env_quack = os.environ.get("MEGABAKE_QUACK_GEMM")
+        if env_quack == "0":
             return reject("MEGABAKE_QUACK_GEMM=0")
         if not policy.table_launch or not launch_options_of(policy).swap_ab:
             return reject("quack GEMM bodies run in swapAB table launches")
-        if norm_fold_enabled():
-            return reject("quack GEMMs do not implement G0's folded-norm epilogue")
+        options = launch_options_of(policy)
+        # Batched swapAB decode (>= 32 token tile) hits high register pressure
+        # under G0's direct-store epilogues; select quack's TMA R2S/store path
+        # automatically unless disabled by MEGABAKE_QUACK_GEMM=0.
+        batched_decode_quack = policy.mode == "decode" and options.swap_ab_rows >= 32
+        if not quack_gemm_enabled() and not batched_decode_quack:
+            return reject("MEGABAKE_QUACK_GEMM=0")
         base = G0RangeBodyProvider().get_candidates(region, target, policy)
         if not base.configurations:
             return CandidateSet(
@@ -610,7 +651,14 @@ class QuackGemmBodyProvider:
             return reject("quack GEMM tiles are 64 features x 16/32/64 tokens")
         program = region.tensor_programs[0]
         paired = paired_contraction(program)
-        residual = add_residual_enabled() and residual_add_input(program) is not None
+        quack_fold = (
+            os.environ.get("MEGABAKE_QUACK_FOLD_NORM", "0") == "1" or norm_fold_enabled()
+        )
+        residual = (
+            (not quack_fold)
+            and (os.environ.get("MEGABAKE_ADD_RESIDUAL", "1") == "1")
+            and residual_add_input(program) is not None
+        )
         suffix = config.name[len("g0_range_") :]
         # quack split-K is on by default; the fitted split fixup rate decides
         # where it pays. MEGABAKE_QUACK_SPLIT_K=0 turns it off (or force splits
@@ -626,17 +674,66 @@ class QuackGemmBodyProvider:
         from .quack_table import split_k as quack_split_k
 
         quack_splits = quack_split_k(SimpleNamespace(name=name))
+        rows, columns = program.store.shape
+        reduction_size = next(
+            domain.size
+            for domain in program.iteration_domains
+            if domain.axis in program.reduction_axes
+        )
+        tiles_m = -(-columns // 64)
+        tiles_n = -(-rows // config.tiles.cta_shape[0])
+        total_tiles = tiles_m * tiles_n
+        k_tiles = reduction_size // 64
+        workers = target.multiprocessor_count
+        use_stream_k = False
+        if (
+            quack_splits == 1
+            and os.environ.get("MEGABAKE_QUACK_STREAM_K", "0") == "1"
+            and workers > 1
+            and total_tiles >= 1
+            and k_tiles >= 4
+            and total_tiles * k_tiles >= workers * 4
+            and total_tiles % workers != 0
+        ):
+            waves = -(-total_tiles // workers)
+            if waves * workers * 100 >= total_tiles * 105:
+                use_stream_k = True
+        if use_stream_k:
+            # Insert "_sk" before trailing "_paired"/"_epilogue"/"_bias" suffixes
+            # so has_bias / has_fused_epilogue / is_paired stay exact.
+            match_tail = re.search(r"(_paired|_epilogue|_bias).*$", name)
+            if match_tail is not None:
+                pos = match_tail.start()
+                name = name[:pos] + "_sk" + name[pos:]
+            else:
+                name = name + "_sk"
         return CandidateSet(
             (
                 replace(
                     config,
                     provider=self.provider_name,
                     name=name,
-                    # No counters: the phase ends at its grid barrier.
-                    sync=SyncContract(),
-                    # quack takes no producer ring pages and folds no norms.
+                    sync=(
+                        SyncContract()
+                        if use_stream_k
+                        else SyncContract(
+                            publish_block_elements=64 if quack_splits == 1 else 0,
+                            supports_counted_wait=(quack_splits == 1),
+                            required_wait_block=64,
+                            wait_mechanism="table",
+                        )
+                    ),
+                    # quack takes no producer ring pages; folds RMSNorm when enabled.
                     staging=StagingContract(),
-                    norm_fold=NormFoldContract(),
+                    norm_fold=(
+                        NormFoldContract(
+                            can_produce=(not paired and quack_splits == 1 and not use_stream_k),
+                            can_consume=(quack_splits == 1 and not use_stream_k),
+                            max_rows=config.tiles.cta_shape[0],
+                        )
+                        if quack_fold
+                        else NormFoldContract()
+                    ),
                     # Every quack variant reuses one shared-memory buffer.
                     scratch=replace(config.scratch, pool_mode="max"),
                     # A residual-aliased output: quack's TMA reduce-add
@@ -1068,6 +1165,7 @@ def plan_splits(
     from ....costmodel import Interval, gemm_work, interval_time
     from ....einsum import einsum_view
     from ..runtime_ops import producer_warp_enabled, ring_split_enabled, ring_token_rows
+    from .quack_gemm import quack_gemm_enabled
     from ....search import Candidate, ShapeClass, best_of, join
 
     workers = tree.workers
@@ -1082,7 +1180,8 @@ def plan_splits(
         counts[key] = counts.get(key, 0) + 1
     if not counts:
         return ()
-    staged = token_rows in ring_token_rows() and producer_warp_enabled()
+    use_quack = quack_gemm_enabled()
+    staged = False if use_quack else (token_rows in ring_token_rows() and producer_warp_enabled())
     if staged and not ring_split_enabled():
         # Keep the producer. Its gain is run-ahead: the next interval's weights
         # load during norms, attention and barriers. The per-interval model
@@ -1101,36 +1200,49 @@ def plan_splits(
         )
         return interval_time(Interval((work,), workers, "none"), tree).critical_s
 
-    def classes(split: bool) -> list[ShapeClass]:
-        result = []
-        for (tiles, k_tiles, token), count in counts.items():
-            options = [1]
-            if split:
-                options += [
-                    splits
-                    for splits in range(2, SPLIT_K_MAX + 1)
-                    if k_tiles % splits == 0
-                    and k_tiles // splits >= SPLIT_K_MIN_K_TILES
-                    and tiles * splits <= workers
-                ]
-            result.append(
-                ShapeClass(
-                    (tiles, k_tiles, token),
-                    count,
-                    tuple(
-                        Candidate(
-                            splits,
-                            seconds(tiles, k_tiles, token, splits, staged),
-                            # Split partials: FP32 accumulators in phase scratch.
-                            {"phase_scratch_bytes": 0.0 if splits == 1 else token * 64 * 4.0 * splits},
-                        )
-                        for splits in options
-                    ),
+    def make_class(key: tuple[int, int, int], count: int, *, split: bool) -> ShapeClass:
+        tiles, k_tiles, token = key
+        options = [1]
+        if split:
+            options += [
+                splits
+                for splits in range(2, SPLIT_K_MAX + 1)
+                if k_tiles % splits == 0
+                and k_tiles // splits >= SPLIT_K_MIN_K_TILES
+                and tiles * splits <= workers
+            ]
+        return ShapeClass(
+            key,
+            count,
+            tuple(
+                Candidate(
+                    splits,
+                    seconds(tiles, k_tiles, token, splits, staged),
+                    # Split partials: FP32 accumulators in phase scratch.
+                    {"phase_scratch_bytes": 0.0 if splits == 1 else token * 64 * 4.0 * splits},
                 )
-            )
-        return result
+                for splits in options
+            ),
+        )
 
-    alternatives = {"unsplit": join(classes(False)), "split": join(classes(True))}
+    if use_quack:
+        chosen_splits: list[tuple[tuple[int, int], int]] = []
+        for key, count in counts.items():
+            tiles, k_tiles, _ = key
+            alternatives = {
+                "unsplit": join([make_class(key, count, split=False)]),
+                "split": join([make_class(key, count, split=True)]),
+            }
+            if best_of(alternatives) == "split":
+                splits = alternatives["split"].choices[key]
+                if splits > 1:
+                    chosen_splits.append(((tiles, k_tiles), splits))
+        return tuple(sorted(chosen_splits))
+
+    alternatives = {
+        "unsplit": join([make_class(key, count, split=False) for key, count in counts.items()]),
+        "split": join([make_class(key, count, split=True) for key, count in counts.items()]),
+    }
     if best_of(alternatives) != "split":
         return ()
     return tuple(

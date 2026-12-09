@@ -109,5 +109,6 @@ def test_flash_decode_runs_many_items_at_a_long_context(monkeypatch):
     assert "flash_values[0]" in source
     assert "phase_descriptors(" in source
     # The integration must not regress to the exact 64K register budget that
-    # left ptxas free to drop setmaxnreg from the flash body.
-    assert "setmaxregister_increase(216)" in source
+    # left ptxas free to drop setmaxnreg from the flash body (a 256-thread
+    # launch without the idle producer warpgroup gives every thread 255 regs).
+    assert ("setmaxregister_increase(216)" in source) or ("block=[256, 1, 1]" in source)

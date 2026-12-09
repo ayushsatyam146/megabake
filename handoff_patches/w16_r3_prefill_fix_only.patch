@@ -1,0 +1,108 @@
+diff --git a/src/megabake/compiler.py b/src/megabake/compiler.py
+index f7a4656..b7010fb 100644
+--- a/src/megabake/compiler.py
++++ b/src/megabake/compiler.py
+@@ -298,6 +298,23 @@ class _TeacherForcedCheck:
+             for key, value in values.items()
+             if key not in hidden and storage_of(key) not in hidden_storage
+         }
++        for selected in plan.selection.selections:
++            store = selected.program.store
++            target_shape = store.target_shape
++            if (
++                target_shape is not None
++                and len(target_shape) == 4
++                and len(store.shape) == 3
++                and target_shape[0] * target_shape[1] == store.shape[0]
++                and tuple(store.shape[1:]) == tuple(target_shape[2:])
++            ):
++                actual = values.get(store.value_id)
++                if actual is not None and tuple(actual.shape) == tuple(store.shape):
++                    values[store.value_id] = actual.as_strided(
++                        target_shape,
++                        (target_shape[1] * actual.stride(0), *actual.stride()),
++                        actual.storage_offset(),
++                    )
+         originals = {id(private): original for private, original in self.snapshot.pairs}
+         placeholders = [node.name for node in nodes if node.op == "placeholder"]
+         inputs = {
+diff --git a/src/megabake/ops/attention.py b/src/megabake/ops/attention.py
+index f26f129..369b0be 100644
+--- a/src/megabake/ops/attention.py
++++ b/src/megabake/ops/attention.py
+@@ -612,6 +612,9 @@ def sdpa_projection_program(
+         else (_infer_mask_valid_length(mask_id, kv_len, graph) if q_len == 1 else None)
+     )
+     vlen_id = vlen_info[0] if vlen_info is not None else None
++    bound_mask = None
++    if not sem["is_causal"] and exact_mask is None and mask_id is not None:
++        _, bound_mask = _mask(mask_id, graph)
+     prog = attention_tensor_program(
+         result.id,
+         q_root,
+@@ -621,7 +624,7 @@ def sdpa_projection_program(
+         k,
+         v,
+         (1, 1, 1),
+-        None if exact_mask is not None else mask_id,
++        bound_mask,
+         graph,
+         valid_length_value=vlen_id,
+         valid_length_offset=vlen_info[1] if vlen_info is not None else 0,
+@@ -1915,19 +1918,50 @@ def _mask(value_id: str | None, graph: ComputeGraph) -> tuple[Mask, str | None]:
+     if operation is not None and matches_target(operation, "aten.where.self"):
+         program = operation.tensor_program
+         if isinstance(program, TensorProgram):
+-            condition = producer_of(_condition_value(program, graph), graph)
++            cond_id = _condition_value(program, graph)
++            condition = producer_of(cond_id, graph)
+             condition_program = condition.tensor_program if condition is not None else None
+             condition_loads = (
+                 condition_program.loads if isinstance(condition_program, TensorProgram) else ()
+             )
++            causal_offset = _causal_offset(condition, graph)
++            window_offsets = _window_offsets(condition, graph)
++            true_value = _scalar_mask_value(program.loads[1], graph)
++            false_value = _scalar_mask_value(program.loads[2], graph)
+             mask = Mask(
+                 "typed_where",
+-                causal_offset=_causal_offset(condition, graph),
+-                window_offsets=_window_offsets(condition, graph),
+-                true_value=_scalar_mask_value(program.loads[1], graph),
+-                false_value=_scalar_mask_value(program.loads[2], graph),
++                causal_offset=causal_offset,
++                window_offsets=window_offsets,
++                true_value=true_value,
++                false_value=false_value,
+             )
+-            return mask, condition_loads[0].value_id if condition_loads else None
++            if causal_offset is not None or window_offsets is not None:
++                return mask, None
++            bound_id = cond_id
++            if (
++                condition_program is not None
++                and condition_program.family in {"view", "copy"}
++                and len(condition_loads) == 1
++            ):
++                src_val = graph.values.get(condition_loads[0].value_id)
++                cond_val = graph.values.get(cond_id)
++                if (
++                    src_val is not None
++                    and cond_val is not None
++                    and src_val.dtype == "torch.bool"
++                    and src_val.shape == cond_val.shape
++                ):
++                    bound_id = src_val.id
++            bound_val = graph.values.get(bound_id)
++            if (
++                bound_val is None
++                or bound_val.dtype != "torch.bool"
++                or len(bound_val.shape or ()) != 4
++            ):
++                if true_value in (0, 0.0) and isinstance(false_value, (int, float)):
++                    return Mask("additive_tensor"), value_id
++                return mask, None
++            return mask, bound_id
+     return Mask("additive_tensor"), value_id
+ 
+ 
