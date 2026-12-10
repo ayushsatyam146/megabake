@@ -12,14 +12,20 @@ from dataclasses import replace
 import pytest
 
 from megabake.costmodel import (
+    GemmShape,
     Interval,
     Work,
     attention_work,
     estimate,
+    gemm_dp_vs_stream_k,
     gemm_work,
     generic_work,
     interval_time,
     plan_bounds,
+    plan_flash_decode,
+    plan_gemm_pair,
+    should_fold_rmsnorm,
+    should_overlap_qkv_flash,
     split_fixup_seconds,
 )
 from megabake.device import load_spec
@@ -244,3 +250,71 @@ def test_serial_split_fixup_and_flash_stage_rates_enter_the_model():
         item_extra_s=0.0,
     )
     assert deep.item_fixed_s - shallow.item_fixed_s == pytest.approx(2 * 3e-6)
+
+
+def _flash_shared_bytes(head_dim: int, num_stages: int) -> int:
+    return 1023 + 2 * (64 * head_dim * 2) + 8 * (2 + 4 * num_stages)
+
+
+def test_adaptive_planners_scale_across_mig_h200_and_b200():
+    mig = load_spec("h200-mig-3g71gb")
+    h200 = load_spec("h200")
+    b200 = load_spec("b200")
+
+    qkv = GemmShape(rows=32, cols=3072, k_dim=2048)
+    gateup = GemmShape(rows=32, cols=8192, k_dim=2048, paired=True)
+    down = GemmShape(rows=32, cols=2048, k_dim=8192)
+    oproj = GemmShape(rows=32, cols=2048, k_dim=2048)
+
+    # Narrow 48-tile QKV stays DP on 60-SM MIG (80% SMs), flips to Stream-K on 148-SM B200 (32% SMs).
+    assert gemm_dp_vs_stream_k(mig, qkv)[0] is False
+    assert gemm_dp_vs_stream_k(b200, qkv)[0] is True
+
+    # Coupled MLP pair: tail-excluding Stream-K (52 SMs) on 60-SM MIG; full-grid Stream-K on 132-SM H200 & 148-SM B200.
+    mlp_mig = plan_gemm_pair(mig, gateup, down, can_overlap=True)
+    assert mlp_mig.overlap is True and mlp_mig.cons_sk is True and mlp_mig.cons_sk_workers == 52
+    mlp_h200 = plan_gemm_pair(h200, gateup, down, can_overlap=True)
+    assert mlp_h200.overlap is False and mlp_h200.cons_sk is True and mlp_h200.cons_sk_workers == 0
+    mlp_b200 = plan_gemm_pair(b200, gateup, down, can_overlap=True)
+    assert mlp_b200.overlap is False and mlp_b200.cons_sk is True and mlp_b200.cons_sk_workers == 0
+
+    # FlashDecode stages scale via Little's Law without hardcoded (4, 3) cap,
+    # and b=1 splits scale with SM count (60 -> 132).
+    f_mig = plan_flash_decode(
+        mig, batch=32, q_heads=32, kv_heads=8, head_dim=64, capacity=1099,
+        avail_smem=216 * KIB, shared_bytes_fn=_flash_shared_bytes,
+        cons_gemm=oproj, can_overlap_consumer=True,
+    )
+    f_b200 = plan_flash_decode(
+        b200, batch=32, q_heads=32, kv_heads=8, head_dim=64, capacity=1099,
+        avail_smem=216 * KIB, shared_bytes_fn=_flash_shared_bytes,
+        cons_gemm=oproj, can_overlap_consumer=True,
+    )
+    assert f_b200.num_stages > f_mig.num_stages
+    assert f_mig.overlap_consumer is True and f_mig.rot_add == 44
+    assert f_b200.overlap_consumer is True and f_b200.rot_add == 40
+
+    f_b1_mig = plan_flash_decode(
+        mig, batch=1, q_heads=32, kv_heads=8, head_dim=64, capacity=1099,
+        avail_smem=216 * KIB, shared_bytes_fn=_flash_shared_bytes,
+    )
+    f_b1_h200 = plan_flash_decode(
+        h200, batch=1, q_heads=32, kv_heads=8, head_dim=64, capacity=1099,
+        avail_smem=216 * KIB, shared_bytes_fn=_flash_shared_bytes,
+    )
+    assert f_b1_h200.max_splits > f_b1_mig.max_splits >= 4
+
+    # Tail-split Stream-KV activates even when rows > 2*workers (old hardcoded cap).
+    f_b16_mig = plan_flash_decode(
+        mig, batch=16, q_heads=32, kv_heads=8, head_dim=64, capacity=1099,
+        avail_smem=216 * KIB, shared_bytes_fn=_flash_shared_bytes,
+    )
+    assert f_b16_mig.full_rows == 120 and f_b16_mig.max_splits > 1
+
+    # RMSNorm fold is cost-modeled (folds QKV/GateUp, skips 128k-vocab LM Head).
+    assert should_fold_rmsnorm(mig, rows=32, width=2048, cons_cols=(3072,)) is True
+    assert should_fold_rmsnorm(mig, rows=32, width=2048, cons_cols=(128256,)) is False
+
+    # Single-wave QKV skips counted overlap; multi-wave QKV enables it.
+    assert should_overlap_qkv_flash(mig, qkv, 256) is False
+    assert should_overlap_qkv_flash(mig, GemmShape(rows=32, cols=6144, k_dim=2048), 256) is True

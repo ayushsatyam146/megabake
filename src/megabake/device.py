@@ -402,14 +402,43 @@ def spec_for_architecture(architecture: str) -> DeviceTree:
     raise KeyError(f"no device spec declares architecture {architecture!r}")
 
 
-def tree_for_target(target: Any, machine: Any | None = None) -> DeviceTree:
-    """The tree of a ``TargetFacts``: the spec tree of its architecture's
-    family with the target's SM count and shared memory, and with every
-    number ``machine`` (a ``MachineModel``) measured on the device."""
-    try:
-        tree = spec_for_architecture(target.architecture)
-    except KeyError:
-        tree = load_spec(_FALLBACK_SPEC)
+def spec_for_device_name(device_name: str, workers: int) -> DeviceTree | None:
+    """Best named spec matching a live GPU name (e.g. 'NVIDIA H200 MIG 3g.71gb'
+    or 'NVIDIA H200 SXM5') when no calibration cache exists yet."""
+    norm = device_name.strip().lower()
+    if not norm:
+        return None
+    exact: DeviceTree | None = None
+    best_prefix: tuple[int, DeviceTree] | None = None
+    for name in spec_names():
+        spec = load_spec(name)
+        spec_norm = spec.name.strip().lower()
+        if spec_norm == norm and spec.workers == workers:
+            return spec
+        if spec_norm == norm and exact is None:
+            exact = spec
+        elif norm.startswith(spec_norm) and (best_prefix is None or len(spec_norm) > best_prefix[0]):
+            best_prefix = (len(spec_norm), spec)
+    if exact is not None:
+        return exact
+    return best_prefix[1] if best_prefix is not None else None
+
+
+def tree_for_target(
+    target: Any,
+    machine: Any | None = None,
+    *,
+    device_name: str | None = None,
+) -> DeviceTree:
+    """The tree of a ``TargetFacts``: the spec tree of its device/architecture
+    with the target's SM count and shared memory, and with every number
+    ``machine`` (a ``MachineModel``) measured on the device."""
+    tree = spec_for_device_name(device_name, target.worker_count) if device_name else None
+    if tree is None:
+        try:
+            tree = spec_for_architecture(target.architecture)
+        except KeyError:
+            tree = load_spec(_FALLBACK_SPEC)
     spec_workers = tree.workers
     workers = target.worker_count
     leaf = replace(
@@ -548,18 +577,23 @@ def _replace_edge(tree: DeviceTree, edge: Edge) -> DeviceTree:
 
 def device_tree(target: Any) -> DeviceTree:
     """The tree the compiler plans ``target`` (a ``TargetFacts``) with: the
-    cached calibration of the current CUDA device when it matches the target,
-    else the spec tree. Never measures; run ``tools/calibrate.py`` for that."""
+    cached calibration of the current device when it matches the target,
+    else the best matching spec tree (by live device name, then architecture).
+    Never measures; run ``tools/calibrate.py`` for that."""
     machine = None
+    live_name: str | None = None
     try:
-        from .machine import cached_machine_model
+        from .machine import cached_machine_model, device_fingerprint
 
+        fp = device_fingerprint()
+        if fp.multiprocessor_count == target.worker_count:
+            live_name = fp.name
         cached = cached_machine_model()
         if (
             cached is not None
             and cached.fingerprint.multiprocessor_count == target.worker_count
         ):
             machine = cached
-    except Exception:  # noqa: BLE001 - no CUDA device: plan from the spec
+    except Exception:  # noqa: BLE001 - no live device: plan from the spec
         machine = None
-    return tree_for_target(target, machine)
+    return tree_for_target(target, machine, device_name=live_name)

@@ -140,18 +140,21 @@ def _stream_k_init(
     evenly across all CTAs.
     """
     dp_tiles = Int32(0)
-    if total_tiles > workers:
-        full_waves = total_tiles // workers
-        if full_waves > Int32(1):
-            dp_tiles = (full_waves - Int32(1)) * workers
-    sk_tiles = total_tiles - dp_tiles
-    total_sk_iters = sk_tiles * k_tile_total
-    base_iters = total_sk_iters // workers
-    rem_iters = total_sk_iters - base_iters * workers
-    extra_before = rotated_block if rotated_block < rem_iters else rem_iters
-    sk_start = rotated_block * base_iters + extra_before
-    extra_self = Int32(1) if rotated_block < rem_iters else Int32(0)
-    sk_end = sk_start + base_iters + extra_self
+    sk_start = Int32(0)
+    sk_end = Int32(0)
+    if rotated_block < workers:
+        if total_tiles > workers:
+            full_waves = total_tiles // workers
+            if full_waves > Int32(1):
+                dp_tiles = (full_waves - Int32(1)) * workers
+        sk_tiles = total_tiles - dp_tiles
+        total_sk_iters = sk_tiles * k_tile_total
+        base_iters = total_sk_iters // workers
+        rem_iters = total_sk_iters - base_iters * workers
+        extra_before = rotated_block if rotated_block < rem_iters else rem_iters
+        sk_start = rotated_block * base_iters + extra_before
+        extra_self = Int32(1) if rotated_block < rem_iters else Int32(0)
+        sk_end = sk_start + base_iters + extra_self
     return dp_tiles, sk_start, sk_end
 
 
@@ -334,6 +337,7 @@ class QuackGemmSm90(GemmDefaultSm90):
         split_k: int = 1,
         split_k_mode: int = SplitKMode.SERIAL,
         stream_k: bool = False,
+        sk_workers: int = 0,
         fold: bool = False,
         fold_width: int = 0,
         fold_eps: float = 0.0,
@@ -390,6 +394,7 @@ class QuackGemmSm90(GemmDefaultSm90):
         # constants instead of kernel parameters the phase loop keeps live.
         self.mnk = mnk
         self.stream_k = bool(stream_k)
+        self.sk_workers = int(sk_workers) if self.stream_k else 0
         self.fold = bool(fold)
         self.fold_role = int(fold_role) if self.fold else 0
         self.fold_produces = bool(self.fold_role & 1)
@@ -1304,7 +1309,12 @@ class QuackGemmSm90(GemmDefaultSm90):
         tma_atom_a, mA_mkl, _, mB_nkl, _, _ = prepared[:6]
         self._configure()
         desc_a, _, _, desc_a2 = descriptors
-        _, _, workers = cute.arch.grid_dim()
+        _, _, grid_workers = cute.arch.grid_dim()
+        workers = (
+            Int32(self.sk_workers)
+            if const_expr(self.stream_k and self.sk_workers > 0)
+            else grid_workers
+        )
         data = storage.data.data_ptr()
         sA_tma = cute.make_tensor(
             cute.recast_ptr(data + self.a_offset, self.a_tma_smem_layout_staged.inner, dtype=BFloat16),
@@ -1512,7 +1522,12 @@ class QuackGemmSm90(GemmDefaultSm90):
         tiled_mma = self.tiled_mma
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         tidx, _, _ = cute.arch.thread_idx()
-        _, _, workers = cute.arch.grid_dim()
+        _, _, grid_workers = cute.arch.grid_dim()
+        workers = (
+            Int32(self.sk_workers)
+            if const_expr(self.stream_k and self.sk_workers > 0)
+            else grid_workers
+        )
 
         # The lent shared memory: per-phase mbarriers, optional fold buffer, D, A and B stages.
         data = storage.data.data_ptr()

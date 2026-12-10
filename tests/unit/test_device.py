@@ -10,6 +10,7 @@ from megabake.device import (
     interpolate,
     load_spec,
     saturating_curve,
+    spec_for_device_name,
     spec_names,
     tree_for_target,
     with_measurements,
@@ -31,7 +32,7 @@ def _target(sms: int = 60, architecture: str = "sm90a") -> TargetFacts:
 
 
 def test_every_spec_file_loads_and_round_trips():
-    assert {"h100", "b200", "mi300x", "tpu-v7", "h200-mig-3g71gb"} <= set(spec_names())
+    assert {"h100", "h200", "b200", "mi300x", "tpu-v7", "h200-mig-3g71gb"} <= set(spec_names())
     for name in spec_names():
         tree = load_spec(name)
         assert tree.workers >= 1
@@ -112,3 +113,14 @@ def test_measurements_replace_spec_numbers():
     assert tree.level("l2").capacity_bytes == 40 << 20
     assert tree.provenance["edges"] == "measured"
     assert tree != replace(tree, name="other")
+
+
+def test_device_name_matching_picks_h200_and_mig_before_h100_fallback():
+    mig = spec_for_device_name("NVIDIA H200 MIG 3g.71gb", 60)
+    assert mig is not None and mig.workers == 60 and mig.read_bandwidth() > 2.2e12
+    full_h200 = spec_for_device_name("NVIDIA H200 SXM5", 132)
+    assert full_h200 is not None and full_h200.workers == 132 and full_h200.read_bandwidth() > 3.8e12
+    t_mig = tree_for_target(_target(60), device_name="NVIDIA H200 MIG 3g.71gb")
+    assert t_mig.read_bandwidth() > 2.2e12
+    t_h200 = tree_for_target(_target(132), device_name="NVIDIA H200")
+    assert t_h200.read_bandwidth() > 3.8e12

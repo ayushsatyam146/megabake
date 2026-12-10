@@ -16,7 +16,7 @@ from enum import Enum, IntFlag
 from math import ceil, prod
 from typing import Any
 
-from .costmodel import Interval, gemm_work, interval_time, stream_k_work
+from .costmodel import GemmShape, gemm_dp_vs_stream_k
 from .device import DeviceTree
 from .graph import ComputeGraph, Region, RegionCandidate
 from .ir import Accumulator, Binary, Cast, Load, TensorProgram
@@ -249,38 +249,30 @@ def _choose_gemm_tile(rows: int, cols: int, tree: DeviceTree) -> tuple[int, int,
 
 
 def _should_stream_k(
-    output_tiles: int,
-    k_tiles: int,
-    tile_bytes: float,
-    tile_flops: float,
+    rows: int,
+    cols: int,
+    k_dim: int,
+    tile_m: int,
+    tile_n: int,
+    tile_k: int,
+    swap_ab: bool,
+    paired: bool,
+    elem_bytes: int,
     tree: DeviceTree,
 ) -> bool:
-    """Decide DP vs Universal Stream-K purely from ``DeviceTree`` and ``costmodel``."""
-    workers = max(1, tree.workers)
-    if workers <= 1 or k_tiles < 4 or output_tiles <= 0:
-        return False
-    if output_tiles % workers == 0:
-        return False
-    # If tiles are well below SM count or leave a significant wave tail (>10%), price Stream-K.
-    if output_tiles < workers or (output_tiles % workers) < int(0.85 * workers):
-        dp_s = interval_time(
-            Interval(
-                (gemm_work("dp", tree, tiles=output_tiles, tile_bytes=tile_bytes, tile_flops=tile_flops),),
-                workers,
-                "none",
-            ),
-            tree,
-        ).critical_s
-        sk_s = interval_time(
-            Interval(
-                (stream_k_work("sk", tree, tiles=output_tiles, tile_bytes=tile_bytes, tile_flops=tile_flops),),
-                workers,
-                "none",
-            ),
-            tree,
-        ).critical_s
-        return sk_s < dp_s
-    return False
+    """Decide DP vs Hybrid DP + Stream-K purely from ``DeviceTree`` and ``costmodel``."""
+    shape = GemmShape(
+        rows=rows,
+        cols=cols,
+        k_dim=k_dim,
+        tile_m=tile_m if swap_ab else tile_n,
+        token_tile=tile_n if swap_ab else tile_m,
+        tile_k=tile_k,
+        paired=paired,
+        elem_bytes=elem_bytes,
+    )
+    use_sk, _, _ = gemm_dp_vs_stream_k(tree, shape)
+    return use_sk
 
 
 def build_packet_graph(graph: ComputeGraph, tree: DeviceTree) -> TilePacketGraph:
@@ -351,7 +343,9 @@ def build_packet_graph(graph: ComputeGraph, tree: DeviceTree) -> TilePacketGraph
             tile_bytes = (total_w_bytes + total_act_bytes) / max(1, output_tiles)
             tile_flops = (2.0 * weight_mult * rows * cols * k_dim) / max(1, output_tiles)
 
-            use_sk = _should_stream_k(output_tiles, k_tiles, tile_bytes, tile_flops, tree)
+            use_sk = _should_stream_k(
+                rows, cols, k_dim, tile_m, tile_n, tile_k, swap_ab, paired, elem_bytes, tree
+            )
             kind = PacketKind.GEMM_PAIRED if paired else PacketKind.GEMM
 
             if use_sk:

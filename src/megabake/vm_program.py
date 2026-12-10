@@ -279,7 +279,7 @@ def build_vm_program(tpdg: TilePacketGraph, psvm: PSVMPlan, tree: DeviceTree) ->
     roles = _plan_roles(tree)
     total_w = sum(p.weight_bytes for p in tpdg.packets)
     total_a = sum(p.act_bytes for p in tpdg.packets)
-    peak_bw = max(1.0, tree.read_share(workers))
+    peak_bw = max(1.0, tree.read_bandwidth(workers))
     sol_floor_s = (total_w + total_a) / peak_bw
 
     return VMProgram(

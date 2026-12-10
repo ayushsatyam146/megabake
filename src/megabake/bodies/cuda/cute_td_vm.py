@@ -26,9 +26,18 @@ import cutlass.cute as cute
 import torch
 from cutlass.cute.runtime import from_dlpack
 
+from ...costmodel import (
+    GemmShape,
+    gemm_dp_vs_stream_k,
+    plan_flash_decode,
+    plan_gemm_pair,
+    should_fold_rmsnorm,
+    should_overlap_qkv_flash,
+)
 from ...ir import AxisAffine
 from ...packet_graph import EpilogueFlags, PacketKind
 from ...vm_program import VMProgram
+from .fa4_kernel import FlashDecodeSm90
 from .cute_ir import (
     elem_bytes,
     emit_flash_decode_fn,
@@ -233,6 +242,30 @@ def _extract_all_ops(
                     "eps": eps,
                 }
 
+    # Persistent 3-warpgroup TMA weight ring (opt-in via MEGABAKE_RING_PAGES=8;
+    # default 0 keeps block=256 and 255 regs/thread for zero register spills).
+    token_tiles = {
+        (ginfo["pkt"].tile_n if ginfo["pkt"].tile_n in (16, 32, 64) else 32)
+        for ginfo in gemm_info.values()
+    }
+    ring_pages_env = int(os.environ.get("MEGABAKE_RING_PAGES", "0"))
+    ring_pages = ring_pages_env if (ring_pages_env > 0 and gemm_info and len(token_tiles) == 1 and shared_capacity >= 160 * 1024) else 0
+    ring_rows = next(iter(token_tiles)) if ring_pages > 0 else 32
+    ring_a_bytes = ring_pages * 64 * 64 * 2
+
+    def _gemm_shape(ginfo: dict[str, Any]) -> GemmShape:
+        tt = ginfo["pkt"].tile_n if ginfo["pkt"].tile_n in (16, 32, 64) else 32
+        return GemmShape(
+            rows=ginfo["rows"],
+            cols=ginfo["cols"],
+            k_dim=ginfo["k_dim"],
+            tile_m=64,
+            token_tile=tt,
+            tile_k=64,
+            paired=ginfo["paired"],
+            elem_bytes=2,
+        )
+
     # --- Optimization A: Fused RMSNorm-into-GEMM (fold_produces -> fold_consumes) ---
     folded_rms_regions: set[str] = set()
     # region_id -> dict(role=1|2, base, width, eps, w_slot, out_slot)
@@ -248,14 +281,20 @@ def _extract_all_ops(
         cons_rids = root_consumers.get(rinfo["out_root"], [])
         if not cons_rids:
             continue
-        # Every consumer of the RMSNorm output must be a non-vocab QuackGemmSm90 GEMM
-        # reading it as activation (skip huge lm_head > 16384 cols so it keeps quack's fast epilogue).
+        # Every consumer of the RMSNorm output must be a QuackGemmSm90 GEMM
+        # reading it as activation, and folding must beat standalone RMSNorm on vm.tree.
         if not all(
             c in gemm_info
             and gemm_info[c]["act_root"] == rinfo["out_root"]
             and gemm_info[c]["k_dim"] == rinfo["width"]
-            and gemm_info[c]["cols"] <= 16384
             for c in cons_rids
+        ):
+            continue
+        if not should_fold_rmsnorm(
+            vm.tree,
+            rows=pinfo["rows"],
+            width=rinfo["width"],
+            cons_cols=tuple(gemm_info[c]["cols"] for c in cons_rids),
         ):
             continue
         # Ensure producer isn't already folding another RMSNorm and consumers aren't already consuming one
@@ -285,15 +324,15 @@ def _extract_all_ops(
                 "out_root": "",
             }
 
-    # --- Optimization B: Per-tile producer-consumer overlap (skip global barriers!) ---
-    # (1) Paired GateUp -> Down-proj (per-M-tile counters)
-    # (2) FlashDecode (head_major) -> O-proj (per-query-head counters)
-    # skip_global_wait_edges: set of (producer_rid, consumer_rid) that sync via per-tile counters
+    # --- Optimization B: Cost-modeled Producer-Consumer Overlap & Stream-K/Stream-KV ---
+    # Jointly prices DP vs Stream-K and tail overlap purely from vm.tree (no magic SM/shape cutoffs).
     skip_global_wait_edges: set[tuple[str, str]] = set()
     gemm_pub: dict[str, tuple[int, int]] = {}   # rid -> (pub_flag=1, pub_base_rel)
     gemm_wait: dict[str, tuple[int, int]] = {}  # rid -> (wait_flag=target+1, wait_base_rel)
     flash_pub: dict[str, int] = {}              # rid -> pub_base_rel
     gemm_rot: dict[str, int] = {}               # rid -> rot_add for producer-tail overlap
+    planned_gemm_sk: dict[str, tuple[bool, int]] = {}  # rid -> (use_sk, sk_workers)
+    flash_plans: dict[str, Any] = {}            # aid -> FlashDecodePlan
     pub_counter_cursor = 0
 
     for gid, ginfo in gemm_info.items():
@@ -306,42 +345,71 @@ def _extract_all_ops(
         cinfo = gemm_info[cid]
         if cinfo["paired"] or cinfo["act_root"] != ginfo["out_root"] or cinfo["k_dim"] != ginfo["cols"]:
             continue
-        tiles_m = ginfo["cols"] // 64
-        pub_base_rel = pub_counter_cursor
-        pub_counter_cursor += tiles_m
-        gemm_pub[gid] = (1, pub_base_rel)
-        gemm_wait[cid] = (2, pub_base_rel)  # target = 1 -> wait_flag = 2
-        gemm_rot[cid] = (vm.num_leaves - (tiles_m % vm.num_leaves)) % vm.num_leaves
-        skip_global_wait_edges.add((gid, cid))
+        pair_plan = plan_gemm_pair(vm.tree, _gemm_shape(ginfo), _gemm_shape(cinfo), can_overlap=True)
+        planned_gemm_sk[gid] = (pair_plan.prod_sk, 0)
+        planned_gemm_sk[cid] = (pair_plan.cons_sk, pair_plan.cons_sk_workers)
+        if pair_plan.overlap:
+            tiles_m = ginfo["cols"] // 64
+            pub_base_rel = pub_counter_cursor
+            pub_counter_cursor += tiles_m
+            gemm_pub[gid] = (1, pub_base_rel)
+            gemm_wait[cid] = (2, pub_base_rel)  # target = 1 -> wait_flag = 2
+            gemm_rot[cid] = pair_plan.rot_add
+            skip_global_wait_edges.add((gid, cid))
 
+    avail_flash_smem = shared_capacity - ring_a_bytes
     for aid, ainfo in attn_info.items():
-        if ainfo["head_dim"] != 64 or ainfo["batch"] <= 1 or (64 % ainfo["group"] != 0):
-            continue
-        rows_a = ainfo["batch"] * ainfo["kv_heads"]
-        # Full-split (rows_a < workers) uses LSE combine over all rows; both unsplit
-        # (max_splits == 1) and tail-split (full_rows > 0) support per-head publish!
-        if rows_a < vm.num_leaves:
-            continue
-        cons = root_consumers.get(ainfo["out_root"], [])
-        if len(cons) != 1 or cons[0] not in gemm_info:
-            continue
-        cid = cons[0]
-        cinfo = gemm_info[cid]
-        if cinfo["paired"] or cinfo["act_root"] != ainfo["out_root"] or cinfo["k_dim"] != ainfo["q_heads"] * 64:
-            continue
-        if cid in gemm_wait:
-            continue
-        pub_base_rel = pub_counter_cursor
-        pub_counter_cursor += ainfo["q_heads"]
-        flash_pub[aid] = pub_base_rel
-        gemm_wait[cid] = (ainfo["batch"] + 1, pub_base_rel)  # target = batch -> wait_flag = batch + 1
-        # Rotate consumer GEMM onto the SMs that finish FlashDecode's full waves early!
-        gemm_rot[cid] = (vm.num_leaves - (rows_a % vm.num_leaves)) % vm.num_leaves
-        skip_global_wait_edges.add((aid, cid))
+        prog_a = ainfo["reg"].program
+        load_map_a = {ld.id: ld for ld in prog_a.loads}
+        k_ld_a = load_map_a.get("attention:k")
+        cap_a = int(k_ld_a.source_shape[2]) if (k_ld_a is not None and k_ld_a.source_shape and len(k_ld_a.source_shape) >= 3) else 1024
 
-    # Optimization C: Per-tile QKV -> FlashDecode overlap (opt-in via MEGABAKE_FLASH_QKV_COUNTED=1)
+        cons = root_consumers.get(ainfo["out_root"], [])
+        cid = cons[0] if (len(cons) == 1 and cons[0] in gemm_info) else None
+        cons_shape = None
+        can_ov_cons = False
+        if cid is not None and cid not in gemm_wait:
+            cinfo = gemm_info[cid]
+            if (
+                not cinfo["paired"]
+                and cinfo["act_root"] == ainfo["out_root"]
+                and cinfo["k_dim"] == ainfo["q_heads"] * ainfo["head_dim"]
+            ):
+                cons_shape = _gemm_shape(cinfo)
+                can_ov_cons = (
+                    ainfo["head_dim"] == 64
+                    and ainfo["batch"] > 1
+                    and (64 % ainfo["group"] == 0)
+                )
+
+        fplan = plan_flash_decode(
+            vm.tree,
+            batch=ainfo["batch"],
+            q_heads=ainfo["q_heads"],
+            kv_heads=ainfo["kv_heads"],
+            head_dim=ainfo["head_dim"],
+            capacity=cap_a,
+            avail_smem=avail_flash_smem,
+            shared_bytes_fn=FlashDecodeSm90.shared_bytes_for,
+            cons_gemm=cons_shape,
+            can_overlap_consumer=can_ov_cons,
+        )
+        flash_plans[aid] = fplan
+        if cid is not None and cons_shape is not None:
+            planned_gemm_sk[cid] = (fplan.cons_sk, fplan.cons_sk_workers)
+            if fplan.overlap_consumer:
+                pub_base_rel = pub_counter_cursor
+                pub_counter_cursor += ainfo["q_heads"]
+                flash_pub[aid] = pub_base_rel
+                gemm_wait[cid] = (ainfo["batch"] + 1, pub_base_rel)  # target = batch -> wait_flag = batch + 1
+                gemm_rot[cid] = fplan.rot_add
+                skip_global_wait_edges.add((aid, cid))
+
+    # Optimization C: Per-tile QKV -> FlashDecode overlap (cost-modeled via vm.tree;
+    # override with MEGABAKE_FLASH_QKV_COUNTED=0/1 for ablation).
     flash_qkv_wait: dict[str, tuple[int, tuple[int, int, int]]] = {}
-    if os.environ.get("MEGABAKE_FLASH_QKV_COUNTED") == "1":
+    qkv_ov_env = os.environ.get("MEGABAKE_FLASH_QKV_COUNTED")
+    if qkv_ov_env != "0":
      for aid, ainfo in attn_info.items():
         if ainfo["head_dim"] % 64 != 0:
             continue
@@ -373,6 +441,10 @@ def _extract_all_ops(
         qkv_info = gemm_info[qkv_gid]
         if qkv_info["paired"] or qkv_info["rows"] > 64:
             continue
+        if qkv_ov_env != "1" and not should_overlap_qkv_flash(
+            vm.tree, _gemm_shape(qkv_info), ainfo["batch"] * ainfo["kv_heads"]
+        ):
+            continue
         q_off = offset_of(q_vid) - offset_of(q_root)
         k_off = offset_of(k_vid) - offset_of(k_root)
         v_off = offset_of(v_vid) - offset_of(v_root)
@@ -390,17 +462,6 @@ def _extract_all_ops(
         gemm_pub[qkv_gid] = (1, pub_base_rel)
         flash_qkv_wait[aid] = (pub_base_rel, (q_t0, k_t0, v_t0))
         skip_global_wait_edges.add((qkv_gid, aid))
-
-    # Persistent 3-warpgroup TMA weight ring (opt-in via MEGABAKE_RING_PAGES=8;
-    # default 0 keeps block=256 and 255 regs/thread for zero register spills).
-    token_tiles = {
-        (ginfo["pkt"].tile_n if ginfo["pkt"].tile_n in (16, 32, 64) else 32)
-        for ginfo in gemm_info.values()
-    }
-    ring_pages_env = int(os.environ.get("MEGABAKE_RING_PAGES", "0"))
-    ring_pages = ring_pages_env if (ring_pages_env > 0 and gemm_info and len(token_tiles) == 1 and shared_capacity >= 160 * 1024) else 0
-    ring_rows = next(iter(token_tiles)) if ring_pages > 0 else 32
-    ring_a_bytes = ring_pages * 64 * 64 * 2
 
     # Check which GEMM variant keys need fold_role > 0 across all instances of that shape
     # (so layer 0 QKV with fold_mode=0 and layers 1..15 QKV with fold_mode=2 share ONE variant!)
@@ -463,29 +524,14 @@ def _extract_all_ops(
                     bias_features = cols
             has_res = bool(pkt.epilogue_flags & EpilogueFlags.RESIDUAL_ADD) and not paired and bias_features == 0
 
-            tiles_m = cols // 64
-            total_k_tiles = tiles_m * (k_dim // 64)
-            # Hardware-adaptive Hybrid DP + Stream-K decision from packet_graph's
-            # DeviceTree/MachineModel cost model (no hardcoded SM or K thresholds).
-            # Skip Stream-K only when the GEMM is already completely hidden inside
-            # an upstream producer's free tail SMs (rot_add >= tiles_m).
+            # Hardware-adaptive Hybrid DP + Stream-K decision from coupled/standalone
+            # DeviceTree cost model (zero hardcoded SM, K, or tail-hiding cutoffs).
             rot_add = gemm_rot.get(reg.region_id, 0)
-            hidden_in_producer_tail = (reg.region_id in gemm_wait) and (rot_add >= tiles_m)
-            # When a paired GEMM already overlaps its tail wave with a Stream-K
-            # consumer via per-tile publish, DP avoids 2x FP32 partial-sum traffic.
-            paired_overlapped = paired and (reg.region_id in gemm_pub)
-            use_sk = (
-                bool(pkt.epilogue_flags & EpilogueFlags.STREAM_K_REDUCE)
-                and not hidden_in_producer_tail
-                and not paired_overlapped
-                and total_k_tiles >= vm.num_leaves * 4
-                and tiles_m < vm.num_leaves * 4
-            )
-            if use_sk and paired:
-                # Producer now finishes evenly across all SMs; clear consumer rotation.
-                for cons_rid in root_consumers.get(ginfo["out_root"], ()):
-                    if cons_rid in gemm_rot:
-                        gemm_rot[cons_rid] = 0
+            if reg.region_id in planned_gemm_sk:
+                use_sk, sk_workers = planned_gemm_sk[reg.region_id]
+            else:
+                use_sk, _, _ = gemm_dp_vs_stream_k(vm.tree, _gemm_shape(ginfo))
+                sk_workers = 0
             token_tile = pkt.tile_n if pkt.tile_n in (16, 32, 64) else 32
 
             act_slot = tensor_index.get(prog.loads[0].value_id, 0) if len(prog.loads) >= 1 else 0
@@ -510,7 +556,7 @@ def _extract_all_ops(
             has_pub = pub_flag > 0
             has_wait = wait_flag > 0
 
-            key = (token_tile, cols, rows, k_dim, paired, has_res, bias_features, use_sk, v_fold_role, v_fold_width, v_fold_eps, has_pub, has_wait)
+            key = (token_tile, cols, rows, k_dim, paired, has_res, bias_features, use_sk, sk_workers, v_fold_role, v_fold_width, v_fold_eps, has_pub, has_wait)
             if key not in gemm_key_to_vid:
                 vid = len(gemm_variants)
                 gemm_key_to_vid[key] = vid
@@ -524,6 +570,7 @@ def _extract_all_ops(
                         "has_res": has_res,
                         "bias_features": bias_features,
                         "stream_k": use_sk,
+                        "sk_workers": sk_workers,
                         "fold_role": v_fold_role,
                         "fold_width": v_fold_width,
                         "fold_eps": v_fold_eps,
@@ -551,7 +598,16 @@ def _extract_all_ops(
             qkv_w = flash_qkv_wait.get(reg.region_id)
             qkv_wait_tiles = qkv_w[1] if qkv_w is not None else None
             qkv_wait_base_rel = qkv_w[0] if qkv_w is not None else 0
-            attn_key = (program_structural_key(prog, "flash_decode"), pub_heads, qkv_wait_tiles)
+            fplan = flash_plans[reg.region_id]
+            attn_key = (
+                program_structural_key(prog, "flash_decode"),
+                pub_heads,
+                qkv_wait_tiles,
+                fplan.tile_n,
+                fplan.num_stages,
+                fplan.max_splits,
+                fplan.full_rows,
+            )
             if attn_key not in flash_key_to_vid:
                 vid = len(flash_variants)
                 flash_key_to_vid[attn_key] = vid
@@ -566,6 +622,8 @@ def _extract_all_ops(
                     publish_heads=pub_heads,
                     qkv_wait_tiles=qkv_wait_tiles,
                     ring_a_bytes=ring_a_bytes,
+                    flash_plan=fplan,
+                    tree=vm.tree,
                 )
                 flash_variants.append(
                     {
@@ -869,6 +927,7 @@ def _emit_cute_td_vm_source(
             f"    capacity={capacity},\n"
             f"    mnk={(m, n, k)!r},\n"
             f"    stream_k={v['stream_k']!r},\n"
+            f"    sk_workers={v['sk_workers']},\n"
             f"{ring_args}"
             f"{fold_args}"
             f")"
@@ -1294,8 +1353,10 @@ def compile_cute_td_vm(
     """Emit, import, and CuTe-DSL JIT-compile a ``VMProgram`` into a single Hopper megakernel."""
     tensor_order = tuple(vm.tpdg.graph.values.keys())
     tensor_index = {name: i for i, name in enumerate(tensor_order)}
-    # Use full Hopper SMEM budget (up to 216 KiB out of 228 KiB, leaving room for mbarriers/headers).
-    capacity = min(216 * 1024, max(64 * 1024, vm.psvm.page_bytes * vm.psvm.total_pages))
+    # Derive SMEM budget directly from DeviceTree leaf capacity (leaving 16 KiB headroom
+    # for mbarriers/headers/runtime reserve, rounded to 1 KiB, without 16 KiB page truncation).
+    leaf_usable = ((max(64 * 1024, int(vm.tree.leaf.capacity_bytes) - 16 * 1024)) // 1024) * 1024
+    capacity = min(216 * 1024, leaf_usable)
 
     ops = _extract_all_ops(vm, tensor_index, capacity)
     tape_offsets, tape_data, wait_data, signal_data = _pack_cute_tapes(

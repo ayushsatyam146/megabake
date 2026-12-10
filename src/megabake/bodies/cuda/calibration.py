@@ -162,19 +162,23 @@ def _latency_probe(buffer: torch.Tensor, sms: int) -> tuple[float, dict[float, f
 
 
 # --------------------------------------------------------------------------
-# Synchronization (CuTe DSL, MegaBake's own barrier)
+# Synchronization (CuTe DSL, TD-VM's own epoch barrier)
+
+from .cute_ops import signal_epoch, wait_epoch
 
 
 @cute.kernel
-def _barrier_loop_kernel(ready: cute.Tensor, workers: cutlass.Int32, count: cutlass.Int32):
+def _barrier_loop_kernel(counters: cute.Tensor, workers: cutlass.Int32, count: cutlass.Int32):
+    thread, _, _ = cute.arch.thread_idx()
     for ordinal in cutlass.range(count):
-        counting_grid_barrier(ready, workers, ordinal)
+        signal_epoch(counters, cutlass.Int32(0), cutlass.Int32(1), thread)
+        wait_epoch(counters, cutlass.Int32(0), (ordinal + cutlass.Int32(1)) * workers, thread)
 
 
 @cute.jit
-def _barrier_loop(ready: cute.Tensor, workers: cutlass.Int32, count: cutlass.Int32,
+def _barrier_loop(counters: cute.Tensor, workers: cutlass.Int32, count: cutlass.Int32,
                   threads: cutlass.Constexpr, stream: cuda.CUstream):
-    _barrier_loop_kernel(ready, workers, count).launch(
+    _barrier_loop_kernel(counters, workers, count).launch(
         grid=[1, 1, workers],
         block=[threads, 1, 1],
         cooperative=True,
@@ -224,17 +228,17 @@ def _per_iteration_s(run, low: int, high: int) -> float:
     return (_time_ms(lambda: run(high)) - _time_ms(lambda: run(low))) * 1e-3 / (high - low)
 
 
-def _grid_barrier_s(workers: int, threads: int = 384) -> float:
+def _grid_barrier_s(workers: int, threads: int = 256) -> float:
     stream = torch.cuda.current_stream()
-    ready = make_ready(workers, "cuda")
+    counters = torch.zeros(1, device="cuda", dtype=torch.int32)
     compiled = cute.compile(
-        _barrier_loop, _flat(ready), cutlass.Int32(workers), cutlass.Int32(1), threads,
+        _barrier_loop, _flat(counters), cutlass.Int32(workers), cutlass.Int32(1), threads,
         cuda.CUstream(stream.cuda_stream),
     )
 
     def run(count):
-        reset_ready(ready)
-        compiled(_flat(ready), cutlass.Int32(workers), cutlass.Int32(count),
+        counters.zero_()
+        compiled(_flat(counters), cutlass.Int32(workers), cutlass.Int32(count),
                  cuda.CUstream(stream.cuda_stream))
 
     return _per_iteration_s(run, 200, 4200)
