@@ -420,16 +420,17 @@ def tree_for_target(target: Any, machine: Any | None = None) -> DeviceTree:
     tree = replace(tree, levels=(*tree.levels[:-1], leaf))
     if workers != spec_workers:
         # A slice of the device: the spec curve's per-leaf rates up to the
-        # slice's leaves, and the same share of the peak.
+        # slice's leaves, and the same share of the peak (monotonically capped).
         edge = tree.edge()
         scale = workers / spec_workers
-        clipped = {
-            k: v for k, v in edge.read_bytes_per_s.items() if k <= workers
-        } or {1.0: interpolate(edge.read_bytes_per_s, 1)}
-        clipped[float(workers)] = min(
+        cap = min(
             interpolate(edge.read_bytes_per_s, workers),
             max(edge.read_bytes_per_s.values()) * max(scale, 0.5),
         )
+        clipped = {
+            k: min(v, cap) for k, v in edge.read_bytes_per_s.items() if k <= workers
+        } or {1.0: min(interpolate(edge.read_bytes_per_s, 1), cap)}
+        clipped[float(workers)] = cap
         tree = _replace_edge(tree, replace(edge, read_bytes_per_s=clipped))
         tree = replace(tree, name=f"{tree.name} ({workers} of {spec_workers} leaves)")
     return tree if machine is None else with_measurements(tree, machine)

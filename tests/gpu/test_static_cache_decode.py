@@ -150,7 +150,11 @@ def test_static_cache_decode_absorbs_scatters_and_rope(shape, attention, ragged)
     assert not [phase.region_id for phase in phases if phase.region_id.endswith(":rope")]
     # FlashAttention serves SDPA's and flex_attention's numerics; HF eager's
     # BF16 scores stay on the attention provider.
-    expected_provider = "flash_decode" if attention in {"sdpa", "flex_attention"} else "attention"
+    expected_provider = (
+        "flash_decode"
+        if attention in {"sdpa", "flex_attention"} and shape == "staged"
+        else "attention"
+    )
     attention_phases = [phase for phase in phases if phase.body.provider == expected_provider]
     assert len(attention_phases) == LAYERS
     assert not [

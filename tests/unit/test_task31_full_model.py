@@ -265,6 +265,8 @@ def test_task31_gemv_projections_count_on_attention_and_gate_up(monkeypatch, pai
     monkeypatch.delenv("MEGABAKE_GEMV", raising=False)
     monkeypatch.setenv("MEGABAKE_GEMV_PAIRED", paired)
     monkeypatch.setenv("MEGABAKE_COUNTED_GEMV", "1")
+    if gate_up == "g0_range":
+        monkeypatch.setenv("MEGABAKE_QUACK_GEMM", "0")
     plan = _table_decode_plan(monkeypatch, "1")
     by_region = {phase.region_id: phase for phase in plan.phases}
     counted = [phase for phase in plan.phases if phase.counted and is_warp_row_body(phase.body)]

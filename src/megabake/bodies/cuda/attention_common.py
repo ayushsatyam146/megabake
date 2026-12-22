@@ -148,10 +148,42 @@ def _attention_access(
     return f"tensor_bindings[{binding_index}][{', '.join(indices)}]"
 
 
+def attention_input_value_ids(program: Any) -> tuple[str, ...]:
+    """Canonical input value_id order for attention programs so layers with
+    absorbed KV scatters sharing valid_length vs a separate write_pos bind
+    identical tensor_bindings indices (write-slot value always at the end)."""
+    scatters = absorbed_kv_scatters(program)
+    if scatters and "attention:new_k" in scatters:
+        w_id = scatters["attention:new_k"].index_load_id
+        w_load = next((load for load in program.loads if load.id == w_id), None)
+        if w_load is not None:
+            base = tuple(
+                dict.fromkeys(
+                    load.value_id
+                    for load in program.loads
+                    if load.id != "attention:write_pos"
+                )
+            )
+            return (*base, w_load.value_id)
+    return tuple(dict.fromkeys(load.value_id for load in program.loads))
+
+
 def _bindings(program: Any) -> tuple[dict[str, int], int]:
     """Each load's ``tensor_bindings`` index and the output's: codegen binds
     a program's distinct input values once each, in load order
     (``codegen.program_input_ids``), then the output."""
+    scatters = absorbed_kv_scatters(program)
+    if scatters and "attention:new_k" in scatters:
+        w_id = scatters["attention:new_k"].index_load_id
+        w_load = next((load for load in program.loads if load.id == w_id), None)
+        if w_load is not None:
+            base_loads = [load for load in program.loads if load.id != "attention:write_pos"]
+            base = list(dict.fromkeys(load.value_id for load in base_loads))
+            indices = {load.id: base.index(load.value_id) for load in base_loads}
+            if w_id == "attention:write_pos":
+                indices[w_id] = len(base)
+            indices["__kv_write_slot__"] = len(base)
+            return indices, len(base) + 1
     indices = binding_indices(program.loads)
     return indices, len(dict.fromkeys(load.value_id for load in program.loads))
 
@@ -197,7 +229,8 @@ def mod_statements(
     from .generic import _HOISTED_LOADS, _cast_expression, _emit_expression
 
     loads = (*program.loads, IndexedLoad(RAW_SCORE, f"<{RAW_SCORE}>", (), (), "torch.float32"))
-    indices = binding_indices(loads)
+    base_indices, next_index = _bindings(program)
+    indices = {**base_indices, RAW_SCORE: next_index}
     token = _HOISTED_LOADS.set({RAW_SCORE: score})
     try:
         lines = []
@@ -237,6 +270,9 @@ class GeneratedAttentionBody:
     # Codegen instantiates it and passes its ``prepare(...)`` result as the
     # epilogue argument's last element.
     flash: tuple[str, dict[str, Any]] | None = None
+    # For prologue-hoisted FlashDecodeSm90 phases: (k_slot_col, v_slot_col)
+    # within the phase's resolved tensor binding columns.
+    flash_kv_columns: tuple[int, int] | None = None
 
 
 class AttentionProviderBase:
@@ -1675,8 +1711,12 @@ class _PrologueEmitter:
     def __init__(self, prologue: Prologue, program: Any, name: str) -> None:
         self.stats: dict[int, str] = {}
         self.prologue = prologue
-        indices = binding_indices(program.loads)
-        self.bindings = {load.value_id: indices[load.id] for load in program.loads}
+        indices, _ = _bindings(program)
+        self.bindings = {
+            load.value_id: indices[load.id]
+            for load in program.loads
+            if load.id != "attention:write_pos"
+        }
         self.name = name
         self.count = 0
 
@@ -2026,6 +2066,8 @@ def decode_packed_from(
     packed = decode_packed_heads(group_size, head_dim)
     if packed == 1:
         return kv_length + 1
+    if packed > 1 and kv_length < DECODE_STAGED_MIN_KEYS and batch * kv_heads < workers and batch * kv_heads * group_size > workers:
+        return 1
     rates = rates or default_decode_rates()
     rows = batch * kv_heads * group_size
     one_steps = _decode_split_steps(rows, workers, 1, head_dim, kv_length, rates)
@@ -2188,14 +2230,14 @@ def _decode_unit_scratch_bytes(
 # with enough items the CTA splits into units of DECODE_UNIT_MIN_THREADS or
 # more threads that each run their own item, synchronized by named barriers
 # (ids DECODE_UNIT_BARRIER and up; the GEMM uses 1-2, the producer 7).
-DECODE_MAX_UNITS = 4
-DECODE_UNIT_MIN_THREADS = 64
+DECODE_MAX_UNITS = 8
+DECODE_UNIT_MIN_THREADS = 32
 # The widest CTA a decode attention config is sized for (codegen widens a
 # body to the launch's CTA: 256 or 384 threads today).
 DECODE_WIDEST_CTA = 512
 DECODE_UNIT_BARRIER = 8
 # All units' scratch must stay within this to keep chunk scores in shared memory.
-DECODE_UNIT_SCRATCH_BYTES = 24 * 1024
+DECODE_UNIT_SCRATCH_BYTES = 32 * 1024
 
 
 @cache
@@ -2230,7 +2272,8 @@ def decode_item_units(
             or unit_threads < DECODE_UNIT_MIN_THREADS
             or unit_threads % 32
             or unit_threads % key_lanes
-            or 4 * rows < 3 * candidate * workers
+            or rows <= workers
+            or (4 * rows < 3 * candidate * workers and (candidate // 2) * workers >= rows)
             # Every unit keeps its chunk scores in shared memory: with scores
             # in phase scratch (L2) instead, 4 units at 2,048 keys ran Llama-1B
             # batch-64 decode 4,638 -> 4,763 us (Nsight, 2026-11-25).
@@ -2325,6 +2368,32 @@ def _split_decode_attention_body(
         units //= 2
     unit_threads, unit_workers = threads // units, workers * units
     unit_scratch = scratch_bytes // units // 16 * 16
+    kv_group_unit_bytes = -(-_DecodeScratch(1, 1, head_dim).bytes(visible_limit) // 16) * 16
+    kv_group_units = (
+        units == 1
+        and not DECODE_STAMPS
+        and visible_limit < DECODE_STAGED_MIN_KEYS
+        and batch * kv_heads < workers
+        and group_size > 1
+        and threads >= group_size * 32
+        and group_size * kv_group_unit_bytes <= scratch_bytes
+    )
+    if kv_group_units:
+        reached = (1,)
+        unit_threads = 32
+        unit_workers = workers * group_size
+        unit_scratch = kv_group_unit_bytes
+    single_warp_cta = (
+        units == 1
+        and not kv_group_units
+        and not DECODE_STAMPS
+        and threads > 32
+        and visible_limit < DECODE_STAGED_MIN_KEYS
+        and batch * kv_heads < workers
+        and reached == (1,)
+    )
+    if single_warp_cta:
+        unit_threads = 32
     from .runtime_ops import attention_staged_enabled
 
     def make_variants(stamp_base: int | None) -> list[_DecodeVariant]:
@@ -2335,7 +2404,12 @@ def _split_decode_attention_body(
                 window, attention, rates, publish_heads,
                 # One item per CTA: a unit's slice of the staging memory and
                 # its smaller thread count are not modeled.
-                allow_staging and attention_staged_enabled() and units == 1 and stamp_base is None,
+                allow_staging
+                and attention_staged_enabled()
+                and units == 1
+                and not kv_group_units
+                and not single_warp_cta
+                and stamp_base is None,
                 round_scores=round_scores,
                 round_probabilities=round_probabilities,
                 kv_write=kv_write is not None,
@@ -2347,6 +2421,28 @@ def _split_decode_attention_body(
     staged = any(variant.staged for variant in variants)
     if units > 1:
         variants = [replace(variant, block=_unit_block(variant.block, unit_threads)) for variant in variants]
+    elif kv_group_units:
+        variants = [
+            replace(
+                variant,
+                tile_count=batch * kv_heads,
+                block=f"    if unit < cutlass.Int32({group_size}):\n"
+                + textwrap.indent(_unit_block(variant.block, 32), "    "),
+            )
+            for variant in variants
+        ]
+    elif single_warp_cta:
+        variants = [
+            replace(
+                variant,
+                block="    if warp == 0:\n"
+                + textwrap.indent(
+                    variant.block.replace("cute.arch.sync_threads()", "cute.arch.sync_warp()"),
+                    "    ",
+                ),
+            )
+            for variant in variants
+        ]
     stamp_floats = 0
     if DECODE_STAMPS:
         global _LAST_STAMP_BASE
@@ -2389,6 +2485,15 @@ def _split_decode_attention_body(
         if staged
         else ""
     )
+    kv_group_preamble = (
+        f"    unit = thread // 32\n"
+        f"    thread = thread % 32\n"
+        f"    block = block * cutlass.Int32({group_size}) + unit\n"
+        f"    workers = workers * cutlass.Int32({group_size})\n"
+        f"    unit_scratch_base = unit * {unit_scratch // 4}\n"
+        if kv_group_units
+        else ""
+    )
     source = f"""import cutlass
 import cutlass.cute as cute
 from megabake.bodies.cuda.warp_mma import a_fragment, accumulator_fragment, b_fragment, cp_async_16, ldmatrix_x4, mma_16816
@@ -2412,7 +2517,7 @@ def run(
 {staging_lines}{_split_length_preamble(program, length_index, kv_length, valid_length_offset)}
 {_write_position_preamble(program, loads, kv_write, kv_length) if kv_write is not None else ""}    first = cutlass.Int32(0)
 {window_lines}    visible = keys - first
-{_unit_preamble(units, unit_threads, unit_scratch) if units > 1 else ""}    warp = thread // 32
+{_unit_preamble(units, unit_threads, unit_scratch) if units > 1 else kv_group_preamble}    warp = thread // 32
     lane = thread % 32
 {blocks}{staging_done}"""
     return GeneratedAttentionBody(
@@ -2433,7 +2538,7 @@ def _write_position_preamble(
     as ``index_put_`` raises."""
     load_id, offset = kv_write
     load = next(load for load in program.loads if load.id == load_id)
-    index = loads[load_id]
+    index = loads.get("__kv_write_slot__", loads[load_id])
     zeros = ", ".join("0" for _ in range(len(load.axes))) or "0"
     return (
         f"    write_pos = tensor_bindings[{index}][{zeros}].to(cutlass.Int32) + cutlass.Int32({offset})\n"
@@ -2462,21 +2567,32 @@ def _unit_preamble(units: int, unit_threads: int, unit_scratch_bytes: int) -> st
     """Renumber a CTA as ``units`` item units (decode_item_units): each unit is
     a worker of its own, with its own threads, shared scratch slice and named
     barrier, so the item loop, scratch offsets and syncs below are per unit."""
+    barrier_line = (
+        f"    unit_barrier = unit + {DECODE_UNIT_BARRIER}\n"
+        if unit_threads > 32
+        else ""
+    )
     return (
         f"    unit = thread // {unit_threads}\n"
         f"    thread = thread % {unit_threads}\n"
-        f"    block = block * {units} + unit\n"
+        f"    block = unit * workers + block\n"
         f"    workers = workers * {units}\n"
         f"    unit_scratch_base = unit * {unit_scratch_bytes // 4}\n"
-        f"    unit_barrier = unit + {DECODE_UNIT_BARRIER}\n"
+        f"{barrier_line}"
     )
 
 
 def _unit_block(block: str, unit_threads: int) -> str:
     """A variant's item loop run by one item unit: CTA barriers become the
-    unit's named barrier and shared scratch is the unit's slice."""
+    unit's named barrier (or sync_warp for single-warp units) and shared
+    scratch is the unit's slice."""
+    sync_rep = (
+        "cute.arch.sync_warp()"
+        if unit_threads == 32
+        else f"cute.arch.barrier(barrier_id=unit_barrier, number_of_threads={unit_threads})"
+    )
     replacements = (
-        ("cute.arch.sync_threads()", f"cute.arch.barrier(barrier_id=unit_barrier, number_of_threads={unit_threads})"),
+        ("cute.arch.sync_threads()", sync_rep),
         ("scratch.iterator + ", "scratch.iterator + unit_scratch_base + "),
         ("scratch[", "scratch[unit_scratch_base + "),
         ("cute.arch.make_warp_uniform(cute.arch.warp_idx()) == 0", "warp == 0"),
@@ -2628,6 +2744,8 @@ def _decode_variant(
         # A key's row takes one register per lane, its probability none until
         # used: the register cap above is for scalar rows and loaded weights.
         unroll = max(1, min(_VALUE_UNROLL, 64))
+    if warps == 1:
+        unroll = min(unroll, 4)
 
     def lines(template: str, indent: str, *, store: bool = False, **values: object) -> str:
         """One line per head dimension a lane holds. A partial last dimension
@@ -3235,22 +3353,56 @@ def _decode_variant(
                 for u in range(unroll)
                 for g in tile
             )
-        reduce_heads = "".join(
-            lines("scratch[" + str(layout.values) + " + warp * " + str(head_dim) + " + {d}] = value_{g}_{j}", "            ", store=True, g=g)
-            + "\n            cute.arch.sync_threads()\n"
-            f"            for d in cutlass.range(thread, {head_dim}, {threads}):\n"
-            f"                value = scratch[{layout.values} + d]\n"
-            f"                for other in cutlass.range_constexpr(1, {warps}):\n"
-            f"                    value = value + scratch[{layout.values} + other * {head_dim} + d]\n"
-            "                if in_use == cutlass.Int32(1):\n"
-            f"                    {out_elem('b', f'head_{g}', 'd')} = value.to({out_element})\n"
-            "                else:\n"
-            "                    cute.arch.store(\n"
-            f'                        floats.iterator + partials + (chunk * {groups} + {g}) * {head_dim} + d, value, cop="cg"\n'
-            "                    )\n"
-            "            cute.arch.sync_threads()\n"
-            for g in tile
-        )
+        if warps == 1:
+            if chunks == 1:
+                reduce_heads = "".join(
+                    lines(
+                        out_elem("b", f"head_{g}", "{d}") + " = value_{g}_{j}.to(" + out_element + ")",
+                        "            ",
+                        store=True,
+                        g=g,
+                    )
+                    + "\n"
+                    for g in tile
+                )
+            else:
+                reduce_heads = "".join(
+                    "            if in_use == cutlass.Int32(1):\n"
+                    + lines(
+                        out_elem("b", f"head_{g}", "{d}") + " = value_{g}_{j}.to(" + out_element + ")",
+                        "                ",
+                        store=True,
+                        g=g,
+                    )
+                    + "\n            else:\n"
+                    + lines(
+                        'cute.arch.store(floats.iterator + partials + (chunk * '
+                        + str(groups)
+                        + f" + {g}) * {head_dim} + {{d}}, value_{{g}}_{{j}}, cop=\"cg\")",
+                        "                ",
+                        store=True,
+                        g=g,
+                    )
+                    + "\n"
+                    for g in tile
+                )
+        else:
+            reduce_heads = "".join(
+                lines("scratch[" + str(layout.values) + " + warp * " + str(head_dim) + " + {d}] = value_{g}_{j}", "            ", store=True, g=g)
+                + "\n            cute.arch.sync_threads()\n"
+                f"            for d in cutlass.range(thread, {head_dim}, {threads}):\n"
+                f"                value = scratch[{layout.values} + d]\n"
+                f"                for other in cutlass.range_constexpr(1, {warps}):\n"
+                f"                    value = value + scratch[{layout.values} + other * {head_dim} + d]\n"
+                "                if in_use == cutlass.Int32(1):\n"
+                f"                    {out_elem('b', f'head_{g}', 'd')} = value.to({out_element})\n"
+                "                else:\n"
+                "                    cute.arch.store(\n"
+                f'                        floats.iterator + partials + (chunk * {groups} + {g}) * {head_dim} + d, value, cop="cg"\n'
+                "                    )\n"
+                "            cute.arch.sync_threads()\n"
+                for g in tile
+            )
         return (
             "\n".join(
                 lines("value_{g}_{j} = cutlass.Float32(0.0)", "            ", g=g) for g in tile
@@ -3264,16 +3416,24 @@ def _decode_variant(
         )
 
     exponentials = "\n".join(
-        f"                total_{g} = total_{g} + cute.exp({score_load(g, 'key')} - scratch[{layout.row_stats + 2 * g}])"
+        f"                _exp_{g} = cute.exp({score_load(g, 'key')} - "
+        + (f"maximum_{g}" if warps == 1 else f"scratch[{layout.row_stats + 2 * g}]")
+        + ")\n"
+        f"                {score_store(g, 'key', f'_exp_{g}')}\n"
+        f"                total_{g} = total_{g} + _exp_{g}"
         for g in range(groups)
     )
     probabilities = "\n".join(
-        f"                denominator = scratch[{layout.row_stats + 2 * g + 1}]\n"
-        "                if denominator <= cutlass.Float32(0.0):\n"
-        "                    denominator = cutlass.Float32(1.0)\n"
-        f"                probability = (cute.exp({score_load(g, 'key')} - scratch[{layout.row_stats + 2 * g}]) / denominator)"
-        f"{probability_round}\n"
-        f"                {score_store(g, 'key', 'probability')}"
+        (
+            f"                denominator = total_{g}\n"
+            if warps == 1
+            else f"                denominator = scratch[{layout.row_stats + 2 * g + 1}]\n"
+        )
+        + "                if denominator <= cutlass.Float32(0.0):\n"
+        + "                    denominator = cutlass.Float32(1.0)\n"
+        + f"                probability = ({score_load(g, 'key')} / denominator)"
+        + f"{probability_round}\n"
+        + f"                {score_store(g, 'key', 'probability')}"
         for g in range(groups)
     )
 
@@ -3376,13 +3536,18 @@ def _decode_variant(
     # merging last chunk has stored it and passed the CTA barrier after the
     # stores, so thread 0's release is cumulative over every thread's store.
     publish = (
-        "            if publish_base != cutlass.Int32(0):\n"
+        ("            cute.arch.sync_warp()\n" if warps == 1 else "")
+        + "            if publish_base != cutlass.Int32(0):\n"
         "                if thread == 0:\n"
         "                    final = cutlass.Int32(1)\n"
-        "                    if in_use > cutlass.Int32(1):\n"
-        "                        if scratch[0] == cutlass.Float32(0.0):\n"
-        "                            final = cutlass.Int32(0)\n"
-        "                    if final == cutlass.Int32(1):\n"
+        + (
+            "                    if in_use > cutlass.Int32(1):\n"
+            "                        if scratch[0] == cutlass.Float32(0.0):\n"
+            "                            final = cutlass.Int32(0)\n"
+            if chunks > 1
+            else ""
+        )
+        + "                    if final == cutlass.Int32(1):\n"
         f"                        for g in cutlass.range_constexpr({groups}):\n"
         "                            cute.arch.red(\n"
         f"                                counters.iterator + publish_base + b * {query_heads} + head_base + g,\n"
@@ -3416,67 +3581,53 @@ def _decode_variant(
         if staged
         else ""
     )
-    block = f'''{choose_in_use}    chunk_keys = (visible + in_use - cutlass.Int32(1)) // in_use
-{write_pass}{next_ready_init}    # Only the chunks in use are items, row-major so a row's items are
-    # consecutive (see the deadlock note above).
-    for item in cutlass.range(block, cutlass.Int32({rows}) * in_use, workers):
-        row = item // in_use
-        chunk = item % in_use
-        if True:
-            stamp_t0 = cute.arch.globaltimer_lo()
-{"" if stamp_base is None else f"""            if thread == 0:
-                cute.arch.store(floats.iterator + float_base + {stamp_base} + block * {DECODE_STAMP_STRIDE} + 10, (stamp_t0 & cutlass.Int32(0xFFFF)).to(cutlass.Float32), cop="cg")
-                cute.arch.store(floats.iterator + float_base + {stamp_base} + block * {DECODE_STAMP_STRIDE} + 11, ((stamp_t0 >> cutlass.Int32(16)) & cutlass.Int32(0xFFFF)).to(cutlass.Float32), cop="cg")
-"""}            b = row // {kv_heads * tiles}
-            kv_head = row // {tiles} % {kv_heads}
-            head_base = kv_head * {group_size} + row % {tiles} * {groups}
-            start = first + chunk * chunk_keys
-            stop = start + chunk_keys
-            if stop > keys:
-                stop = keys
-            # Cached keys come from the cache; the new key at current_length
-            # (in the last chunk) from new_k and new_v.
-            cached_stop = stop
-            if cached_stop > current_length:
-                cached_stop = current_length
-{f"            staged_iterations = (cached_stop - start + {staged_keys - 1}) // {staged_keys}{chr(10)}" if staged else ""}            scores = float_base + (row * {chunks} + chunk) * {groups * capacity}
-            stats = float_base + {stats_base} + row * {chunks * groups * 2}
-            partials = float_base + {partial_base} + row * {chunks * groups * head_dim}
-{staging}            cute.arch.sync_threads()
-{stamp(1)}            # Scores: one key per thread, whole rows per load, every head of
-            # the group per row.
-{per_head("maximum_{g} = cutlass.Float32(-1.0e30)", "            ")}
-{cached_scores}{warp_statistics("maximum", "max")}{value_prefetch}{stamp(2)}            if thread < {groups}:
-                chunk_maximum = scratch[{layout.values} + thread]
-                for other in cutlass.range_constexpr(1, {warps}):
-                    chunk_maximum = cute.arch.fmax(chunk_maximum, scratch[{layout.values} + other * {groups} + thread], nan=True)
-                scratch[{layout.row_stats} + thread * 2] = chunk_maximum
-            cute.arch.sync_threads()
-{stamp(3)}            # Exponentials against the chunk maximum and their sums.
-{per_head("total_{g} = cutlass.Float32(0.0)", "            ")}
-            for key in cutlass.range(start + thread, stop, {threads}):
-{exponentials}
-{warp_statistics("total", "sum")}{stamp(4)}            if thread < {groups}:
-                chunk_total = scratch[{layout.values} + thread]
-                for other in cutlass.range_constexpr(1, {warps}):
-                    chunk_total = chunk_total + scratch[{layout.values} + other * {groups} + thread]
-                scratch[{layout.row_stats} + thread * 2 + 1] = chunk_total
-                if in_use > cutlass.Int32(1):
-                    cute.arch.store(floats.iterator + stats + (chunk * {groups} + thread) * 2, scratch[{layout.row_stats} + thread * 2], cop="cg")
-                    cute.arch.store(floats.iterator + stats + (chunk * {groups} + thread) * 2 + 1, chunk_total, cop="cg")
-            # One pass (online FlashDecoding): each chunk normalizes by its
-            # own maximum and sum; the last chunk to arrive rescales.
-            cute.arch.sync_threads()
-{stamp(5)}            # Normalized BF16 probabilities replace the scores.
-            for key in cutlass.range(start + thread, stop, {threads}):
-{probabilities}
-            cute.arch.sync_threads()
-{stamp(6)}            # Value sum: warps take keys, lanes the head dimensions; each
-            # iteration issues the loads of several keys before accumulating
-            # them in key order. Keys past the cached range read the last
-            # cached key with probability 0. Each head's warp partials are
-            # summed in warp order through shared scratch.
-{value_passes}{stamp(7)}            if in_use > cutlass.Int32(1):
+    max_reduce_block = (
+        per_head("maximum_{g} = cute.arch.warp_reduction_max(maximum_{g})", "            ")
+        + "\n            cute.arch.sync_warp()\n"
+        if warps == 1
+        else (
+            f"{warp_statistics('maximum', 'max')}{value_prefetch}{stamp(2)}            if thread < {groups}:\n"
+            f"                chunk_maximum = scratch[{layout.values} + thread]\n"
+            f"                for other in cutlass.range_constexpr(1, {warps}):\n"
+            f"                    chunk_maximum = cute.arch.fmax(chunk_maximum, scratch[{layout.values} + other * {groups} + thread], nan=True)\n"
+            f"                scratch[{layout.row_stats} + thread * 2] = chunk_maximum\n"
+            "            cute.arch.sync_threads()\n"
+        )
+    )
+    sum_reduce_block = (
+        per_head("total_{g} = cute.arch.warp_reduction_sum(total_{g})", "            ")
+        + "\n"
+        + (
+            "            if in_use > cutlass.Int32(1) and lane == 0:\n"
+            + "".join(
+                f"                cute.arch.store(floats.iterator + stats + (chunk * {groups} + {g}) * 2, maximum_{g}, cop=\"cg\")\n"
+                f"                cute.arch.store(floats.iterator + stats + (chunk * {groups} + {g}) * 2 + 1, total_{g}, cop=\"cg\")\n"
+                for g in range(groups)
+            )
+            if chunks > 1
+            else ""
+        )
+        if warps == 1
+        else (
+            f"{warp_statistics('total', 'sum')}{stamp(4)}            if thread < {groups}:\n"
+            f"                chunk_total = scratch[{layout.values} + thread]\n"
+            f"                for other in cutlass.range_constexpr(1, {warps}):\n"
+            f"                    chunk_total = chunk_total + scratch[{layout.values} + other * {groups} + thread]\n"
+            f"                scratch[{layout.row_stats} + thread * 2 + 1] = chunk_total\n"
+            + (
+                "                if in_use > cutlass.Int32(1):\n"
+                f"                    cute.arch.store(floats.iterator + stats + (chunk * {groups} + thread) * 2, scratch[{layout.row_stats} + thread * 2], cop=\"cg\")\n"
+                f"                    cute.arch.store(floats.iterator + stats + (chunk * {groups} + thread) * 2 + 1, chunk_total, cop=\"cg\")\n"
+                if chunks > 1
+                else ""
+            )
+            + "            # One pass (online FlashDecoding): each chunk normalizes by its\n"
+            + "            # own maximum and sum; the last chunk to arrive rescales.\n"
+            + "            cute.arch.sync_threads()\n"
+        )
+    )
+    merge_block = (
+        f'''            if in_use > cutlass.Int32(1):
                 cute.arch.fence_acq_rel_gpu()
                 cute.arch.sync_threads()
                 if thread == 0:
@@ -3507,7 +3658,59 @@ def _decode_variant(
                             scope="gpu",
                         )
                 cute.arch.sync_threads()
-{stamp(8)}{publish}            cute.arch.sync_threads()
+'''
+        if chunks > 1
+        else ""
+    )
+    stamp_init = (
+        ""
+        if stamp_base is None
+        else f"""            stamp_t0 = cute.arch.globaltimer_lo()
+            if thread == 0:
+                cute.arch.store(floats.iterator + float_base + {stamp_base} + block * {DECODE_STAMP_STRIDE} + 10, (stamp_t0 & cutlass.Int32(0xFFFF)).to(cutlass.Float32), cop="cg")
+                cute.arch.store(floats.iterator + float_base + {stamp_base} + block * {DECODE_STAMP_STRIDE} + 11, ((stamp_t0 >> cutlass.Int32(16)) & cutlass.Int32(0xFFFF)).to(cutlass.Float32), cop="cg")
+"""
+    )
+    block = f'''{choose_in_use}    chunk_keys = (visible + in_use - cutlass.Int32(1)) // in_use
+{write_pass}{next_ready_init}    # Only the chunks in use are items, row-major so a row's items are
+    # consecutive (see the deadlock note above).
+    for item in cutlass.range(block, cutlass.Int32({rows}) * in_use, workers):
+        row = item // in_use
+        chunk = item % in_use
+        if True:
+{stamp_init}            b = row // {kv_heads * tiles}
+            kv_head = row // {tiles} % {kv_heads}
+            head_base = kv_head * {group_size} + row % {tiles} * {groups}
+            start = first + chunk * chunk_keys
+            stop = start + chunk_keys
+            if stop > keys:
+                stop = keys
+            # Cached keys come from the cache; the new key at current_length
+            # (in the last chunk) from new_k and new_v.
+            cached_stop = stop
+            if cached_stop > current_length:
+                cached_stop = current_length
+{f"            staged_iterations = (cached_stop - start + {staged_keys - 1}) // {staged_keys}{chr(10)}" if staged else ""}            scores = float_base + (row * {chunks} + chunk) * {groups * capacity}
+            stats = float_base + {stats_base} + row * {chunks * groups * 2}
+            partials = float_base + {partial_base} + row * {chunks * groups * head_dim}
+{staging}            cute.arch.sync_threads()
+{stamp(1)}            # Scores: one key per thread, whole rows per load, every head of
+            # the group per row.
+{per_head("maximum_{g} = cutlass.Float32(-1.0e30)", "            ")}
+{cached_scores}{max_reduce_block}{stamp(3)}            # Exponentials against the chunk maximum and their sums.
+{per_head("total_{g} = cutlass.Float32(0.0)", "            ")}
+            for key in cutlass.range(start + thread, stop, {threads}):
+{exponentials}
+{sum_reduce_block}{stamp(5)}            # Normalized BF16 probabilities replace the scores.
+            for key in cutlass.range(start + thread, stop, {threads}):
+{probabilities}
+            cute.arch.sync_threads()
+{stamp(6)}            # Value sum: warps take keys, lanes the head dimensions; each
+            # iteration issues the loads of several keys before accumulating
+            # them in key order. Keys past the cached range read the last
+            # cached key with probability 0. Each head's warp partials are
+            # summed in warp order through shared scratch.
+{value_passes}{stamp(7)}{merge_block}{stamp(8)}{publish}            cute.arch.sync_threads()
 
 {stamp(9)}'''
     return _DecodeVariant(block, rows * chunks, floats, rows, staged)

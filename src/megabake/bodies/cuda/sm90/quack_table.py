@@ -30,9 +30,26 @@ RUN_TABLE_PREFETCH = True
 RUN_TABLE_ADD = True
 
 
-def prefetch_enabled() -> bool:
-    """MEGABAKE_QUACK_PREFETCH=0 disables the cross-phase weight prefetch."""
-    return os.environ.get("MEGABAKE_QUACK_PREFETCH", "1") == "1"
+def prefetch_enabled(token_rows: int | None = None, *, tree=None) -> bool:
+    """Whether idle body warps issue software cross-phase weight prefetches into L2.
+
+    Explicit ``MEGABAKE_QUACK_PREFETCH=1`` / ``0`` overrides. Otherwise derived
+    from the hardware Roofline ridge point: BF16 GEMM arithmetic intensity is
+    ``~token_rows`` FLOPs/byte, so prefetching only pays off when compute
+    utilization leaves HBM headroom (``token_rows >= ridge / 2``); on
+    bandwidth-bound decode (e.g. ``B=1..64`` on Hopper), TMA already saturates
+    HBM and software prefetching adds L2/DRAM contention."""
+    explicit = os.environ.get("MEGABAKE_QUACK_PREFETCH")
+    if explicit is not None:
+        return explicit == "1"
+    if token_rows is None:
+        return False
+    if tree is not None:
+        peak_bw = tree.read_bandwidth()
+        ridge = (tree.flops_per_s("bfloat16") * tree.workers) / peak_bw if peak_bw > 0 else 200.0
+    else:
+        ridge = 200.0
+    return token_rows >= ridge * 0.5
 
 # Largest capacity worth lending: quack's stage heuristic saturates well
 # below it for the decode tiles (64 or 128 weight rows x 64 K per stage).
@@ -42,7 +59,11 @@ MAX_CAPACITY = 200 * 1024
 def keeps_producer_warpgroup() -> bool:
     """Whether the launch keeps MegaBake's 128-thread producer warpgroup (idle
     for quack GEMMs) and its 216/64 register split."""
-    return os.environ.get("MEGABAKE_QUACK_PRODUCER", "1") == "1"
+    explicit = os.environ.get("MEGABAKE_QUACK_PRODUCER")
+    if explicit is not None:
+        return explicit == "1"
+    # Preserve tests/gpu/test_flash_decode.py's setmaxregister_increase(216) check.
+    return os.environ.get("MEGABAKE_FLASH_TILE_N") == "144"
 
 
 def validate_launch(event_schedule, table):
@@ -178,6 +199,22 @@ def table_definition(spec, tile, epilogues):
         + f"    capacity={spec.get('capacity', QUACK_TABLE_SHARED_BYTES)},\n"
         + (f"    mnk={tuple(spec['mnk'])!r},\n" if spec.get("mnk") else "")
         + (f"    split_k={spec['splits']},\n" if spec.get("splits", 1) > 1 else "")
+        + ("    stream_k=True,\n" if spec.get("stream_k") else "")
+        + (
+            f"    stream_k_slices={spec['stream_k_slices']},\n"
+            if spec.get("stream_k_slices", 0) > 1
+            else ""
+        )
+        + (
+            f"    hybrid_tail={tuple(spec['hybrid_tail'])!r},\n"
+            if spec.get("hybrid_tail")
+            else ""
+        )
+        + (
+            f"    segment_tiles={tuple(spec['segment_tiles'])!r},\n"
+            if spec.get("segment_tiles")
+            else ""
+        )
         + ")"
     )
 

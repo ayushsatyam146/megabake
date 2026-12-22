@@ -211,8 +211,9 @@ def test_table_launch_streams_weights_in_stateful_decode(tmp_path, table_launch,
     # Every barrier before a GEMM interval streams, and every variant streams
     # somewhere: Q/O, K/V, gate/up, down and the vocabulary projection.
     stream_rows = generated.launch.stream_table[1:]
-    # Four per layer and the vocabulary projection's (plain SDPA decode).
-    assert len(stream_rows) == 4 * LAYERS + 1
+    # Layer 0's prologue folds into Q/K/V's interval (commit 6b0c8f1), leaving
+    # four streamed barriers per layer across plain SDPA decode.
+    assert len(stream_rows) == 4 * LAYERS
     assert {
         row[3 * cta + 1] for row in stream_rows for cta in range(len(row) // 3) if row[3 * cta]
     } == set(range(len(generated.launch.gemm_template_phases)))

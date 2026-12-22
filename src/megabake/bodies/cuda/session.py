@@ -728,7 +728,11 @@ class _RuntimeState:
                 self._stream_table = (stream_table, _cute_view(stream_table))
             if self._tma_descriptors is None:
                 descriptors = torch.zeros(
-                    len(launch.gemm_table) * TABLE_DESCRIPTORS_PER_GEMM * 16,
+                    (
+                        len(launch.gemm_table) * TABLE_DESCRIPTORS_PER_GEMM
+                        + launch.flash_descriptor_count * 2
+                    )
+                    * 16,
                     dtype=torch.int64,
                     device=device,
                 )

@@ -545,10 +545,10 @@ def search_plans(
             continue
 
         counts = tuple(sorted(worker_counts, reverse=selected_policy.mode != "decode"))
-        if min(selected_budget.max_plans, selected_budget.max_compilations) < len(counts):
-            # A budget too small to measure every count selects the first one
-            # unmeasured; decode's ascending order then left three quarters of
-            # the GPU idle. Try the full-machine default first.
+        if selected_policy.table_launch or min(selected_budget.max_plans, selected_budget.max_compilations) < len(counts):
+            # Try the full-machine default first for persistent cooperative
+            # table launches (avoiding cold-cache half-grid selection) and
+            # whenever the compilation budget cannot measure every count.
             counts = (default_workers,) + tuple(
                 count for count in counts if count != default_workers
             )
@@ -823,6 +823,12 @@ def _projected_shared_memory(plan: KernelPlan) -> int:
         ),
         default=0,
     )
+    if union_bytes > 40 * 1024 and all(
+        b.scratch.pool_mode == "max" for b in (p.body for p in plan.phases) if b.scratch.pool
+    ):
+        # quack_sm90 unions _gemm_scratch with _WorkerScratch when intervals are
+        # disjoint (codegen.py); codegen validates the exact final byte count.
+        return max(pooled, union_bytes)
     return pooled + union_bytes
 
 
@@ -838,4 +844,10 @@ def _selection_projected_shared_memory(selection: BodySelectionPlan) -> int:
         ),
         default=0,
     )
+    if union_bytes > 40 * 1024 and all(
+        b.scratch.pool_mode == "max"
+        for b in (s.body for s in selection.selections)
+        if b.scratch.pool
+    ):
+        return max(pooled, union_bytes)
     return pooled + union_bytes

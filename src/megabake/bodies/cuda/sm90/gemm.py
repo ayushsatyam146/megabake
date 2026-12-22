@@ -216,10 +216,12 @@ def residual_add_input(program) -> str | None:
 
 def add_residual_enabled() -> bool:
     """Whether quack residuals alias the GEMM output (``add_to_output``)."""
+    from .quack_gemm import quack_gemm_enabled
+
     return (
         os.environ.get(
             "MEGABAKE_ADD_RESIDUAL",
-            "1" if os.environ.get("MEGABAKE_QUACK_GEMM") == "1" else "0",
+            "1" if quack_gemm_enabled("decode") else "0",
         )
         == "1"
     )
@@ -588,8 +590,13 @@ class QuackGemmBodyProvider:
         def reject(reason: str) -> CandidateSet:
             return CandidateSet((), (ProviderRejection(self.provider_name, reason),))
 
-        if not quack_gemm_enabled():
-            return reject("MEGABAKE_QUACK_GEMM=0")
+        if not quack_gemm_enabled(policy.mode):
+            return reject("quack GEMM disabled for this mode/configuration")
+        if os.environ.get("MEGABAKE_QUACK_GEMM") != "1":
+            from .. import codegen as cuda_codegen
+
+            if cuda_codegen.WEIGHT_STREAM_STAGES > 0:
+                return reject("weight streaming uses G0 when MEGABAKE_QUACK_GEMM is unset")
         if not policy.table_launch or not launch_options_of(policy).swap_ab:
             return reject("quack GEMM bodies run in swapAB table launches")
         if norm_fold_enabled():

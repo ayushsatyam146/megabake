@@ -144,7 +144,7 @@ class CudaTargetBackend:
                 quack,
                 environ.get("MEGABAKE_QUACK_SHARED_BYTES"),
                 environ.get("MEGABAKE_QUACK_PRODUCER", "1"),
-                environ.get("MEGABAKE_QUACK_PREFETCH", "1"),
+                environ.get("MEGABAKE_QUACK_PREFETCH", "auto"),
                 environ.get("MEGABAKE_QUACK_PREFETCH_ROW_BYTES", "512"),
                 environ.get("MEGABAKE_QUACK_SPLIT_K", "1"),
                 environ.get("MEGABAKE_STRIDED_PHASES", "1" if quack == "1" else "0"),

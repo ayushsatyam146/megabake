@@ -250,7 +250,9 @@ class _TeacherForcedCheck:
         # output's storage holds BF16(h * w), which its consumer GEMMs scale.
         # Those consumers are checked against PyTorch's norm recomputed from
         # the materialized h.
-        folded = {phase.region_id for phase in plan.phases if phase.folded}
+        folded = {phase.region_id for phase in plan.phases if phase.folded} | set(
+            getattr(compiled.generated.launch, "folded_regions", ())
+        )
         hidden = {
             value_id
             for selected in plan.selection.selections

@@ -105,6 +105,12 @@ class LaunchMetadata:
     producer_warp: bool = False
     # Weight pages of the producer's ring per CTA.
     ring_pages: int = 0
+    # Shared per-phase (desc_K, desc_V) pairs appended to tma_descriptors for
+    # prologue-hoisted FlashDecodeSm90 phases (2 tensormaps per phase).
+    flash_descriptor_count: int = 0
+    # Recomputed norm regions folded directly into consumer warp-row bodies
+    # (their global output buffer is never written).
+    folded_regions: tuple[str, ...] = ()
 
     @property
     def launch_threads(self) -> int:

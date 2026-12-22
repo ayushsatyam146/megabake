@@ -1047,7 +1047,9 @@ def _try_vectorized_row_reduction(
                 if not 0 <= axis < size or (axis * stride) % vec != 0:
                     return None
             elif isinstance(axis, str) and axis in row_axis_set:
-                if domain_sizes[axis] != size or (size > 1 and stride % vec != 0):
+                if not (stride == 0 and size >= 1) and (
+                    domain_sizes[axis] != size or (size > 1 and stride % vec != 0)
+                ):
                     return None
             else:
                 return None
@@ -1848,7 +1850,11 @@ def _emit_expression(
             left = _cast_expression(left, expression.dtype)
             right = _cast_expression(right, expression.dtype)
         if expression.operator == "pow":
-            code = f"cute.pow({left.code}, {right.code})"
+            rhs_const = expression.rhs.operand if isinstance(expression.rhs, Cast) else expression.rhs
+            if isinstance(rhs_const, Constant) and rhs_const.value in (2, 2.0):
+                code = f"({left.code} * {left.code})"
+            else:
+                code = f"cute.pow({left.code}, {right.code})"
         elif expression.operator == "maximum":
             code = _maximum_code(left.code, right.code)
         elif expression.operator == "minimum":

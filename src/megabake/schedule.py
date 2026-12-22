@@ -713,8 +713,9 @@ def _counted_source(
         if shape != (rows, reduction) or rows > producer.body.tiles.cta_shape[0]:
             return None
     elif sync.wait_mechanism == "self" and rows == 1:
-        # Per-head counters (decode attention): the flattened output is the
-        # consumer's K.
+        # Per-head counters (decode attention -> o_proj): co-schedule o_proj on
+        # the CTAs left free by attention so o_proj streams its weights while
+        # attention runs and drops the grid barrier between them.
         if _numel(shape) != reduction:
             return None
     else:
