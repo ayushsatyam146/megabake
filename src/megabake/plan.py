@@ -260,6 +260,7 @@ class BodySelectionPlan:
     conversions: tuple[ConversionBody, ...]
     graph: ComputeGraph | None = None
     target: TargetFacts | None = None
+    target_options: Any = None
 
     @property
     def report(self) -> PlanReport:
@@ -470,16 +471,24 @@ def search_plans(
         selected_budget = budget
 
     selected_policy = policy or SelectionPolicy()
+    has_autotuned = bool(getattr(selected_policy, "autotuned_variants", ()))
     selections = enumerate_body_selections(
         graph, target, selected_policy, max_plans=selected_budget.max_plans
     )
     if selected_budget.evaluator is not None and selected_budget.max_compilations > 1:
-        selections = (*selections, *_split_selections(graph, target, selected_policy))
+        if has_autotuned:
+            selections = (
+                *selections,
+                *_option_list_selections(graph, target, selected_policy),
+            )
+        else:
+            selections = (*selections, *_split_selections(graph, target, selected_policy))
     unique_selections: list[BodySelectionPlan] = []
     seen_selections: set[tuple[Any, ...]] = set()
     for selection in selections:
-        identity = tuple(
-            (selected.region_id, selected.body.name) for selected in selection.selections
+        identity = (
+            tuple((selected.region_id, selected.body.name) for selected in selection.selections),
+            selection.target_options,
         )
         if identity in seen_selections:
             continue
@@ -567,6 +576,7 @@ def search_plans(
         identity = (
             _selection_description(selection, worker_count),
             tuple(selected.body.name for selected in selection.selections),
+            selection.target_options,
         )
         if identity in seen_plans:
             continue
@@ -586,7 +596,11 @@ def search_plans(
             if selected_policy.device is not None:
                 from .planner import map_plan
 
-                plan = map_plan(plan, selected_policy.device)
+                plan = map_plan(
+                    plan,
+                    selected_policy.device,
+                    kv_valid_length=selected_policy.kv_valid_length,
+                )
             projected_shared_memory = _projected_shared_memory(plan)
             if projected_shared_memory > target.max_shared_memory_per_cta:
                 candidates.append(
@@ -616,7 +630,7 @@ def search_plans(
         candidates.append(PlanCandidate(plan, worker_count, description, "unmeasured"))
         legal_plan_count += 1
 
-    if selected_policy.device is not None:
+    if selected_policy.device is not None and not has_autotuned:
         candidates = _rank_by_estimate(candidates)
 
     compiled_count = 0
@@ -707,6 +721,24 @@ def search_plans(
         rejections,
         exhausted,
         None if selected is None else selected.description,
+    )
+
+
+def _option_list_selections(graph: ComputeGraph, target: TargetFacts, policy: Any) -> tuple:
+    """Selections built from empirically ranked ``policy.autotuned_variants``."""
+    from dataclasses import replace
+
+    from .planner import enumerate_body_selections
+
+    return tuple(
+        selection
+        for options in policy.autotuned_variants
+        for selection in enumerate_body_selections(
+            graph,
+            target,
+            replace(policy, target_options=options, autotuned_variants=()),
+            max_plans=1,
+        )
     )
 
 

@@ -12,6 +12,7 @@ from .gemm import (
     split_variants,
 )
 from .gemv import GemvBodyProvider
+from . import autotune  # noqa: F401
 from . import quack_table  # noqa: F401  (bodies.catalog.table_gemm)
 
 
@@ -33,6 +34,7 @@ GENERATION = Generation(
         AttentionBodyProvider(),
     ),
     launch_options=launch_options,
+    autotune_options=autotune.autotune_hopper_options,
     # The row scale rides quack's multiplicative column-vector epilogue;
     # G0's per-element epilogue makes it slower than the norm phase.
     norm_absorption=lambda: _quack_gemm_enabled(),

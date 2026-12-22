@@ -136,15 +136,13 @@ def forced_flash_stages() -> int | None:
 
 
 def flash_decode_knobs(
-    lent_bytes: int, spec: dict, workers: int, tree: Any | None = None
+    lent_bytes: int, spec: dict, workers: int, tree: Any | None = None, *, flash_choice: Any = None
 ) -> tuple[int, int]:
     """The ``(tile_n, num_stages)`` FlashDecodeSm90 should run.
 
-    Every legal K/V stage depth and every tile that fits the lent shared
-    memory is a candidate. On a calibrated ``DeviceTree`` they are scored
-    with the same wave and bandwidth model as the rest of the planner; the
-    default (two stages at the widest tile) wins unless another candidate
-    beats it by ``search.MARGIN``. Without a tree the formula is unchanged.
+    Honors explicit ``MEGABAKE_FLASH_TILE_N`` / ``MEGABAKE_FLASH_STAGES`` env
+    overrides first, then a declarative ``FlashDecodeChoice`` chosen by the
+    compiler planner/autotuner, then the calibrated ``DeviceTree`` model.
     """
     head_dim = int(spec["head_dim"])
     default = flash_tile_n(lent_bytes, head_dim)
@@ -154,6 +152,14 @@ def flash_decode_knobs(
     if forced_stages is not None:
         tile = min(FLASH_MAX_TILE_N, lent_bytes // (2 * forced_stages * head_dim * 2)) // 16 * 16
         return (tile if tile >= FLASH_MIN_TILE_N else default), forced_stages
+    if flash_choice is not None and flash_choice.use_flash:
+        stages = int(flash_choice.num_stages) if flash_choice.num_stages in FLASH_STAGE_COUNTS else 2
+        max_for_stages = min(FLASH_MAX_TILE_N, lent_bytes // (2 * stages * head_dim * 2)) // 16 * 16
+        if max_for_stages >= FLASH_MIN_TILE_N:
+            wanted_tile = int(flash_choice.tile_n) if flash_choice.tile_n else max_for_stages
+            tile = min(max_for_stages, wanted_tile) // 16 * 16
+            if tile >= FLASH_MIN_TILE_N:
+                return tile, stages
     if default < FLASH_MIN_TILE_N or tree is None or workers < 1:
         return default, 2
 
@@ -329,20 +335,43 @@ class FlashDecodeBodyProvider(AttentionProviderBase):
             {load_id: prologue.operand for load_id, prologue in attention.prologues.items()}
         )
         kv_length = _attention_sequence_length(loads_by_id["attention:k"])
-        from ..attention_common import DECODE_STAGED_MIN_KEYS
-
-        min_kv = int(os.environ.get("MEGABAKE_FLASH_MIN_KV", str(DECODE_STAGED_MIN_KEYS)))
+        grouping = attention.grouping
+        min_kv = int(os.environ.get("MEGABAKE_FLASH_MIN_KV", str(FLASH_MIN_TILE_N)))
+        forced_flash = os.environ.get("MEGABAKE_FLASH_DECODE") == "1" or bool(
+            os.environ.get("MEGABAKE_FLASH_TILE_N")
+        )
+        chosen = None
         if (
             kv_length is not None
-            and kv_length < min_kv
-            and os.environ.get("MEGABAKE_FLASH_DECODE") != "1"
-            and not os.environ.get("MEGABAKE_FLASH_TILE_N")
+            and not forced_flash
+            and getattr(policy, "target_options", None) is not None
+            and hasattr(policy.target_options, "flash_choice_for")
         ):
-            return reject(
-                f"short context ({kv_length} < {min_kv}) uses attention_stateful_decode_rows"
+            chosen = policy.target_options.flash_choice_for(
+                grouping.batch,
+                grouping.query_heads,
+                grouping.kv_heads,
+                grouping.head_dim,
+                kv_length,
             )
+        if chosen is not None:
+            if not chosen.use_flash:
+                return reject("planner selected attention_stateful_decode_rows")
+            if kv_length is not None and kv_length < FLASH_MIN_TILE_N:
+                return reject(
+                    f"short context ({kv_length} < {FLASH_MIN_TILE_N}) uses attention_stateful_decode_rows"
+                )
+        elif not forced_flash:
+            effective_kv = (
+                min(kv_length, policy.kv_valid_length)
+                if kv_length is not None and policy.kv_valid_length is not None
+                else kv_length
+            )
+            if effective_kv is not None and effective_kv < min_kv:
+                return reject(
+                    f"short context ({effective_kv} < {min_kv}) uses attention_stateful_decode_rows"
+                )
         config = base.configurations[0]
-        grouping = attention.grouping
         scratch_bytes = flash_scratch_bytes(grouping.group_size, grouping.head_dim)
         return CandidateSet(
             (
@@ -397,6 +426,7 @@ class FlashDecodeBodyProvider(AttentionProviderBase):
         workers: int | None = None,
         publish_heads: bool = False,
         hoist_descriptors: bool = True,
+        flash_choice: Any = None,
     ) -> GeneratedAttentionBody:
         if workers is None:
             raise UnsupportedAttentionBody("the flash decode body runs in the table launch only")
@@ -406,6 +436,7 @@ class FlashDecodeBodyProvider(AttentionProviderBase):
             workers,
             publish_heads=publish_heads,
             hoist_descriptors=hoist_descriptors,
+            flash_choice=flash_choice,
         )
 
 
@@ -444,6 +475,7 @@ def emit_flash_decode_body(
     *,
     publish_heads: bool = False,
     hoist_descriptors: bool = True,
+    flash_choice: Any = None,
 ) -> GeneratedAttentionBody:
     attention = config.semantic.semantics
     grouping = attention.grouping
@@ -595,7 +627,9 @@ def emit_flash_decode_body(
         )
     from .flash_decode import split_decode_plan
 
-    split_info = split_decode_plan(batch, kv_heads, kv_length, workers, publish_heads=publish_heads)
+    split_info = split_decode_plan(
+        batch, kv_heads, kv_length, workers, publish_heads=publish_heads, flash_choice=flash_choice
+    )
     use_split = split_info["mode"] > 0
     zero_permit_uniform = split_info["mode"] == 1
     num_tasks = split_info["num_tasks"]
@@ -706,9 +740,7 @@ def emit_flash_decode_body(
         )
     part_o_bytes = (partial_slots * group * head_dim * 2 + 127) // 128 * 128 if use_split else 0
     part_lse_bytes = ((partial_slots + (items if dp_items > 0 else 0)) * group * 4 + 127) // 128 * 128 if use_split else 0
-    inline_desc_bytes = (
-        0 if hoist_descriptors else (128 + (256 if use_split else workers * 256))
-    )
+    inline_desc_bytes = 0 if hoist_descriptors else (128 + workers * 256)
     phase_floats = (128 + q_bytes + part_o_bytes + part_lse_bytes + inline_desc_bytes) // 4
     phase_counters = (num_merges if zero_permit_uniform else 2 * num_merges) if use_split else 0
     permit_release = ""
@@ -736,11 +768,11 @@ def emit_flash_decode_body(
             f"        tensor_bindings[{k_index}].iterator.toint(),\n"
             f"        tensor_bindings[{v_index}].iterator.toint(),\n"
             "        descriptors,\n"
-            f"        {'cutlass.Int32(0)' if use_split else 'block'},\n"
+            "        block,\n"
             "    )\n"
         )
         desc_arg = "descriptors"
-        shared_desc_arg = "True" if use_split else "False"
+        shared_desc_arg = "False"
     pub_arg = "publish_base" if publish_heads else "cutlass.Int32(0)"
     if use_split:
         permit_off_arg = "counter_base" if zero_permit_uniform else f"counter_base + cutlass.Int32({num_merges})"
@@ -766,6 +798,7 @@ def emit_flash_decode_body(
         {pub_arg},
         q_per_task={zero_permit_uniform!r},
         need_permit={not zero_permit_uniform!r},
+        shared_descriptors={shared_desc_arg},
     )"""
     else:
         phase_call = f"""    {symbol}.phase(

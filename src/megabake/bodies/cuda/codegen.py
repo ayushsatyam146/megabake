@@ -43,6 +43,8 @@ from .sm90.gemm import (
     is_paired,
     is_swap_ab,
     kernel_tile,
+    legal_quack_choices,
+    quack_interval_seconds,
     split_k,
     table_gemm_shared_bytes,
 )
@@ -690,6 +692,7 @@ def _emit_table_module(
     number of distinct bodies rather than by the number of layers.
     """
     target = plan.selection.target
+    target_options = getattr(plan.selection, "target_options", None)
     device_tree = plan.mapping.tree if plan.mapping is not None else None
     if device_tree is None and target is not None:
         from ...device import tree_for_target
@@ -727,22 +730,83 @@ def _emit_table_module(
             start = index + 1
             if len(members) < 2 or len({item.body.provider for item in members}) != 1:
                 continue
-            rows = _interval_row_columns(
-                [selected[item.region_id] for item in members],
-                plan.launch.grid_size,
-                target=target,
-            )
+            sib_choice = None
+            if target_options is not None and hasattr(target_options, "warp_row_choice_for"):
+                tot_cols = sum(selected[item.region_id].program.store.shape[1] for item in members)
+                k_val = _reduction_size(selected[members[0].region_id].program)
+                sib_choice = target_options.warp_row_choice_for(("sibling_group", tot_cols, k_val))
+            if sib_choice is not None and sib_choice.rows_per_warp > 0:
+                warps = members[0].body.participants.participating_threads // 32
+                rows = sib_choice.rows_per_warp * warps
+            else:
+                rows = _interval_row_columns(
+                    [selected[item.region_id] for item in members],
+                    plan.launch.grid_size,
+                    target=target,
+                )
             if rows is None:
                 continue
             for item in members:
                 current = selected[item.region_id]
-                if rows > current.body.tiles.cta_shape[1]:
+                if rows != current.body.tiles.cta_shape[1] and (
+                    sib_choice is not None or rows > current.body.tiles.cta_shape[1]
+                ):
                     selected[item.region_id] = replace(
                         current, body=_with_row_columns(current.body, rows, target=target)
                     )
+    # Apply explicit per-pair / single warp-row rows_per_warp choices from target_options.
+    if target_options is not None and getattr(target_options, "warp_row_choices", ()):
+        _wr_consumers = {
+            p.counted[0]: p for p in plan.phases if p.counted and len(p.counted) == 1
+        }
+        for p in plan.phases:
+            if not is_warp_row_body(p.body) or p.body.provider != "contraction" or p.recompute:
+                continue
+            sel = selected[p.region_id]
+            prog = sel.program
+            warps = sel.body.participants.participating_threads // 32
+            red = _reduction_size(prog)
+            cols = prog.store.shape[1]
+            wr_choice = None
+            want_r = 0
+            if p.counted and len(p.counted) == 1:
+                prod_sel = selected[p.counted[0]]
+                if prod_sel.program.family == "contraction":
+                    p_red = _reduction_size(prod_sel.program)
+                    wr_choice = target_options.warp_row_choice_for(
+                        ("counted_pair", prod_sel.program.store.shape[1], p_red, cols, red)
+                    )
+                    if wr_choice is not None and wr_choice.counted_mode != "partition":
+                        want_r = wr_choice.consumer_rows_per_warp
+                elif prod_sel.program.family == "attention":
+                    g = getattr(getattr(prod_sel.body.semantic, "semantics", None), "grouping", None)
+                    if g is not None:
+                        wr_choice = target_options.warp_row_choice_for(
+                            ("attn_consumer", g.batch * g.kv_heads, cols, red)
+                        )
+                        if wr_choice is not None and wr_choice.counted_mode != "free_cta":
+                            want_r = wr_choice.consumer_rows_per_warp
+            elif p.region_id in _wr_consumers:
+                cons_sel = selected[_wr_consumers[p.region_id].region_id]
+                c_red = _reduction_size(cons_sel.program)
+                wr_choice = target_options.warp_row_choice_for(
+                    ("counted_pair", cols, red, cons_sel.program.store.shape[1], c_red)
+                )
+                if wr_choice is not None:
+                    want_r = wr_choice.rows_per_warp
+            else:
+                wr_choice = target_options.warp_row_choice_for(
+                    ("single", cols, red, contraction_paired(prog))
+                )
+                if wr_choice is not None:
+                    want_r = wr_choice.rows_per_warp
+            if want_r > 0 and want_r * warps != sel.body.tiles.cta_shape[1]:
+                selected[p.region_id] = replace(
+                    sel, body=_with_row_columns(sel.body, want_r * warps, max_rows=want_r, target=target)
+                )
     # A multi-round warp-row producer and the warp-row consumer that counts on
     # it share their interval's CTAs (_partition_counted_intervals).
-    partitions = _partition_counted_intervals(plan, selected)
+    partitions = _partition_counted_intervals(plan, selected, target_options=target_options)
     tensor_arguments = tuple(
         TensorArgument(
             f"tensor_{index}",
@@ -903,7 +967,7 @@ def _emit_table_module(
 
     # Recomputed norms that their warp-row readers compute while staging
     # their activation (_warp_row_norm_folds): no phase of their own.
-    norm_folds, folded_norm_phases = _warp_row_norm_folds(plan, selected)
+    norm_folds, folded_norm_phases = _warp_row_norm_folds(plan, selected, target_options=target_options)
     # Horizontal sibling grouping for B=1 warp-row contractions (e.g. [Q, K, V])
     # sharing one activation (and optional folded RMSNorm) within one barrier interval.
     grouped_contraction_leaders: dict[int, list[ScheduledPhase]] = {}
@@ -951,6 +1015,16 @@ def _emit_table_module(
                 by_key.setdefault(g_key, []).append(cand)
             for grp in by_key.values():
                 if len(grp) >= 2:
+                    if (
+                        "MEGABAKE_GROUP_WARP_ROW" not in os.environ
+                        and target_options is not None
+                        and hasattr(target_options, "warp_row_choice_for")
+                    ):
+                        tot_cols = sum(selected[gp.region_id].program.store.shape[1] for gp in grp)
+                        k_val = _reduction_size(selected[grp[0].region_id].program)
+                        sib_choice = target_options.warp_row_choice_for(("sibling_group", tot_cols, k_val))
+                        if sib_choice is not None and not sib_choice.group_siblings:
+                            continue
                     leader = grp[0]
                     grouped_contraction_leaders[leader.index] = grp
                     for flw in grp[1:]:
@@ -1031,27 +1105,51 @@ def _emit_table_module(
             colvec_rank = _simple_scale_rank(program, fused_loads) if fused else None
             out_tiles = -(-columns // tile[0]) * -(-rows // tile[1]) if swap_ab else -(-rows // tile[0]) * -(-columns // tile[1])
             k_tiles = reduction // 64
+            tiles_n = -(-rows // tile[1]) if swap_ab else -(-columns // tile[1])
+            q_choice = (
+                target_options.quack_choice_for(out_tiles, k_tiles, paired, add_to_output, False)
+                if phase.body.provider == "quack_sm90"
+                and target_options is not None
+                and hasattr(target_options, "quack_choice_for")
+                else None
+            )
+            token_rows_tile = tile[1] if swap_ab else tile[0]
             stream_k_env = os.environ.get("MEGABAKE_QUACK_STREAM_K")
+            stream_k_legal_k = k_tiles >= 2
+            fb_stream_k_slices = 0
             if stream_k_env is not None:
                 want_stream_k = stream_k_env == "1"
-            elif device_tree is not None and 0 < out_tiles < plan.launch.grid_size:
-                # Residual-aliased (add_to_output) GEMMs cannot use serial split-K.
-                # Enable Stream-K automatically when active CTAs saturate <78% of
-                # full-grid HBM bandwidth (e.g. 32 or 64 tiles on a 132-SM H200)
-                # and each SM receives enough K tiles to amortize the merge.
-                bw_ratio = device_tree.read_bandwidth(out_tiles) / max(
-                    1.0, device_tree.read_bandwidth(plan.launch.grid_size)
+            elif q_choice is not None and not paired and add_to_output:
+                want_stream_k = q_choice.mode == "stream_k"
+            elif (
+                device_tree is not None
+                and device_tree.measured
+                and add_to_output
+                and not paired
+                and 0 < out_tiles < plan.launch.grid_size
+            ):
+                fb_choice = min(
+                    legal_quack_choices(
+                        out_tiles,
+                        k_tiles,
+                        plan.launch.grid_size,
+                        paired=False,
+                        residual_add=True,
+                    ),
+                    key=lambda c: quack_interval_seconds(
+                        c,
+                        out_tiles,
+                        k_tiles,
+                        token_rows_tile,
+                        device_tree,
+                        paired=False,
+                        residual_add=True,
+                    ),
                 )
-                want_stream_k = (
-                    bw_ratio < 0.78
-                    and (out_tiles * k_tiles) // plan.launch.grid_size >= 24
-                )
+                want_stream_k = fb_choice.mode == "stream_k"
+                fb_stream_k_slices = fb_choice.splits if want_stream_k else 0
             else:
-                want_stream_k = (
-                    0 < out_tiles < plan.launch.grid_size
-                    and out_tiles * 2 < plan.launch.grid_size
-                    and (out_tiles * k_tiles) // plan.launch.grid_size >= 24
-                )
+                want_stream_k = False
             stream_k = bool(
                 phase.body.provider == "quack_sm90"
                 and add_to_output
@@ -1059,11 +1157,29 @@ def _emit_table_module(
                 and not paired
                 and want_stream_k
                 and (0 < out_tiles < plan.launch.grid_size)
-                and (k_tiles >= 64)
+                and stream_k_legal_k
                 and (-(-(out_tiles * k_tiles) // plan.launch.grid_size) < k_tiles)
             )
-            stream_k_slices = (-(-plan.launch.grid_size // out_tiles) + 1) if stream_k else 0
+            stream_k_slices = (
+                (
+                    q_choice.splits
+                    if (
+                        q_choice is not None
+                        and q_choice.mode == "stream_k"
+                        and q_choice.splits > 1
+                        and stream_k_env is None
+                    )
+                    else (
+                        fb_stream_k_slices
+                        if (fb_stream_k_slices > 1 and stream_k_env is None)
+                        else -(-plan.launch.grid_size // out_tiles) + 1
+                    )
+                )
+                if stream_k
+                else 0
+            )
             hybrid_tail = None
+            ht_env = os.environ.get("MEGABAKE_QUACK_HYBRID_PAIRED")
             if (
                 phase.body.provider == "quack_sm90"
                 and paired
@@ -1072,23 +1188,64 @@ def _emit_table_module(
                 and not bias
                 and swap_ab
                 and colvec_rank is None
-                and os.environ.get("MEGABAKE_QUACK_HYBRID_PAIRED", "1") == "1"
+                and ht_env != "0"
             ):
-                tiles_n = -(-rows // tile[1])
                 tail_rem = out_tiles % plan.launch.grid_size
-                tail_underfilled = (
-                    tail_rem > 0
-                    and (
-                        (
-                            device_tree.read_bandwidth(tail_rem)
-                            < 0.85 * device_tree.read_bandwidth(plan.launch.grid_size)
+                if ht_env is None and q_choice is not None and q_choice.mode == "unsplit":
+                    hybrid_tail = None
+                elif ht_env is None and q_choice is not None and q_choice.mode == "hybrid_tail":
+                    t_splits = int(q_choice.splits)
+                    if (
+                        tiles_n == 1
+                        and out_tiles > plan.launch.grid_size
+                        and tail_rem > 0
+                        and 2 <= t_splits <= min(k_tiles, plan.launch.grid_size // tail_rem)
+                    ):
+                        hybrid_tail = (
+                            out_tiles // plan.launch.grid_size,
+                            plan.launch.grid_size,
+                            tail_rem,
+                            t_splits,
                         )
-                        if device_tree is not None
-                        else (tail_rem * 2 <= plan.launch.grid_size)
+                elif (
+                    ht_env is None
+                    and device_tree is not None
+                    and device_tree.measured
+                    and tiles_n == 1
+                    and out_tiles > plan.launch.grid_size
+                    and tail_rem > 0
+                ):
+                    ht_fb = min(
+                        legal_quack_choices(
+                            out_tiles,
+                            k_tiles,
+                            plan.launch.grid_size,
+                            paired=True,
+                            residual_add=False,
+                            tiles_n=tiles_n,
+                        ),
+                        key=lambda c: quack_interval_seconds(
+                            c,
+                            out_tiles,
+                            k_tiles,
+                            token_rows_tile,
+                            device_tree,
+                            paired=True,
+                            residual_add=False,
+                        ),
                     )
-                )
-                if tiles_n == 1 and out_tiles > plan.launch.grid_size and tail_underfilled:
-                    t_splits = min(4, k_tiles // 4, plan.launch.grid_size // tail_rem)
+                    if (
+                        ht_fb.mode == "hybrid_tail"
+                        and 2 <= ht_fb.splits <= min(k_tiles, plan.launch.grid_size // tail_rem)
+                    ):
+                        hybrid_tail = (
+                            out_tiles // plan.launch.grid_size,
+                            plan.launch.grid_size,
+                            tail_rem,
+                            int(ht_fb.splits),
+                        )
+                elif ht_env == "1" and tiles_n == 1 and out_tiles > plan.launch.grid_size and tail_rem > 0:
+                    t_splits = min(k_tiles // 2, plan.launch.grid_size // tail_rem)
                     if t_splits >= 2:
                         hybrid_tail = (
                             out_tiles // plan.launch.grid_size,
@@ -1421,22 +1578,36 @@ def _emit_table_module(
             and gemv_interval_rows_enabled()
             and selected[phase.counted[0]].program.family == "attention"
         ):
+            attn_sel = selected[phase.counted[0]]
             producer_tiles = phase_tiles[phase_of_region[phase.counted[0]].index]
             free = plan.launch.grid_size - producer_tiles
-            if free * 2 >= plan.launch.grid_size:
-                free_attention_workers = free
+            ac_choice = None
+            if target_options is not None and hasattr(target_options, "warp_row_choice_for"):
+                g = getattr(getattr(attn_sel.body.semantic, "semantics", None), "grouping", None)
+                if g is not None:
+                    ac_choice = target_options.warp_row_choice_for(
+                        ("attn_consumer", g.batch * g.kv_heads, selection.program.store.shape[1], _reduction_size(selection.program))
+                    )
+            want_free = (
+                ac_choice.counted_mode == "free_cta"
+                if ac_choice is not None
+                else (free * 2 >= plan.launch.grid_size)
+            )
+            if want_free and free > 0:
                 max_rows = warp_row_free_cta_max_rows(target)
                 rows = _interval_row_columns(
                     [selection], free, max_rows=max_rows, target=target
                 )
-                if rows is not None and rows > selection.body.tiles.cta_shape[1]:
-                    selection = replace(
-                        selection,
-                        body=_with_row_columns(
-                            selection.body, rows, max_rows=max_rows, target=target
-                        ),
-                    )
-                    selected[phase.region_id] = selection
+                if rows is not None:
+                    free_attention_workers = free
+                    if rows > selection.body.tiles.cta_shape[1]:
+                        selection = replace(
+                            selection,
+                            body=_with_row_columns(
+                                selection.body, rows, max_rows=max_rows, target=target
+                            ),
+                        )
+                        selected[phase.region_id] = selection
         if phase.index in wait_blocks and is_warp_row_body(phase.body) and phase.body.provider == "contraction":
             # A counted warp-row consumer streams a deeper ring while its
             # producer runs (contraction.WARP_ROW_COUNTED_BYTES).
@@ -1482,6 +1653,23 @@ def _emit_table_module(
             counting["target"] = target
         if selection.body.provider == "flash_decode":
             counting["hoist_descriptors"] = has_gemm
+            if target_options is not None and hasattr(target_options, "flash_choice_for"):
+                att = selection.body.semantic.semantics
+                g = att.grouping
+                k_len = next(
+                    (
+                        ld.source_shape[2]
+                        for ld in selection.program.loads
+                        if ld.id == "attention:k" and ld.source_shape and len(ld.source_shape) >= 3
+                    ),
+                    None,
+                )
+                if k_len is not None:
+                    f_choice = target_options.flash_choice_for(
+                        g.batch, g.query_heads, g.kv_heads, g.head_dim, k_len
+                    )
+                    if f_choice is not None:
+                        counting["flash_choice"] = f_choice
         generated = _generate_device_body(
             selection,
             workers=(
@@ -2023,8 +2211,14 @@ def _emit_table_module(
     num_turnstiles = 0
     ts_arrived_slot = 0
     ts_epoch_slot = 0
+    _turnstile_env = os.environ.get("MEGABAKE_NORM_TURNSTILE")
+    _turnstile_on = (
+        (_turnstile_env == "1")
+        if _turnstile_env is not None
+        else (getattr(target_options, "norm_turnstile", True) if target_options is not None else True)
+    )
     if (
-        os.environ.get("MEGABAKE_NORM_TURNSTILE", "1") == "1"
+        _turnstile_on
         and gemm_impl is not None
         and gemm_impl.PROVIDER_NAME == "quack_sm90"
         and not CTA_TIMER
@@ -2510,10 +2704,13 @@ def _emit_table_module(
     ts_signal_column = flash_desc_column + 1
     ts_wait_column = ts_signal_column + 1
     stride_columns: dict[int, int] = {}
-    if os.environ.get(
-        "MEGABAKE_STRIDED_PHASES",
-        "1" if quack_gemm_enabled("decode") else "0",
-    ) == "1":
+    _stride_env = os.environ.get("MEGABAKE_STRIDED_PHASES")
+    _stride_default = (
+        (_stride_env == "1")
+        if _stride_env is not None
+        else quack_gemm_enabled("decode")
+    )
+    if _stride_default or (target_options is not None and getattr(target_options, "quack_choices", ())):
         workers = plan.launch.grid_size
         group: list[Any] = []
 
@@ -2530,7 +2727,22 @@ def _emit_table_module(
                 and units > 0
                 and units * 2 < workers
             ):
-                stride_columns[phase.index] = workers // units
+                want_stride = _stride_default
+                if _stride_env is None and target_options is not None and hasattr(target_options, "quack_choice_for"):
+                    g_row = gemm_rows[gemm_of_phase[phase.index]]
+                    g_spec = gemm_variant_specs[g_row[0]]
+                    if not g_spec.get("segment_tiles"):
+                        m_v, n_v, k_v = g_spec["mnk"]
+                        t_m, t_n = gemm_kernel_tiles[g_row[0]]
+                        out_t = -(-m_v // t_m) * -(-n_v // t_n)
+                        k_t = k_v // 64
+                        qc = target_options.quack_choice_for(
+                            out_t, k_t, bool(g_spec["paired"]), bool(g_spec["add_to_output"]), False
+                        )
+                        if qc is not None:
+                            want_stride = bool(qc.strided_ctas)
+                if want_stride:
+                    stride_columns[phase.index] = workers // units
 
         for phase in plan.phases:
             group.append(phase)
@@ -2849,8 +3061,23 @@ def _emit_table_module(
         flash_tree = getattr(getattr(plan, "mapping", None), "tree", None)
         flash_lines = ["from megabake.bodies.cuda.sm90.flash_decode import FlashDecodeSm90"]
         for symbol, spec in flash_specs.items():
+            f_choice = (
+                target_options.flash_choice_for(
+                    spec["batch"],
+                    spec["query_heads"],
+                    spec["kv_heads"],
+                    spec["head_dim"],
+                    spec["capacity"],
+                )
+                if target_options is not None and hasattr(target_options, "flash_choice_for")
+                else None
+            )
             tile_n, num_stages = flash_decode_knobs(
-                attention_staging_bytes, spec, plan.launch.grid_size, flash_tree
+                attention_staging_bytes,
+                spec,
+                plan.launch.grid_size,
+                flash_tree,
+                flash_choice=f_choice,
             )
             if tile_n < 64:
                 raise UnsupportedCodegen(
@@ -3737,7 +3964,7 @@ def _l2_prefetch_source(column: int, tensor_count: int, slot_width: int, threads
 
 
 def _warp_row_norm_folds(
-    plan: KernelPlan, selected: Mapping[str, SelectedBody]
+    plan: KernelPlan, selected: Mapping[str, SelectedBody], *, target_options: Any = None
 ) -> tuple[dict[int, str], set[int]]:
     """(reader phase index -> norm region, the norm's phase indices) for
     recomputed row norms whose every reader is a warp-row contraction taking
@@ -3751,7 +3978,10 @@ def _warp_row_norm_folds(
     graph output."""
     from .contraction import fusable_norm, norm_staging_enabled
 
-    if not norm_staging_enabled():
+    override = None
+    if target_options is not None and getattr(target_options, "warp_row_choices", ()):
+        override = any(choice.norm_staging for _, choice in target_options.warp_row_choices)
+    if not norm_staging_enabled(override=override):
         return {}, set()
     outputs = set(plan.graph.outputs) if plan.graph is not None else set()
     copies: dict[str, list[ScheduledPhase]] = {}
@@ -3792,6 +4022,37 @@ def _warp_row_norm_folds(
             for phase in readers
         ):
             continue
+        if (
+            "MEGABAKE_NORM_STAGING" not in os.environ
+            and target_options is not None
+            and hasattr(target_options, "warp_row_choice_for")
+        ):
+            if len(readers) >= 2:
+                tot_cols = sum(selected[r.region_id].program.store.shape[1] for r in readers)
+                k_val = _reduction_size(selected[readers[0].region_id].program)
+                wc = target_options.warp_row_choice_for(("sibling_group", tot_cols, k_val))
+            else:
+                r0 = selected[readers[0].region_id].program
+                wc = None
+                for cand_p in plan.phases:
+                    if cand_p.counted == (readers[0].region_id,) and is_warp_row_body(cand_p.body):
+                        cs = selected[cand_p.region_id].program
+                        wc = target_options.warp_row_choice_for(
+                            (
+                                "counted_pair",
+                                r0.store.shape[1],
+                                _reduction_size(r0),
+                                cs.store.shape[1],
+                                _reduction_size(cs),
+                            )
+                        )
+                        break
+                if wc is None:
+                    wc = target_options.warp_row_choice_for(
+                        ("single", r0.store.shape[1], _reduction_size(r0), contraction_paired(r0))
+                    )
+            if wc is not None and not wc.norm_staging:
+                continue
         folds.update((phase.index, region) for phase in readers)
         skipped.update(phase.index for phase in norm_phases)
     return folds, skipped
@@ -3804,7 +4065,7 @@ def counted_partition_enabled() -> bool:
 
 
 def _partition_counted_intervals(
-    plan: KernelPlan, selected: dict[str, SelectedBody]
+    plan: KernelPlan, selected: dict[str, SelectedBody], *, target_options: Any = None
 ) -> dict[int, tuple[int, int]]:
     """Phase index -> (worker cap, first CTA within its interval's rotation).
 
@@ -3820,7 +4081,15 @@ def _partition_counted_intervals(
     consumer's resized body."""
     from .contraction import WARP_ROW_PARTITION_MAX_ROWS, warp_row_with_columns
 
-    if not counted_partition_enabled():
+    env_part = os.environ.get("MEGABAKE_COUNTED_PARTITION")
+    if env_part == "0":
+        return {}
+    has_opt_part = (
+        env_part is None
+        and target_options is not None
+        and any(c.counted_mode == "partition" for _, c in getattr(target_options, "warp_row_choices", ()))
+    )
+    if env_part != "1" and not has_opt_part:
         return {}
     workers = plan.launch.grid_size
     partitions: dict[int, tuple[int, int]] = {}
@@ -3850,8 +4119,21 @@ def _partition_counted_intervals(
             reduction = selection.body.tiles.reduction_tile[0]
             return ways * selection.program.store.shape[1] * reduction * 2
 
-        share = weight_bytes(used) / (weight_bytes(made) + weight_bytes(used))
-        consumer_ctas = min(workers - 8, max(8, round(workers * share)))
+        pair_choice = None
+        if env_part is None and target_options is not None and hasattr(target_options, "warp_row_choice_for"):
+            p_red = _reduction_size(made.program)
+            c_red = _reduction_size(used.program)
+            pair_choice = target_options.warp_row_choice_for(
+                ("counted_pair", made.program.store.shape[1], p_red, used.program.store.shape[1], c_red)
+            )
+            if pair_choice is not None and pair_choice.counted_mode != "partition":
+                continue
+
+        if pair_choice is not None and pair_choice.consumer_ctas > 0:
+            consumer_ctas = min(workers - 1, max(1, int(pair_choice.consumer_ctas)))
+        else:
+            share = weight_bytes(used) / (weight_bytes(made) + weight_bytes(used))
+            consumer_ctas = min(workers - 8, max(8, round(workers * share)))
         columns = used.program.store.shape[1]
         warps = used.body.participants.participating_threads // 32
         per_warp = -(-columns // (consumer_ctas * warps))

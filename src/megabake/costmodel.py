@@ -436,6 +436,7 @@ def plan_intervals(
             staged=staged,
             ring_pages=ring_pages,
             every_worker=phase.recompute,
+            target_options=plan.selection.target_options,
         )
         work.append(describe_work(selected.program, phase.body, context))
         indices.append(phase.index)

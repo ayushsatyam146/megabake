@@ -131,6 +131,60 @@ def join(
     return min(partial, key=lambda state: state.time_s)
 
 
+def top_k_joins(
+    classes: Sequence[ShapeClass],
+    capacity: Mapping[str, float] | None = None,
+    *,
+    k: int = 3,
+    margin: float = 0.0,
+) -> tuple[Joined, ...]:
+    """Up to ``k`` Pareto-optimal complete joins across ``classes``, sorted by
+    total time ascending. Keeps trade-offs between latency and shared leaf
+    reservations (e.g. registers vs SMEM) when empirically measured candidates
+    are joined with ``margin=0.0``."""
+    if k < 1:
+        raise ValueError("k must be positive")
+    capacity = capacity or {}
+    partial: list[Joined] = [Joined(0.0, {}, {})]
+    for shape in classes:
+        if not shape.candidates:
+            continue
+        options = pareto(_with_margin(shape, margin) if margin > 0 else shape.candidates)
+        grown: list[Joined] = []
+        for state in partial:
+            for candidate in options:
+                reservations = {
+                    key: max(state.reservations.get(key, 0.0), candidate.reservations.get(key, 0.0))
+                    for key in set(state.reservations) | set(candidate.reservations)
+                }
+                if any(reservations.get(key, 0.0) > limit for key, limit in capacity.items()):
+                    continue
+                grown.append(
+                    Joined(
+                        state.time_s + shape.count * candidate.time_s,
+                        reservations,
+                        {**state.choices, shape.key: candidate.choice},
+                    )
+                )
+        partial = [
+            state
+            for index, state in enumerate(grown)
+            if not any(
+                _dominates(other.time_s, other.reservations, state.time_s, state.reservations)
+                and (
+                    other_index < index
+                    or other.time_s < state.time_s
+                    or dict(other.reservations) != dict(state.reservations)
+                )
+                for other_index, other in enumerate(grown)
+                if other_index != index
+            )
+        ]
+        if not partial:
+            return ()
+    return tuple(sorted(partial, key=lambda state: state.time_s)[:k])
+
+
 def best_of(alternatives: Mapping[Hashable, Joined | None], margin: float = MARGIN) -> Hashable:
     """Among launch-wide alternatives (the first is the default), the one
     whose joined kernel is fastest by more than ``margin``."""

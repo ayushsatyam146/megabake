@@ -485,10 +485,56 @@ def _post_code(program: TensorProgram, coordinates: tuple[str, ...] = ("o0", "o1
     return _cast_expression(value, program.store.dtype).code
 
 
-def norm_staging_enabled() -> bool:
-    """Opt-in (MEGABAKE_NORM_STAGING=1): fold a recomputed norm into the
-    warp-row contractions that read it."""
-    return os.environ.get("MEGABAKE_NORM_STAGING", "0") == "1"
+def warp_row_max_legal_rows(
+    ways: int, reduction: int, max_smem: int, threads: int = WARP_ROW_THREADS
+) -> int:
+    """Largest rows/warp whose minimum-stage (2-stage) ring + staged activation
+    fits ``max_smem`` (no arbitrary R<=3 / paired R<=2 cap)."""
+    best = 1
+    for rows in range(1, 33):
+        # Compute directly against max_smem using 2-vec or 1-vec fallback.
+        for vec in (WARP_ROW_VECTORS, 1):
+            if _body_bytes(threads, WARP_ROW_MIN_STAGES, rows, ways, vec, reduction) <= max_smem:
+                best = rows
+                break
+        else:
+            break
+    return best
+
+
+def warp_row_wave_candidates(
+    columns: int,
+    ways: int,
+    reduction: int,
+    active_workers: int,
+    max_smem: int,
+    *,
+    threads: int = WARP_ROW_THREADS,
+) -> tuple[int, ...]:
+    """Legal wave-transition rows/warp points (every ``R`` that strictly lowers
+    ``ceil(columns / (8 * R * active_workers))`` plus R=1..2 baselines)."""
+    warps = threads // 32
+    max_r = warp_row_max_legal_rows(ways, reduction, max_smem, threads=threads)
+    best_by_waves: dict[int, int] = {}
+    for r in range(1, max_r + 1):
+        tiles = -(-columns // (warps * r))
+        waves = -(-tiles // max(1, active_workers))
+        best_by_waves.setdefault(waves, r)
+    # Keep smallest R achieving each distinct wave count (maximizes pipeline stages per CTA).
+    points = sorted(set(best_by_waves.values()))
+    return tuple(points) or (1,)
+
+
+def norm_staging_enabled(override: bool | None = None) -> bool:
+    """Whether to fold a recomputed RMSNorm into warp-row activation staging.
+
+    Explicit ``MEGABAKE_NORM_STAGING`` env overrides; otherwise uses the
+    declarative planner/autotuner ``override`` when supplied.
+    """
+    explicit = os.environ.get("MEGABAKE_NORM_STAGING")
+    if explicit is not None:
+        return explicit == "1"
+    return bool(override) if override is not None else False
 
 
 def fusable_norm(norm: TensorProgram, program: TensorProgram) -> str | None:

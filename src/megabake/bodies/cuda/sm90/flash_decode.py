@@ -73,14 +73,14 @@ def split_decode_plan(
     workers: int,
     *,
     publish_heads: bool = False,
+    flash_choice: Any = None,
 ) -> dict[str, int]:
-    """Closed-form dynamic-keys Split-KV / Hybrid DP+Tail-Split-KV plan.
+    """Resolve Split-KV / Hybrid DP+Tail-Split-KV geometry.
 
-    mode=0: unsplit (1 task per (batch, kv_head) item)
-    mode=1: uniform Split-KV when items < workers (e.g. B=1, ctx=1024 -> S=3 when
-            co-scheduled with counted o_proj on the remaining 60% of CTAs, else S=7)
-    mode=2: Hybrid DP + Tail-Split-KV when items > workers and items % workers != 0
-            (e.g. B=32, ctx=1024 -> 240 DP + 16 tail split into 60 tasks = 5.00 waves)
+    Explicit env knobs (``MEGABAKE_FLASH_SPLIT_KV``, ``MEGABAKE_FLASH_TILE_N``)
+    take precedence; next is a declarative ``FlashDecodeChoice`` chosen by the
+    compiler planner/autotuner; otherwise falls back to the unsplit/uniform
+    baseline.
     """
     import os
     from ..attention_common import DECODE_STAGED_MIN_KEYS
@@ -101,11 +101,58 @@ def split_decode_plan(
     split_env = os.environ.get("MEGABAKE_FLASH_SPLIT_KV")
     if split_env == "0" or os.environ.get("MEGABAKE_FLASH_TILE_N"):
         return unsplit
+    if flash_choice is not None and split_env is None:
+        mode = int(flash_choice.split_mode)
+        if mode == 0:
+            return unsplit
+        if mode == 1:
+            s_u = max(2, int(flash_choice.q_lo))
+            if items * s_u <= workers:
+                return {
+                    "mode": 1,
+                    "items": items,
+                    "num_tasks": items * s_u,
+                    "dp_items": 0,
+                    "num_merges": items,
+                    "partial_slots": items * s_u,
+                    "q_lo": s_u,
+                    "q_hi": s_u,
+                    "c_lo": items,
+                    "c_hi": 0,
+                }
+            return unsplit
+        if mode == 2 and items > workers and items % workers != 0:
+            dp_items = (items // workers) * workers
+            tail_items = items - dp_items
+            q_lo = int(flash_choice.q_lo)
+            q_hi = int(flash_choice.q_hi)
+            c_lo = int(flash_choice.c_lo)
+            c_hi = int(flash_choice.c_hi)
+            tail_tasks = c_lo * q_lo + c_hi * q_hi
+            if (
+                c_lo >= 0
+                and c_hi >= 0
+                and c_lo + c_hi == tail_items
+                and q_lo >= 2
+                and q_hi >= q_lo
+                and tail_tasks <= workers
+            ):
+                return {
+                    "mode": 2,
+                    "items": items,
+                    "num_tasks": dp_items + tail_tasks,
+                    "dp_items": dp_items,
+                    "num_merges": tail_items,
+                    "partial_slots": tail_tasks,
+                    "q_lo": q_lo,
+                    "q_hi": q_hi,
+                    "c_lo": c_lo,
+                    "c_hi": c_hi,
+                }
+            return unsplit
     if items < 1 or workers < 2:
         return unsplit
     if items < workers and capacity >= DECODE_STAGED_MIN_KEYS:
-        # Keep enough 64-key blocks per split so TMA pipeline fill and LSE
-        # combine amortize over key work, bounded by available CTAs per item.
         min_blocks_per_split = 3 if publish_heads else 2
         max_by_keys = max(1, capacity // (64 * min_blocks_per_split))
         s_uniform = min(workers // items, max_by_keys)
@@ -125,9 +172,6 @@ def split_decode_plan(
     if items > workers and items % workers != 0 and capacity >= 2 * DECODE_STAGED_MIN_KEYS:
         dp_items = (items // workers) * workers
         tail_items = items - dp_items
-        # Enable DP + Tail Split-KV automatically when the final partial wave
-        # severely underfills the grid (<25% of SMs, e.g. small tail waves on
-        # wide 132-SM GPUs) or when explicitly requested via MEGABAKE_FLASH_SPLIT_KV=1.
         if split_env == "1" or (split_env is None and tail_items * 4 < workers):
             max_by_keys = max(1, capacity // (64 * 2))
             q_lo = min(max_by_keys, max(2, workers // tail_items))
@@ -153,6 +197,204 @@ def split_decode_plan(
                     "c_hi": c_hi,
                 }
     return unsplit
+
+
+def enumerate_flash_decode_choices(
+    batch: int,
+    kv_heads: int,
+    head_dim: int,
+    capacity: int,
+    lent_bytes: int,
+    workers: int,
+    *,
+    valid_keys: int | None = None,
+    allow_non_flash: bool = True,
+) -> tuple[Any, ...]:
+    """Enumerate all legal ``FlashDecodeChoice`` realizations purely from
+    hardware SMEM capacity, block counts, and grid width—no magic cutoffs."""
+    from math import ceil
+
+    from .flash_attention import FLASH_MAX_TILE_N, FLASH_MIN_TILE_N, FLASH_STAGE_COUNTS
+    from .gemm import FlashDecodeChoice
+
+    keys = max(1, int(valid_keys if valid_keys is not None else capacity))
+    items = batch * kv_heads
+    choices: list[FlashDecodeChoice] = []
+    seen: set[FlashDecodeChoice] = set()
+
+    def add(choice: FlashDecodeChoice) -> None:
+        if choice not in seen:
+            seen.add(choice)
+            choices.append(choice)
+
+    def widest(stages: int) -> int:
+        tile = min(FLASH_MAX_TILE_N, lent_bytes // (2 * stages * head_dim * 2)) // 16 * 16
+        return tile if tile >= FLASH_MIN_TILE_N else 0
+
+    if allow_non_flash and keys <= FLASH_MIN_TILE_N:
+        add(FlashDecodeChoice(use_flash=False))
+
+    w2 = widest(2)
+    if w2 < FLASH_MIN_TILE_N:
+        return tuple(choices) or (FlashDecodeChoice(use_flash=False),)
+
+    # Unsplit DP (mode 0): widest legal tile for each stage depth, plus 64/128 options.
+    for stages in FLASH_STAGE_COUNTS:
+        wt = widest(stages)
+        if wt >= FLASH_MIN_TILE_N:
+            add(FlashDecodeChoice(True, wt, stages, 0, 1, 1, 0, 0))
+    if w2 >= 128:
+        add(FlashDecodeChoice(True, 128, 2, 0, 1, 1, 0, 0))
+    if w2 >= 64:
+        add(FlashDecodeChoice(True, 64, 2, 0, 1, 1, 0, 0))
+
+    if items < workers and items >= 1:
+        for tile_n in (128, 64):
+            if tile_n > w2:
+                continue
+            max_blocks = max(1, ceil(keys / tile_n))
+            max_s = min(workers // items, max_blocks)
+            for s in range(2, max_s + 1):
+                add(FlashDecodeChoice(True, tile_n, 2, 1, s, s, items, 0))
+    elif items > workers and items % workers != 0 and keys >= 128:
+        dp_items = (items // workers) * workers
+        tail_items = items - dp_items
+        q_base = workers // tail_items
+        if q_base >= 2:
+            for tile_n in (128, 96, 64):
+                if tile_n > w2:
+                    continue
+                n_blocks = max(1, ceil(keys / tile_n))
+                max_split = n_blocks // 2
+                if max_split < 2:
+                    continue
+                # Uniform tail split: every tail item gets q_u splits.
+                q_u = min(max_split, q_base)
+                if q_u >= 2 and tail_items * q_u <= workers:
+                    add(FlashDecodeChoice(True, tile_n, 2, 2, q_u, q_u, tail_items, 0))
+                # Maximal grid-filling tail split: q_lo / q_hi to pack workers.
+                q_lo = min(max_split, q_base)
+                q_hi = min(max_split, q_base + 1)
+                if q_hi > q_lo:
+                    c_hi = min(tail_items, (workers - tail_items * q_lo) // (q_hi - q_lo))
+                    c_lo = tail_items - c_hi
+                    if c_hi > 0 and c_lo * q_lo + c_hi * q_hi <= workers:
+                        add(FlashDecodeChoice(True, tile_n, 2, 2, q_lo, q_hi, c_lo, c_hi))
+    return tuple(choices)
+
+
+def flash_decode_interval_seconds(
+    choice: Any,
+    batch: int,
+    query_heads: int,
+    kv_heads: int,
+    head_dim: int,
+    valid_keys: int,
+    tree: Any,
+    *,
+    co_consumer_bytes: float = 0.0,
+    co_consumer_free_fits: bool = False,
+) -> float:
+    """Analytical DeviceTree time estimate for a ``FlashDecodeChoice``."""
+    from math import ceil
+
+    workers = tree.workers
+    items = batch * kv_heads
+    kv_bytes_per_key = head_dim * 2 * 2
+    attn_rates = tree.body("attention_decode")
+    fixed_s = attn_rates.get("item_fixed_s", 1.2e-6)
+    exchange_s = attn_rates.get("exchange_s", 2.2e-6)
+    latency_s = tree.mechanism().latency_s
+    group = max(1, query_heads // kv_heads)
+
+    if not choice.use_flash:
+        from ....costmodel import attention_item_seconds
+
+        active = max(1, min(workers, items))
+        waves = ceil(items / workers)
+        item_s = attention_item_seconds(
+            tree, keys=valid_keys, chunks=1, heads=group, head_dim=head_dim
+        )
+        t_attn = waves * item_s + attn_rates.get("pass_s", 0.0)
+        if co_consumer_bytes > 0:
+            free = max(1, workers - items)
+            t_cons = co_consumer_bytes / tree.read_bandwidth(free if co_consumer_free_fits else workers)
+            return max(t_attn, t_cons) if co_consumer_free_fits else t_attn + t_cons
+        return t_attn
+
+    tile_n = max(64, choice.tile_n or 128)
+    stage_s = max(0, choice.num_stages - 2) * tree.body("flash_decode").get("stage_s", 0.0)
+    iter_s = 0.25 * latency_s
+    if choice.split_mode == 0:
+        waves = ceil(items / workers)
+        full_waves = items // workers
+        rem = items % workers
+        kv_bytes = valid_keys * kv_bytes_per_key
+        iters = ceil(valid_keys / tile_n) * iter_s
+        t_full = full_waves * (
+            kv_bytes / tree.read_share(workers) + latency_s + fixed_s + stage_s + iters
+        )
+        t_rem = (
+            (kv_bytes / tree.read_share(rem) + latency_s + fixed_s + stage_s + iters)
+            if rem > 0
+            else 0.0
+        )
+        t_attn = t_full + t_rem
+    elif choice.split_mode == 1:
+        s_u = max(1, choice.q_lo)
+        active = min(workers, items * s_u)
+        split_keys = ceil(valid_keys / s_u)
+        kv_bytes = split_keys * kv_bytes_per_key
+        iters = ceil(split_keys / tile_n) * iter_s
+        t_attn = (
+            kv_bytes / tree.read_share(active)
+            + latency_s
+            + fixed_s
+            + stage_s
+            + iters
+            + (tree.sync.counter_round_trip_s if s_u > 1 else 0.0)
+        )
+    else:
+        dp_items = (items // workers) * workers
+        dp_waves = dp_items // workers
+        tail_tasks = choice.c_lo * choice.q_lo + choice.c_hi * choice.q_hi
+        full_kv = valid_keys * kv_bytes_per_key
+        dp_iters = ceil(valid_keys / tile_n) * iter_s
+        t_dp = dp_waves * (
+            full_kv / tree.read_share(workers) + latency_s + fixed_s + stage_s + dp_iters
+        )
+        n_blocks = max(1, ceil(valid_keys / tile_n))
+        slow_blocks = ceil(n_blocks / max(1, choice.q_lo))
+        tail_keys = min(valid_keys, slow_blocks * tile_n)
+        t_tail = (
+            (tail_keys * kv_bytes_per_key) / tree.read_share(max(1, tail_tasks))
+            + latency_s
+            + fixed_s
+            + stage_s
+            + slow_blocks * iter_s
+            + tree.sync.counter_round_trip_s
+        )
+        t_attn = t_dp + t_tail
+
+    if co_consumer_bytes > 0:
+        if co_consumer_free_fits and choice.split_mode == 1 and items * choice.q_lo < workers:
+            active = items * choice.q_lo
+            free = workers - active
+            share_bw = tree.read_share(workers)
+            split_keys = ceil(valid_keys / max(1, choice.q_lo))
+            iters = ceil(split_keys / tile_n) * iter_s
+            t_attn_c = (
+                (items * valid_keys * kv_bytes_per_key) / max(1.0, active * share_bw)
+                + latency_s
+                + fixed_s
+                + stage_s
+                + iters
+                + (tree.sync.counter_round_trip_s if choice.q_lo > 1 else 0.0)
+            )
+            t_cons_c = co_consumer_bytes / max(1.0, free * share_bw) + tree.sync.counter_round_trip_s
+            return max(t_attn_c, t_cons_c)
+        return t_attn + co_consumer_bytes / tree.read_bandwidth(workers)
+    return t_attn
 
 
 @cute.jit
@@ -823,6 +1065,7 @@ class FlashDecodeSm90(FlashAttentionForwardSm90):
         publish_base: Int32 = Int32(0),
         q_per_task: cutlass.Constexpr = False,
         need_permit: cutlass.Constexpr = True,
+        shared_descriptors: cutlass.Constexpr = True,
     ):
         """Prologue-hoisted dynamic-keys Split-KV / Hybrid DP+Tail-Split-KV
         phase using closed-form task decoding and self-cleaning atomic last-
@@ -843,7 +1086,12 @@ class FlashDecodeSm90(FlashAttentionForwardSm90):
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         tidx, _, _ = cute.arch.thread_idx()
 
-        desc_ptrs = cute.make_ptr(Int64, descriptors, cute.AddressSpace.gmem, assumed_align=128)
+        own = (
+            (descriptors + 127) // 128 * 128
+            if const_expr(shared_descriptors)
+            else self._own_descriptors(descriptors, first)
+        )
+        desc_ptrs = cute.make_ptr(Int64, own, cute.AddressSpace.gmem, assumed_align=128)
         desc_K = _TENSORMAPS.get_tensormap_ptr(desc_ptrs, cute.AddressSpace.generic)
         desc_V = _TENSORMAPS.get_tensormap_ptr(desc_ptrs + 16, cute.AddressSpace.generic)
 

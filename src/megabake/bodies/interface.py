@@ -74,6 +74,12 @@ class SelectionPolicy:
     # and the planner decide with. None plans as before the tree existed.
     device: Any = None
     event_schedule: bool = False
+    # Active decode KV valid length (power-of-two bucket when inferred from
+    # live inputs); None falls back to each cache's static capacity.
+    kv_valid_length: int | None = None
+    # Pre-ranked target_options from the generation's autotuner; search_plans
+    # compiles and times them in order after ``target_options``.
+    autotuned_variants: tuple[Any, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -271,6 +277,9 @@ class WorkContext:
     ring_pages: int = 0
     # The phase runs on every worker (a folded recompute phase).
     every_worker: bool = False
+    # Launch-wide options (``SelectionPolicy.target_options``) for option-aware
+    # work descriptions (Stream-K, hybrid tail, Split-KV, warp-row choices).
+    target_options: Any = None
 
 
 @dataclass(frozen=True)
@@ -381,6 +390,10 @@ class Generation:
     # Alternatives to a graph's launch options a timed search also tries:
     # (options, graph, workers) -> options; empty when there are none.
     option_variants: Callable[[Any, ComputeGraph, int], tuple[Any, ...]] | None = None
+    # Optional compile-time shape-class explorer returning ranked
+    # target_options tuples for measured plan search:
+    # (graph, target, policy, example_inputs) -> tuple[options, ...].
+    autotune_options: Callable[..., tuple[Any, ...]] | None = None
     # Whether the generation's GEMMs absorb an RMSNorm's row scale into
     # their epilogue cheaply (prepare.absorb_rms_norms).
     norm_absorption: Callable[[], bool] | None = None

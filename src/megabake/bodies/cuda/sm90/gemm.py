@@ -627,7 +627,32 @@ class QuackGemmBodyProvider:
         automatic_split = os.environ.get("MEGABAKE_QUACK_SPLIT_K", "1") == "1" or os.environ.get(
             "MEGABAKE_SPLIT_K_FORCE"
         )
-        if paired or residual or not automatic_split:
+        # Declarative override from HopperLaunchOptions.quack_choices (when
+        # explicit force/disable env knobs are unset and sibling grouping has
+        # not pinned this projection to splits=1).
+        if not os.environ.get("MEGABAKE_SPLIT_K_FORCE") and os.environ.get("MEGABAKE_QUACK_SPLIT_K") != "0":
+            options = launch_options_of(policy)
+            columns = program.store.shape[1]
+            reduction = next(
+                domain.size
+                for domain in program.iteration_domains
+                if domain.axis in program.reduction_axes
+            )
+            if (
+                columns % 64 == 0
+                and reduction % 64 == 0
+                and dict(options.program_splits).get(program.store.value_id) != 1
+            ):
+                q_choice = options.quack_choice_for(
+                    columns // 64, reduction // 64, paired, residual, False
+                )
+                if q_choice is not None and not paired:
+                    suffix = re.sub(r"_k\d+(?=_|$)", "", suffix)
+                    if q_choice.mode == "split_k" and q_choice.splits > 1:
+                        match = re.match(r"^(swapab_\d+x\d+)(.*)$", suffix)
+                        if match:
+                            suffix = f"{match.group(1)}_k{q_choice.splits}{match.group(2)}"
+        if paired or (residual and not re.search(r"_k\d+(?=_|$)", suffix)) or not automatic_split:
             suffix = re.sub(r"_k\d+(?=_|$)", "", suffix)
         name = "quack_" + suffix
         from .quack_table import split_k as quack_split_k
@@ -870,8 +895,61 @@ def wants_swap_ab(shapes: Sequence[tuple[int, int]]) -> bool:
 
 
 @dataclass(frozen=True)
+class QuackShapeChoice:
+    """Declarative realization of a Hopper Quack table-GEMM shape class.
+
+    Keyed by ``(out_tiles, k_tiles, paired, residual_add, is_sibling_group)``.
+    ``mode`` selects the scheduling/reduction strategy emitted by codegen:
+    ``"unsplit"``, ``"split_k"``, ``"stream_k"``, ``"hybrid_tail"``, or
+    ``"grouped"``.
+    """
+
+    mode: str = "unsplit"
+    splits: int = 1
+    strided_ctas: bool = True
+
+
+@dataclass(frozen=True)
+class FlashDecodeChoice:
+    """Declarative realization of a Hopper decode-attention shape class.
+
+    Keyed by ``(batch, query_heads, kv_heads, head_dim, capacity)``.
+    ``use_flash=False`` yields to ``attention_stateful_decode_rows``.
+    """
+
+    use_flash: bool = True
+    tile_n: int = 0
+    num_stages: int = 2
+    split_mode: int = 0
+    q_lo: int = 1
+    q_hi: int = 1
+    c_lo: int = 0
+    c_hi: int = 0
+
+
+@dataclass(frozen=True)
+class WarpRowChoice:
+    """Declarative realization of a B=1 warp-row contraction interval class.
+
+    Keyed by interval role tuple:
+    - ``("sibling_group", total_cols, k)``
+    - ``("counted_pair", prod_cols, prod_k, cons_cols, cons_k)``
+    - ``("attn_consumer", attn_items, cons_cols, cons_k)``
+    - ``("single", cols, k, paired)``
+    """
+
+    rows_per_warp: int = 0
+    consumer_rows_per_warp: int = 0
+    stages: int = 0
+    norm_staging: bool = False
+    group_siblings: bool = True
+    counted_mode: str = "shared"  # "shared" | "free_cta" | "partition" | "barrier"
+    consumer_ctas: int = 0
+
+
+@dataclass(frozen=True)
 class HopperLaunchOptions:
-    """Launch-wide GEMM choices (``SelectionPolicy.target_options`` on sm90a)."""
+    """Launch-wide GEMM and decode-interval choices (``SelectionPolicy.target_options`` on sm90a)."""
 
     tma_gemm: bool = True
     # Table-launched GEMMs with at most ``swap_ab_rows`` rows put the weight
@@ -889,15 +967,209 @@ class HopperLaunchOptions:
     # Per-GEMM overrides of ``splits``, keyed by the GEMM's output value:
     # sibling GEMMs of one activation (``sibling_splits``).
     program_splits: tuple[tuple[str, int], ...] = ()
+    # Declarative choices consumed by codegen & providers (empty => legacy defaults).
+    quack_choices: tuple[tuple[tuple[int, int, bool, bool, bool], QuackShapeChoice], ...] = ()
+    flash_choices: tuple[tuple[tuple[int, int, int, int, int], FlashDecodeChoice], ...] = ()
+    warp_row_choices: tuple[tuple[tuple[Any, ...], WarpRowChoice], ...] = ()
+    norm_turnstile: bool = True
+
+    def quack_choice_for(
+        self,
+        out_tiles: int,
+        k_tiles: int,
+        paired: bool,
+        residual_add: bool,
+        is_sibling_group: bool = False,
+    ) -> QuackShapeChoice | None:
+        key = (out_tiles, k_tiles, bool(paired), bool(residual_add), bool(is_sibling_group))
+        for k, choice in self.quack_choices:
+            if k == key:
+                return choice
+        return None
+
+    def flash_choice_for(
+        self,
+        batch: int,
+        query_heads: int,
+        kv_heads: int,
+        head_dim: int,
+        capacity: int,
+    ) -> FlashDecodeChoice | None:
+        key = (int(batch), int(query_heads), int(kv_heads), int(head_dim), int(capacity))
+        for k, choice in self.flash_choices:
+            if k == key:
+                return choice
+        return None
+
+    def warp_row_choice_for(self, key: tuple[Any, ...]) -> WarpRowChoice | None:
+        for k, choice in self.warp_row_choices:
+            if k == key:
+                return choice
+        return None
+
+    def prefers_counted_barrier(self, producer: Any, consumer: Any) -> bool:
+        """Whether a declarative ``WarpRowChoice`` asks to keep a grid barrier
+        between ``producer`` and ``consumer`` instead of counted hand-off."""
+        if not self.warp_row_choices:
+            return False
+        if producer.program.family == "attention":
+            g = producer.semantic.semantics.grouping if getattr(producer, "semantic", None) and getattr(producer.semantic, "semantics", None) else None
+            if g is None:
+                return False
+            c_red = next(
+                d.size for d in consumer.program.iteration_domains if d.axis in consumer.program.reduction_axes
+            )
+            key = ("attn_consumer", g.batch * g.kv_heads, consumer.program.store.shape[1], c_red)
+            choice = self.warp_row_choice_for(key)
+            return choice is not None and choice.counted_mode == "barrier"
+        if producer.program.family == "contraction":
+            p_red = next(
+                d.size for d in producer.program.iteration_domains if d.axis in producer.program.reduction_axes
+            )
+            c_red = next(
+                d.size for d in consumer.program.iteration_domains if d.axis in consumer.program.reduction_axes
+            )
+            key = (
+                "counted_pair",
+                producer.program.store.shape[1],
+                p_red,
+                consumer.program.store.shape[1],
+                c_red,
+            )
+            choice = self.warp_row_choice_for(key)
+            return choice is not None and choice.counted_mode == "barrier"
+        return False
+
+
+def legal_quack_choices(
+    out_tiles: int,
+    k_tiles: int,
+    workers: int,
+    *,
+    paired: bool = False,
+    residual_add: bool = False,
+    is_sibling_group: bool = False,
+    tiles_n: int = 1,
+) -> tuple[QuackShapeChoice, ...]:
+    """Enumerate all mathematically and structurally legal Quack realizations
+    for one contraction shape class—zero hardcoded bandwidth or wave cutoffs."""
+    if out_tiles < 1 or k_tiles < 1 or workers < 1:
+        return (QuackShapeChoice("unsplit", 1, strided_ctas=False),)
+    if is_sibling_group:
+        choices: list[QuackShapeChoice] = [QuackShapeChoice("grouped", 1, strided_ctas=False)]
+        if out_tiles < workers:
+            for s in (2, 4, 8):
+                if (
+                    k_tiles % s == 0
+                    and k_tiles // s >= SPLIT_K_MIN_K_TILES
+                    and out_tiles * s <= workers
+                ):
+                    choices.append(QuackShapeChoice("split_k", s, strided_ctas=False))
+        return tuple(choices)
+    if paired:
+        choices = [QuackShapeChoice("unsplit", 1, strided_ctas=False)]
+        if tiles_n == 1 and out_tiles > workers:
+            tail_rem = out_tiles % workers
+            if tail_rem > 0:
+                max_t = min(k_tiles // 2, workers // tail_rem)
+                for t_splits in range(2, max_t + 1):
+                    choices.append(QuackShapeChoice("hybrid_tail", t_splits, strided_ctas=False))
+        return tuple(choices)
+    # Plain or residual-aliased single GEMM.
+    can_stride = 0 < out_tiles and out_tiles * 2 < workers
+    choices = [QuackShapeChoice("unsplit", 1, strided_ctas=can_stride)]
+    if can_stride:
+        choices.append(QuackShapeChoice("unsplit", 1, strided_ctas=False))
+    # 2-slice Stream-K invariant: every CTA covers at most 2 tiles and never a whole tile >= k_tiles.
+    if (
+        residual_add
+        and 0 < out_tiles < workers
+        and k_tiles >= 2
+        and -(-(out_tiles * k_tiles) // workers) < k_tiles
+    ):
+        slices = -(-workers // out_tiles) + 1
+        choices.append(QuackShapeChoice("stream_k", slices, strided_ctas=False))
+    if not residual_add and out_tiles < workers:
+        for s in (2, 4, 8):
+            if (
+                k_tiles % s == 0
+                and k_tiles // s >= SPLIT_K_MIN_K_TILES
+                and out_tiles * s <= workers
+            ):
+                choices.append(QuackShapeChoice("split_k", s, strided_ctas=False))
+    return tuple(choices)
+
+
+def quack_interval_seconds(
+    choice: QuackShapeChoice,
+    out_tiles: int,
+    k_tiles: int,
+    token_rows: int,
+    tree: Any,
+    *,
+    paired: bool = False,
+    residual_add: bool = False,
+) -> float:
+    """Analytical DeviceTree time estimate for one Quack shape choice."""
+    from ....costmodel import Interval, gemm_work, interval_time, split_fixup_seconds
+
+    workers = tree.workers
+    ways = 2 if paired else 1
+    tile_bytes = ways * 64 * k_tiles * 64 * 2 + (token_rows * k_tiles * 64 + token_rows * 64) * 2
+    tile_flops = 2.0 * ways * token_rows * 64 * k_tiles * 64
+    rates = tree.body("gemm")
+    start_s = rates.get("start_s", 0.0)
+    tile_s = rates.get("tile_s", 0.0)
+    if choice.mode == "stream_k":
+        total_bytes = out_tiles * tile_bytes
+        total_flops = out_tiles * tile_flops
+        bw = tree.read_bandwidth(workers)
+        peak = tree.flops_per_s("bfloat16") * workers
+        # Boundary CTAs span 2 tiles and exchange FP32 partials (write + read) + atomic counter.
+        partial_bytes = out_tiles * max(1, choice.splits - 1) * 64 * token_rows * 4.0
+        fixup = tree.sync.counter_round_trip_s + 2.0 * partial_bytes / max(1.0, tree.read_bandwidth(workers))
+        return start_s + 2.0 * tile_s + max(total_bytes / bw, total_flops / peak) + fixup
+    if choice.mode == "hybrid_tail" and choice.splits > 1:
+        dp_waves = out_tiles // workers
+        tail_rem = out_tiles % workers
+        t_dp = dp_waves * (
+            tile_s + max(tile_bytes / tree.read_share(workers), tile_flops / tree.flops_per_s("bfloat16"))
+        )
+        tail_active = min(workers, tail_rem * choice.splits)
+        t_tail = (
+            tile_s
+            + max(
+                (tile_bytes / choice.splits) / tree.read_share(tail_active),
+                (tile_flops / choice.splits) / tree.flops_per_s("bfloat16"),
+            )
+            + split_fixup_seconds(tree, choice.splits)
+            + tree.sync.counter_round_trip_s
+        )
+        return start_s + t_dp + t_tail
+    splits = choice.splits if choice.mode == "split_k" else 1
+    work = gemm_work(
+        "gemm",
+        tree,
+        tiles=out_tiles,
+        tile_bytes=tile_bytes,
+        tile_flops=tile_flops,
+        splits=splits,
+        staged=False,
+    )
+    return interval_time(Interval((work,), workers, "none"), tree).critical_s
 
 
 def launch_options(
-    graph: ComputeGraph, table_launch: bool, device: Any = None
+    graph: ComputeGraph,
+    table_launch: bool,
+    device: Any = None,
+    *,
+    kv_valid_length: int | None = None,
 ) -> HopperLaunchOptions:
-    """SwapAB when every GEMM of a table launch is small-M. With a device
-    tree the planner chooses each GEMM shape's K split from the cost model
-    (``plan_splits``); without one, split-K is on request
-    (``MEGABAKE_SPLIT_K=1``)."""
+    """SwapAB when every GEMM of a table launch is small-M. With a calibrated
+    device tree, the planner picks each shape class's optimal split/Stream-K/
+    hybrid-tail/Split-KV choice from ``DeviceTree`` physics; without one,
+    split-K is on request (``MEGABAKE_SPLIT_K=1``)."""
     programs = _contractions(graph)
     shapes = tuple(tuple(program.store.shape) for program in programs)
     swap_ab = table_launch and wants_swap_ab(shapes)
@@ -919,6 +1191,9 @@ def launch_options(
         program_splits=(
             sibling_splits(programs, device.workers, rows, device) if splits else ()
         ),
+        quack_choices=(),
+        flash_choices=(),
+        warp_row_choices=(),
     )
 
 

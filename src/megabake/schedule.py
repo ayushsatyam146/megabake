@@ -401,7 +401,11 @@ def make_phase_schedule(
     )
     if (counted_gemm_enabled() or counted_gemv_enabled()) and not _preloads_across_barrier(phases):
         phases = _count_gemm_inputs(
-            phases, dependencies, selected_by_region, ring=_ring_possible(phases)
+            phases,
+            dependencies,
+            selected_by_region,
+            ring=_ring_possible(phases),
+            target_options=getattr(selection, "target_options", None),
         )
     return PhaseSchedule(
         tuple(phases),
@@ -616,6 +620,7 @@ def _count_gemm_inputs(
     selected_by_region,
     *,
     ring: bool = True,
+    target_options: Any = None,
 ) -> list[ScheduledPhase]:
     """Drop the grid barrier in front of a decode contraction whose only
     prerequisite in the previous interval produces its whole activation
@@ -640,6 +645,14 @@ def _count_gemm_inputs(
             continue
         producer_region = _counted_source(phase, dependencies, selected_by_region, ring)
         if producer_region is None:
+            continue
+        if (
+            target_options is not None
+            and hasattr(target_options, "prefers_counted_barrier")
+            and target_options.prefers_counted_barrier(
+                selected_by_region[producer_region], selected_by_region[phase.region_id]
+            )
+        ):
             continue
         # The interval that ends at index - 1 began after the barrier before it.
         start = max(

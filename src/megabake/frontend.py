@@ -457,6 +457,9 @@ def _validate_options(options: Mapping[str, Any]) -> dict[str, Any]:
     cudagraphs = options.get("cudagraphs", False)
     if not isinstance(cudagraphs, bool):
         raise TypeError("cudagraphs must be a boolean")
+    autotune = options.get("autotune", "auto")
+    if autotune not in {True, False, "auto"}:
+        raise ValueError("autotune must be True, False, or 'auto'")
     return {
         "mode": mode,
         "fallback": fallback,
@@ -466,6 +469,7 @@ def _validate_options(options: Mapping[str, Any]) -> dict[str, Any]:
         "compile_kernel": compile_kernel,
         "scheduler": scheduler,
         "cudagraphs": cudagraphs,
+        "autotune": autotune,
     }
 
 
@@ -787,6 +791,7 @@ def make_backend(**options: Any) -> Callable[..., Any]:
                     ),
                     scheduler=merged_options["scheduler"],
                     cache=plan_cache,
+                    autotune=merged_options["autotune"],
                 )
             except CompilerError as error:
                 if merged_options["fallback"] != "inductor" or not error.safe_for_fallback:
@@ -847,6 +852,7 @@ _ALLOWED_BACKEND_OPTIONS = frozenset(
         "compile_kernel",
         "scheduler",
         "cudagraphs",
+        "autotune",
     }
 )
 
@@ -881,6 +887,8 @@ def default_backend(
             raw_options.setdefault(key, value)
     if raw_options.pop("triton.cudagraphs", False):
         raw_options.setdefault("cudagraphs", True)
+    if raw_options.pop("max_autotune", False) or raw_options.pop("coordinate_descent_tuning", False):
+        raw_options.setdefault("autotune", True)
     filtered = {k: v for k, v in raw_options.items() if k in _ALLOWED_BACKEND_OPTIONS}
     return _DEFAULT_BACKEND(graph, example_inputs, options=filtered, **kwargs)
 

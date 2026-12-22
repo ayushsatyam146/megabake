@@ -65,6 +65,7 @@ def make_plan_key(
     toolchain: Mapping[str, str] | None = None,
     body_revisions: Sequence[tuple[str, str, str]] | None = None,
     device: str | None = None,
+    kv_valid_length: int | None = None,
 ) -> str:
     payload = {
         "plan": _plan_data(plan, body_revisions),
@@ -78,6 +79,7 @@ def make_plan_key(
         "stall_inject": stall_inject_phase(),
         # The device tree's digest: the planner's choices follow its numbers.
         "device": device,
+        "kv_valid_length": kv_valid_length,
         "counted_batch": os.environ.get("MEGABAKE_COUNTED_BATCH", "1"),
         # Counted GEMMs change the schedule's barriers.
         "counted_gemm": os.environ.get("MEGABAKE_COUNTED_GEMM", "1"),
@@ -120,6 +122,7 @@ def _plan_data(
     return {
         "graph": graph,
         "target": selection.target,
+        "target_options": getattr(selection, "target_options", None),
         "body_revisions": tuple(body_revisions or ())
         or tuple(
             (

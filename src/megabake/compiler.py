@@ -3,6 +3,8 @@ from __future__ import annotations
 import collections
 import copy
 import functools
+import math
+import os
 import sys
 import threading
 import time
@@ -19,6 +21,7 @@ from torch.utils import _pytree as pytree
 from .bodies import SelectionPolicy, TargetFacts
 from .bodies.backend import GraphedCall, UnsupportedTarget
 from .bodies.catalog import (
+    autotune_options,
     backend_for_architecture,
     backend_for_device,
     backend_for_inputs,
@@ -430,6 +433,86 @@ def _plan_relative_l2_limit(plan: KernelPlan) -> float:
     return _PLAN_RELATIVE_L2_LIMIT
 
 
+def _infer_kv_valid_length(graph: ComputeGraph, example_inputs: Sequence[Any]) -> int | None:
+    """Power-of-two active KV length bucket from live decode example inputs.
+
+    Checks both raw region semantics and fused candidate semantics (where
+    stateful decode attention with absorbed K/V scatters lives). Returns
+    ``None`` when no live device integer length/position tensor is available.
+    """
+    input_positions = {name: idx for idx, name in enumerate(graph.inputs)}
+    has_non_cpu = any(
+        isinstance(x, torch.Tensor) and not x.is_meta and x.device.type != "cpu"
+        for x in example_inputs
+    )
+    bucket: int | None = None
+    for region in graph.regions:
+        sources: list[tuple[Any, Any]] = []
+        if region.semantics is not None and region.tensor_programs:
+            sources.append((region.semantics, region.tensor_programs[0]))
+        for cand in region.fusion_candidates:
+            if cand.executable and cand.semantics is not None and cand.tensor_program is not None:
+                sources.append((cand.semantics, cand.tensor_program))
+        for semantics, program in sources:
+            if getattr(semantics, "cache", None) is None:
+                continue
+            if semantics.cache.policy != "stateful":
+                continue
+            loads = {load.id: load for load in program.loads}
+            k_load = loads.get("attention:k")
+            capacity = (
+                k_load.source_shape[2]
+                if k_load is not None and k_load.source_shape and len(k_load.source_shape) >= 3
+                else None
+            )
+            valid_load = loads.get("attention:valid_length")
+            if valid_load is None:
+                continue
+            # Small BFS backward through integer/index/view ops to a live input placeholder.
+            queue = collections.deque([valid_load.value_id])
+            seen: set[str] = set()
+            found_tensor = None
+            while queue and len(seen) < 12:
+                val_id = queue.popleft()
+                if val_id in seen:
+                    continue
+                seen.add(val_id)
+                idx = input_positions.get(val_id)
+                if idx is not None and idx < len(example_inputs):
+                    tensor = example_inputs[idx]
+                    if (
+                        isinstance(tensor, torch.Tensor)
+                        and not tensor.is_meta
+                        and tensor.numel() >= 1
+                        and not tensor.is_floating_point()
+                        and not (tensor.device.type == "cpu" and has_non_cpu)
+                    ):
+                        found_tensor = tensor
+                        break
+                val = graph.values.get(val_id)
+                if val is None or val.producer is None or val.producer not in graph.ops:
+                    continue
+                op = graph.ops[val.producer]
+                for operand in op.operands:
+                    if isinstance(operand, str) and operand in graph.values and operand not in seen:
+                        op_val = graph.values[operand]
+                        if op_val.dtype is None or "float" not in op_val.dtype:
+                            queue.append(operand)
+            if found_tensor is None:
+                continue
+            try:
+                raw = int(found_tensor.detach().cpu().reshape(-1)[0].item())
+            except Exception:  # noqa: BLE001
+                continue
+            offset = int(getattr(getattr(semantics, "mask", None), "valid_length_offset", 0) or 0)
+            valid = max(1, raw + offset)
+            cand_bucket = 1 << max(4, round(math.log2(valid)))
+            if capacity is not None:
+                cand_bucket = min(capacity, cand_bucket)
+            bucket = cand_bucket if bucket is None else max(bucket, cand_bucket)
+    return bucket
+
+
 def compile_post_grad(
     prepared: PreparedFX,
     *,
@@ -439,36 +522,64 @@ def compile_post_grad(
     search_budget: SearchBudget | int | None = None,
     scheduler: str = "phase",
     cache: PlanCache | None = None,
+    autotune: bool | str = "auto",
 ) -> Callable[..., Any]:
     compile_started = time.perf_counter()
     if scheduler not in {"phase", "region-events", "auto"}:
         raise ValueError("scheduler must be 'phase', 'region-events', or 'auto'")
+    if autotune not in {True, False, "auto"}:
+        raise ValueError("autotune must be True, False, or 'auto'")
     graph, selected_target = _post_grad_graph(prepared, target)
     if policy is not None and policy.mode != prepared.context.mode:
         raise ValueError(
             f"selection mode {policy.mode!r} does not match backend mode {prepared.context.mode!r}"
         )
+    kv_bucket = _infer_kv_valid_length(graph, prepared.example_inputs)
+    natural_table = _uses_table_launch(graph)
     if policy is None:
-        table_launch = _uses_table_launch(graph)
+        table_launch = natural_table
         # The device tree the launch is planned with: measured on this GPU if
         # tools/calibrate.py has run, else the spec tree of its family.
         tree = device_tree(selected_target) if plan_with_tree() else None
         policy = SelectionPolicy(
             mode=prepared.context.mode,
             table_launch=table_launch,
-            target_options=launch_options(graph, selected_target, table_launch, tree),
+            target_options=launch_options(
+                graph, selected_target, table_launch, tree, kv_valid_length=kv_bucket
+            ),
             device=tree,
+            kv_valid_length=kv_bucket,
         )
+    env_auto = os.environ.get("MEGABAKE_AUTOTUNE")
+    has_measured_tree = policy.device is not None and policy.device.measured
+    is_real_table = bool(
+        policy.table_launch
+        and (
+            len(graph.ops) > 200
+            or sum(
+                8 + 16 * len(v.shape)
+                for v in graph.values.values()
+                if v.shape is not None
+            )
+            > _TABLE_LAUNCH_PARAMETER_BYTES
+        )
+    )
+    if env_auto == "0" or autotune is False:
+        should_autotune = False
+    elif env_auto == "1" or autotune is True:
+        should_autotune = bool(policy.table_launch and has_measured_tree)
+    else:
+        should_autotune = bool(is_real_table and has_measured_tree)
     if isinstance(search_budget, int):
         if search_budget < 1:
             raise ValueError("search budget must be positive")
         budget = SearchBudget(max_plans=search_budget)
     else:
         budget = search_budget or SearchBudget()
-        if search_budget is None and _uses_table_launch(graph):
-            # A full model compiles for minutes, so one plan is compiled.
-            # With a device tree the cost model picks it among the legal
-            # plans; without one it is the greedy seed.
+        if search_budget is None and natural_table:
+            # A full model compiles for minutes, so one plan is compiled by
+            # default; the autotuner below raises this to K (1-2) only when
+            # distinct Pareto register/SMEM trade-offs exist.
             budget = SearchBudget(
                 max_plans=3 if policy.device is not None else 1, max_compilations=1
             )
@@ -479,7 +590,7 @@ def compile_post_grad(
         key_selection = (
             selections[0]
             if selections
-            else BodySelectionPlan((), (), (), (), graph, selected_target)
+            else BodySelectionPlan((), (), (), (), graph, selected_target, policy.target_options)
         )
         body_revisions = tuple(
             dict.fromkeys(
@@ -498,10 +609,30 @@ def compile_post_grad(
             scheduler=scheduler,
             body_revisions=body_revisions,
             device=None if policy.device is None else policy.device.digest,
+            kv_valid_length=policy.kv_valid_length,
         )
 
     def compile_selected() -> CompiledKernel:
         _preflight_complete_plan(graph, selected_target, policy)
+        effective_policy = policy
+        effective_budget = budget
+        if should_autotune:
+            ranked_options = autotune_options(
+                graph, selected_target, effective_policy, prepared.example_inputs
+            )
+            if ranked_options:
+                effective_policy = replace(
+                    effective_policy,
+                    target_options=ranked_options[0],
+                    autotuned_variants=tuple(ranked_options[1:]),
+                )
+                if search_budget is None:
+                    k_compiles = len(ranked_options)
+                    effective_budget = SearchBudget(
+                        max_plans=max(3, k_compiles),
+                        max_compilations=k_compiles,
+                        timing_samples=5,
+                    )
         state_snapshot = _StateSnapshot.create(graph, prepared.example_inputs)
         evaluation = replace(prepared, example_inputs=state_snapshot.inputs)
         with torch.no_grad():
@@ -516,8 +647,8 @@ def compile_post_grad(
             phase_result = _search_scheduler(
                 graph,
                 selected_target,
-                policy,
-                budget,
+                effective_policy,
+                effective_budget,
                 evaluation,
                 reference,
                 output_dir,
@@ -528,8 +659,8 @@ def compile_post_grad(
             event_result = _search_scheduler(
                 graph,
                 selected_target,
-                policy,
-                budget,
+                effective_policy,
+                effective_budget,
                 evaluation,
                 reference,
                 output_dir,
@@ -555,8 +686,8 @@ def compile_post_grad(
             result = _search_scheduler(
                 graph,
                 selected_target,
-                policy,
-                budget,
+                effective_policy,
+                effective_budget,
                 evaluation,
                 reference,
                 output_dir,

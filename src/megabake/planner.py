@@ -44,6 +44,7 @@ def select_bodies(
             (),
             graph,
             target,
+            policy.target_options,
         )
     return selections[0]
 
@@ -321,6 +322,7 @@ def _enumerate_body_selections(
                 conversions,
                 graph,
                 target,
+                selected_policy.target_options,
             )
         )
         if len(selections) >= max_plans:

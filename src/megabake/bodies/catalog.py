@@ -125,20 +125,51 @@ def tuner_for_device():
     if not torch.cuda.is_available():
         raise RuntimeError("tuning requires a CUDA device")
     major, minor = torch.cuda.get_device_capability()
-    if (major, minor) != (10, 0):
-        raise RuntimeError(f"no tuning provider for sm{major}{minor}")
-    return sm100.tuning
+    if (major, minor) == (10, 0):
+        return sm100.tuning
+    if (major, minor) == (9, 0):
+        from .cuda.sm90 import autotune as sm90_autotune
+
+        return sm90_autotune
+    raise RuntimeError(f"no tuning provider for sm{major}{minor}")
 
 
 def launch_options(
-    graph: ComputeGraph, target: TargetFacts, table_launch: bool, device: Any = None
+    graph: ComputeGraph,
+    target: TargetFacts,
+    table_launch: bool,
+    device: Any = None,
+    *,
+    kv_valid_length: int | None = None,
 ) -> Any:
     """The ``SelectionPolicy.target_options`` of a launch of ``graph``;
     ``device`` is the launch's ``DeviceTree`` when it is planned with one."""
+    import inspect
+
     found = generation(target)
     if found is None or found.launch_options is None:
         return None
+    if kv_valid_length is not None:
+        sig = inspect.signature(found.launch_options)
+        if "kv_valid_length" in sig.parameters:
+            return found.launch_options(
+                graph, table_launch, device, kv_valid_length=kv_valid_length
+            )
     return found.launch_options(graph, table_launch, device)
+
+
+def autotune_options(
+    graph: ComputeGraph,
+    target: TargetFacts,
+    policy: SelectionPolicy,
+    example_inputs: Any = (),
+) -> tuple[Any, ...]:
+    """Ranked ``target_options`` tuples from the target generation's
+    interval shape-class autotuner, or () when the generation defines none."""
+    found = generation(target)
+    if found is None or found.autotune_options is None:
+        return ()
+    return tuple(found.autotune_options(graph, target, policy, example_inputs))
 
 
 def option_variants(
