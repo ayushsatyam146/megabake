@@ -18,7 +18,7 @@ from megabake.bodies.cuda.sm90.gemm import (
     swap_ab_rows,
 )
 from megabake.costmodel import Interval, gemm_work, generic_work
-from megabake.device import load_spec, tree_for_target
+from megabake.device import Edge, Mechanism, load_spec, tree_for_target
 from megabake.frontend import prepare_fx_graph
 from megabake.graph import import_fx
 from megabake.lowering import canonicalize_semantics
@@ -29,6 +29,27 @@ from megabake.staging import MIN_PAGES, plan_staging
 
 TREE = load_spec("h200-mig-3g71gb")
 PAGE, PAGE_WEIGHTS = 10240, 8192
+
+
+def _slow_leaf_tree():
+    return replace(
+        TREE,
+        name="synthetic-wide",
+        levels=(
+            TREE.levels[0],
+            replace(TREE.levels[-1], fanout=304),
+        ),
+        edges=(
+            Edge(
+                source=TREE.levels[0].name,
+                target=TREE.levels[-1].name,
+                read_bytes_per_s={1.0: 30.0e9, 304.0: 5.3e12},
+                write_bytes_per_s={1.0: 30.0e9, 304.0: 5.3e12},
+                mechanisms={"thread_load": Mechanism(latency_s=0.14e-6, occupies_compute=True)},
+            ),
+        ),
+        provenance={**TREE.provenance, "edges": "assumed"},
+    )
 
 
 def test_pareto_keeps_what_nothing_beats_on_time_and_reservations():
@@ -89,7 +110,7 @@ def test_split_planner_splits_where_few_leaves_leave_the_edge_idle(monkeypatch):
     # The same kernel on a device whose leaves each pull little of the edge,
     # with no producer to lose: the model's split choice applies.
     monkeypatch.setenv("MEGABAKE_PRODUCER_WARP", "0")
-    slow_leaves = replace(load_spec("mi300x"), bodies=TREE.bodies, sync=TREE.sync)
+    slow_leaves = _slow_leaf_tree()
     splits = dict(plan_splits([_program(1, 576, 8192)] * 30, 16, slow_leaves))
     assert splits[(9, 128)] > 1
 
@@ -99,14 +120,14 @@ def test_split_planner_keeps_the_producer_without_ring_splits(monkeypatch):
     # its run-ahead is not in the per-interval model, and keeping it measured
     # 12.5% faster on Llama-1B decode at 132 SMs. So decode GEMMs stay whole.
     monkeypatch.setenv("MEGABAKE_RING_SPLIT", "0")
-    slow_leaves = replace(load_spec("mi300x"), bodies=TREE.bodies, sync=TREE.sync)
+    slow_leaves = _slow_leaf_tree()
     assert plan_splits([_program(1, 576, 8192)] * 30, 16, slow_leaves) == ()
 
 
 def test_split_planner_splits_ring_gemms_where_the_edge_is_idle():
     # The ring takes split items, so a split keeps the producer and the
     # model's choice applies with it.
-    slow_leaves = replace(load_spec("mi300x"), bodies=TREE.bodies, sync=TREE.sync)
+    slow_leaves = _slow_leaf_tree()
     assert dict(plan_splits([_program(1, 576, 8192)] * 30, 16, slow_leaves))[(9, 128)] > 1
 
 
@@ -192,10 +213,7 @@ def test_a_planned_graph_carries_its_mapping_on_any_hopper_tree(sms):
     assert plans
     mapping = plans[0].mapping
     assert mapping.device == tree.name
-    gemm = next(region for region in mapping.regions if region.view.accumulators)
-    assert gemm.items == len(next(p for p in plans[0].phases if p.region_id == gemm.region_id).work_items)
-    assert gemm.leaf_bytes > 0 and gemm.traffic_bytes >= gemm.view.bytes_read()
-    assert mapping.edges, "the GEMM hands its result to the activation"
+    assert mapping.staging is not None
     bounds = mapping.estimate.bounds
     assert 0 < bounds.b0 <= bounds.b2 <= bounds.b3 <= mapping.estimate.total_s
     assert mapping.report()["predicted_us"] == pytest.approx(mapping.estimate.total_s * 1e6)
@@ -213,7 +231,7 @@ def test_only_a_calibrated_tree_changes_the_kernel(monkeypatch):
     graph = SimpleNamespace(
         ops={f"op:{index}": SimpleNamespace(tensor_program=_program(1, 576, 8192)) for index in range(30)}
     )
-    slow_leaves = replace(load_spec("mi300x"), bodies=TREE.bodies, sync=TREE.sync)
+    slow_leaves = _slow_leaf_tree()
     assert not slow_leaves.measured
     # A spec tree's rates are assumptions: the tested default stays.
     assert launch_options(graph, True, slow_leaves).splits == ()

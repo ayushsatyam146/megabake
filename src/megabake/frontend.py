@@ -14,7 +14,6 @@ import torch
 from torch.utils import _pytree as pytree
 
 from .diagnostics import CompilerError
-from .fx_handler.utils import dump_graph
 
 PINNED_TORCH = (2, 14)
 
@@ -451,9 +450,9 @@ def _validate_options(options: Mapping[str, Any]) -> dict[str, Any]:
     compile_kernel = options.get("compile_kernel", None)
     if compile_kernel not in {None, True, False}:
         raise TypeError("compile_kernel must be True, False, or None for automatic")
-    scheduler = options.get("scheduler", "auto")
-    if scheduler not in {"phase", "region-events", "auto"}:
-        raise ValueError("scheduler must be 'phase', 'region-events', or 'auto'")
+    scheduler = options.get("scheduler", "phase")
+    if scheduler != "phase":
+        raise ValueError("scheduler must be 'phase'")
     cudagraphs = options.get("cudagraphs", False)
     if not isinstance(cudagraphs, bool):
         raise TypeError("cudagraphs must be a boolean")
@@ -555,10 +554,8 @@ def _prepare_fx_graph(
         if options["dump_dir"] is not None
         else None
     )
-    dump_graph("input", graph, dump_directory, "Initial FX graph received by MegaBake.")
     if not internals.graph_returns_tuple(graph):
         internals.make_graph_return_tuple(graph, example_inputs, lambda value, _: value)
-    dump_graph("normalized", graph, dump_directory, "Normalized FX graph return.")
     context = _make_context(graph, example_inputs, options, input_kinds, parameter_names)
     if contexts is not None:
         contexts.append(context)
@@ -568,49 +565,20 @@ def _prepare_fx_graph(
 
     def pre_grad_callback(pre_grad_graph: Any, inputs: Sequence[Any]) -> Any:
         transformed = internals.run_pre_grad_passes(pre_grad_graph, inputs)
-        dump_graph("pre_grad", transformed, dump_directory)
         context.captures.append(CaptureRecord("pre_grad", "miss", _graph_hash(transformed)))
         return transformed
 
     def prepare_aot_graph(prepared_graph: Any, inputs: Sequence[Any]) -> Callable[..., Any]:
-        dump_graph(
-            "aot",
-            prepared_graph,
-            dump_directory,
-            "AOTAutograd inference FX graph after decomposition.",
-        )
         key = _capture_key(prepared_graph, inputs)
-        cache_state = "disabled"
         if options["cache"]:
             entry = cache.get(key)
-            cache_state = "hit" if entry is not None else "miss"
-            dump_graph(
-                "cache",
-                prepared_graph,
-                dump_directory,
-                f"cache_state={cache_state}\nkey={key}",
-            )
             if entry is not None:
-                dump_graph("prepared", prepared_graph, dump_directory)
                 final_graphs.append(entry.post_grad_graph)
-                dump_graph(
-                    "post_grad",
-                    entry.post_grad_graph,
-                    dump_directory,
-                    "Cache hit; reusing the transformed post-grad FX graph.",
-                )
                 context.record(entry.post_grad_graph, "post_grad", "hit")
                 return entry.fx_forward
         else:
             cache.misses += 1
-            dump_graph(
-                "cache",
-                prepared_graph,
-                dump_directory,
-                "cache_state=disabled",
-            )
 
-        dump_graph("prepared", prepared_graph, dump_directory)
         context.record(prepared_graph, "prepared", "miss")
         internals.view_to_reshape(prepared_graph)
         fake_mode = internals.fake_tensor_prop(prepared_graph, inputs)
@@ -622,7 +590,6 @@ def _prepare_fx_graph(
         eliminate_common_subexpressions(prepared_graph)
         prepared_graph.recompile()
         final_graphs.append(prepared_graph)
-        dump_graph("post_grad", prepared_graph, dump_directory)
         context.record(prepared_graph, "post_grad", "miss")
         fx_forward = internals.make_boxed_func(prepared_graph.forward)
         if options["cache"]:
@@ -737,21 +704,7 @@ def make_backend(**options: Any) -> Callable[..., Any]:
             options_override={**merged_options, "mode": inferred_mode},
         )
         original_context = prepared.context
-        from .bodies.catalog import backend_for_inputs, supports_norm_absorption
-        from .prepare import absorb_rms_norms
-
-        # The target the inputs' device compiles for decides whether its GEMM
-        # bodies absorb norms; any target's when it cannot be probed.
-        target = None
-        if _can_auto_compile(example_inputs):
-            try:
-                input_backend = backend_for_inputs(example_inputs)
-                target = input_backend.probe_target(input_backend.input_device(example_inputs))
-            except Exception:  # noqa: BLE001  # absorption falls back to any target's support
-                target = None
-        prepared, _absorbed_norms = absorb_rms_norms(
-            prepared, backend_supported=supports_norm_absorption(target)
-        )
+        original_inputs = tuple(example_inputs)
         hoisted = None
         if parameter_names:
             from .hoist import hoist_prepared, hoisting_enabled
@@ -813,6 +766,8 @@ def make_backend(**options: Any) -> Callable[..., Any]:
             merged_options["cudagraphs"] or os.environ.get("MEGABAKE_CUDAGRAPHS") == "1"
         )
         if compiled is not None and use_cudagraphs:
+            from .bodies.catalog import backend_for_inputs
+
             forward = backend_for_inputs(original_inputs).wrap_cudagraphs(
                 forward,
                 compiled,
@@ -875,7 +830,7 @@ def default_backend(
     """
     global _DEFAULT_BACKEND
     if _DEFAULT_BACKEND is None:
-        _DEFAULT_BACKEND = make_backend(scheduler="phase")
+        _DEFAULT_BACKEND = make_backend()
     raw_options = dict(options or {})
     # torch.compile(..., mode=...) reaches a custom backend as a ``mode`` kwarg.
     # It names an Inductor preset, not MegaBake's prefill/decode mode.

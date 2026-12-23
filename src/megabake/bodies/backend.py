@@ -14,7 +14,7 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Protocol
 
 from .interface import TargetFacts
 
@@ -43,7 +43,6 @@ class RuntimeSession(Protocol):
     tables and ready buffer, rebound on every call."""
 
     ready: Any
-    work_iterators: Mapping[str, Any]
 
     def rebind(self, input_tensors: Mapping[str, Any], ordered: Sequence[Any] | None = None) -> None: ...
     def reset_ready(self) -> None: ...
@@ -51,21 +50,10 @@ class RuntimeSession(Protocol):
     def ensure_static_tables(self, stream: Any) -> None: ...
     def snapshot_bindings(self) -> None: ...
     def restore_bindings(self) -> None: ...
-    def graph_replayed(self) -> None: ...
     def tensor_for_value(self, value_id: str) -> Any: ...
     def launch(self, compiled: Any, epoch: int, stream: Any) -> None: ...
     def prepare_launch(self, compiled: Any, epoch: int, stream: Any) -> Any: ...
     def run_launch(self, compiled: Any, token: Any, stream: Any) -> None: ...
-
-
-@runtime_checkable
-class GraphedCall(Protocol):
-    """One compiled call captured in a device graph (``TargetBackend.graphed``):
-    calling it copies new tensor arguments into the captured ones and replays."""
-
-    output: Any
-
-    def __call__(self, *args: Any) -> Any: ...
 
 
 class TargetBackend(Protocol):
@@ -90,8 +78,6 @@ class TargetBackend(Protocol):
     def target_facts_for(self, architecture: str, **facts: Any) -> TargetFacts:
         """The ``TargetFacts`` of a named architecture with the given counts."""
 
-    def supports_norm_absorption(self, target: TargetFacts | None = None) -> bool: ...
-
     def cache_key_data(self, target: TargetFacts | None = None) -> Mapping[str, Any]:
         """Everything outside the plan that changes the generated kernel."""
 
@@ -104,8 +90,7 @@ class TargetBackend(Protocol):
         plan: Any,
         output_dir: Path | str | None,
         *,
-        event_schedule: Any | None = None,
-        table: bool = False,
+        table: bool = True,
     ) -> Any:
         """A ``codegen.GeneratedCuTeModule`` for ``plan``."""
 
@@ -180,9 +165,6 @@ class TargetBackend(Protocol):
     ) -> Callable[..., Any]:
         """``forward`` replayed through PyTorch's graph trees, Inductor's
         replay path; ``forward`` itself when the plan cannot be captured."""
-
-    def graphed(self, function: Callable[..., Any], *args: Any, warmup: int = 2) -> GraphedCall:
-        """Capture one call of a compiled ``function`` in a device graph."""
 
     # -- calibration ----------------------------------------------------------
     def device_fingerprint(self, device: Any = None) -> Any:

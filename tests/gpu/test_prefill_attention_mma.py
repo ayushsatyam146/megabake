@@ -14,14 +14,6 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a C
 
 
 @pytest.fixture(autouse=True)
-def _table_launch(monkeypatch):
-    # The tensor-core body's staged tiles are reserved in table launches only.
-    from megabake import compiler
-
-    monkeypatch.setattr(compiler, "_TABLE_LAUNCH_OPS", 0)
-
-
-@pytest.fixture(autouse=True)
 def _no_cudnn_sdp():
     # The eager reference: cuDNN's SDPA sublibraries fail to load on some boxes.
     previous = torch.backends.cuda.cudnn_sdp_enabled()

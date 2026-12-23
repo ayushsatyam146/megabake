@@ -5,7 +5,7 @@ import pytest
 import torch
 
 from megabake import import_fx, make_backend, prepare_fx_graph
-from megabake.fx_handler.export import capture_exported_program
+from tests.fixtures import capture_exported
 from megabake.graph import (
     ComputeGraph,
     Op,
@@ -95,7 +95,7 @@ def test_import_fx_represents_parameters_as_live_bindings():
     value = torch.randn(2, 4)
     model = Model().eval()
     exported = torch.export.export(model, (value,))
-    capture = capture_exported_program(
+    capture = capture_exported(
         exported,
         args=(value,),
         model=model,

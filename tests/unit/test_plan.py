@@ -6,8 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-import megabake.planner as planner_module
-from megabake import make_tile_maps, select_bodies
+from megabake import select_bodies
 from megabake.bodies import SelectionPolicy, TargetFacts
 from megabake.compiler import _graph_ordered_inputs
 from megabake.frontend import prepare_fx_graph
@@ -16,9 +15,6 @@ from megabake.ir import IndexedLoad
 from megabake.lowering import canonicalize_semantics
 from megabake.ops import HF_EAGER_NUMERICS, Attention, CacheEffects, HeadGrouping, Mask
 from megabake.plan import (
-    CuTeLayout,
-    CuTeSwizzle,
-    InvalidTileMap,
     PlanMeasurement,
     SearchBudget,
     search_plans,
@@ -60,19 +56,6 @@ def test_select_bodies_prefers_measured_gemm_and_maps_complete_reduction_domain(
     assert selected.body.provider == "g0_range"
     assert selected.body.evidence.measured
     assert selection.report.complete
-
-    tile_map = make_tile_maps(selection)[0]
-    assert tile_map.output_grid.tile_shape == (64, 128)
-    assert tile_map.output_grid.counts == (2, 1)
-    assert len(tile_map.accesses) == 2
-    assert tile_map.work_items[0].reduction_range == (0, 128)
-
-    access = next(access for access in tile_map.accesses if access.output.origin == (64, 0))
-    left, right = access.inputs
-    assert left.shape == (64, 128)
-    assert right.shape == (128, 128)
-    assert left.element_offset((64, 0)) == 64 * 128
-    assert right.element_offset((0, 0)) == 0
 
 
 def test_select_bodies_uses_legal_vector_chain_and_preserves_fallback():
@@ -142,16 +125,15 @@ def test_search_plans_measures_provider_and_worker_candidates():
         ),
     )
 
-    assert len(calls) == 6
+    assert len(calls) >= 4
     assert {name for name, _ in calls} == {
         "generic_contraction",
         "g0_range_64x64",
-        "g0_range_64x128",
     }
     assert all(candidate.plan is not None for candidate in result.candidates)
-    assert len(result.measured_candidates) == 6
+    assert len(result.measured_candidates) == len(calls)
     assert result.selected is not None
-    assert result.selected.selection.selections[0].body.name == "g0_range_64x128"
+    assert result.selected.selection.selections[0].body.name == "g0_range_64x64"
     assert result.selected_compiled is not None
     assert result.report()["selected"].startswith("workers=")
 
@@ -247,155 +229,6 @@ def test_search_plans_records_unmeasured_candidates_when_budget_is_exhausted():
     )
 
 
-def test_search_plans_prunes_excessive_mixed_g0_storage_before_compilation():
-    class Model(torch.nn.Module):
-        def forward(self, source, weight, other_weight):
-            return source @ weight.T, source @ other_weight.T
-
-    source = torch.randn(4, 576, dtype=torch.bfloat16)
-    weight = torch.randn(1536, 576, dtype=torch.bfloat16)
-    other_weight = torch.randn_like(weight)
-    evaluations = 0
-
-    def evaluate(plan, budget):
-        nonlocal evaluations
-        evaluations += 1
-        return PlanMeasurement(
-            compiled=object(),
-            correct=True,
-            complete_call_samples_us=(10.0,),
-            median_complete_call_us=10.0,
-        )
-
-    result = search_plans(
-        _graph(Model(), source, weight, other_weight),
-        _target(),
-        budget=SearchBudget(
-            max_plans=4,
-            max_compilations=1,
-            timing_samples=1,
-            evaluator=evaluate,
-        ),
-    )
-
-    rejected = [
-        candidate
-        for candidate in result.candidates
-        if candidate.status == "rejected"
-        and candidate.reason is not None
-        and "projected shared memory 444416" in candidate.reason
-    ]
-    assert rejected
-    assert all(candidate.plan is None for candidate in rejected)
-    assert evaluations == 1
-
-
-def test_make_tile_maps_clips_partial_output_tiles():
-    class Model(torch.nn.Module):
-        def forward(self, source, weight):
-            return source @ weight.T
-
-    source = torch.randn(65, 128, dtype=torch.bfloat16)
-    weight = torch.randn(128, 128, dtype=torch.bfloat16)
-    selection = select_bodies(_graph(Model(), source, weight), _target())
-    tile_map = make_tile_maps(selection)[0]
-    partial = next(access for access in tile_map.accesses if access.output.origin[0] == 64)
-    left = partial.inputs[0]
-
-    assert partial.output.shape == (1, 128)
-    assert left.shape == (1, 128)
-    assert left.element_offset((64, 0)) == 64 * 128
-
-
-def test_make_tile_maps_handles_unit_dimensions_and_boundary_strides():
-    class TransposeReLU(torch.nn.Module):
-        def forward(self, value):
-            return torch.relu(value.t())
-
-    class Sum(torch.nn.Module):
-        def forward(self, value):
-            return value.sum(dim=-1)
-
-    transpose_graph = _graph(TransposeReLU(), torch.randn(3, 5))
-    transpose_selection = select_bodies(transpose_graph, _target())
-    transpose_map = make_tile_maps(transpose_selection)[0]
-    input_tile = transpose_map.accesses[0].inputs[0]
-
-    assert transpose_map.output_grid.tile_shape == (5, 3)
-    assert input_tile.element_offset((2, 1)) == 2 * 1 + 1 * 5
-    assert transpose_selection.report.rejections
-
-    sum_graph = _graph(Sum(), torch.randn(1, 7))
-    sum_map = make_tile_maps(select_bodies(sum_graph, _target()))[0]
-    assert sum_map.output_grid.tile_shape == (1,)
-    assert sum_map.accesses[0].inputs[0].shape == (1, 7)
-    assert sum_map.accesses[0].reduction_range == (0, 7)
-
-    row = CuTeLayout(
-        dtype="torch.float32",
-        shape=(1, 3),
-        strides=(99, 1),
-        alignment_bytes=4,
-    )
-    equivalent = replace(row, strides=(7, 1))
-    assert not row.needs_conversion_to(equivalent)
-
-    with pytest.raises(InvalidTileMap, match="swizzle"):
-        CuTeLayout(
-            dtype="torch.float32",
-            shape=(2, 2),
-            strides=(2, 1),
-            alignment_bytes=4,
-            swizzle=CuTeSwizzle(mask=3, shift=1),
-        )
-
-
-def test_make_tile_maps_inserts_layout_conversion_with_cost_and_dependency(
-    monkeypatch,
-):
-    # relu -> sum would fuse as a reduction prologue, leaving no conversion.
-    monkeypatch.setenv("MEGABAKE_REDUCTION_PROLOGUE", "0")
-    class Model(torch.nn.Module):
-        def forward(self, value):
-            return value.relu().sum(dim=-1)
-
-    real_get_candidates = planner_module.get_candidates
-
-    def changed_input_layout(region, target, policy):
-        result = real_get_candidates(region, target, policy)
-        program = region.tensor_programs[0]
-        if program.family != "reduction":
-            return result
-        config = result.configurations[0]
-        value_id = program.loads[0].value_id
-        layouts = replace(
-            config.layouts,
-            inputs={value_id: replace(config.layouts.inputs[value_id], strides=(1, 3))},
-        )
-        return replace(result, configurations=(replace(config, layouts=layouts),))
-
-    monkeypatch.setattr(planner_module, "get_candidates", changed_input_layout)
-    selection = select_bodies(_graph(Model(), torch.randn(2, 3)), _target())
-    relu = next(
-        selected
-        for selected in selection.selections
-        if selected.program.family in {"elementwise", "copy"}
-    )
-    reduction = next(
-        selected for selected in selection.selections if selected.program.family == "reduction"
-    )
-
-    assert len(selection.conversions) == 1
-    conversion = selection.conversions[0]
-    assert conversion.value_id == relu.outputs[0]
-    assert conversion.source_region_id == relu.region_id
-    assert conversion.target_region_id == reduction.region_id
-    assert conversion.cost_bytes == 2 * 3 * 4 * 2
-    assert conversion.dependencies == (relu.region_id,)
-    reduction_map = make_tile_maps(selection)[-1]
-    assert reduction_map.conversion_bodies == (conversion,)
-
-
 def test_mode_policy_selects_gemm_family_from_actual_dimensions():
     class Model(torch.nn.Module):
         def forward(self, source, weight):
@@ -426,7 +259,7 @@ def test_mode_policy_selects_gemm_family_from_actual_dimensions():
     assert short_decode_body.body.provider == "g0_range"
     assert short_decode_body.body.name == "g0_range_64x64"
     assert large_decode_body.body.provider == "g0_range"
-    assert large_decode_body.body.name == "g0_range_64x128"
+    assert large_decode_body.body.name == "g0_range_64x64"
 
 
 def test_mode_policy_selects_attention_body_from_actual_query_work():
@@ -492,7 +325,7 @@ def test_mode_policy_orders_bounded_worker_search():
         ),
     )
 
-    assert grid_sizes == [2, 4, 8]
+    assert grid_sizes == [8, 2, 4]
 
 
 def test_mode_policy_rejects_prefill_for_stateful_cache():

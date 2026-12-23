@@ -19,62 +19,6 @@ from ...runtime import (
 )
 from .platform import cuda, cute, cutlass, dsl_user_op, llvm
 
-# Weight streaming into shared memory (see codegen._weight_stream_schedule):
-# at the grid barrier before a GEMM interval, each CTA loads the weight
-# operand of the first K tiles of its first tile in that interval into the
-# GEMM's pipeline stages, so the loads overlap the barrier wait and the norms
-# folded into the interval. At most this many stages per CTA (the GEMM's
-# stage count bounds it); 0 disables streaming.
-# Off by default: against the same kernel with the streaming code compiled in
-# but never preloading, the preloads changed decode by -0.7% to +1.5% on a
-# 60-SM H200 slice (artifacts/step3_2026-10-21). Issuing them blocks warp 0
-# once the SM's TMA queue is full, so they overlap little beyond the barrier
-# wait.
-WEIGHT_STREAM_STAGES = int(os.environ.get("MEGABAKE_WEIGHT_STREAM_STAGES", "0"))
-
-
-@cute.jit
-def grid_barrier(ready: cute.Tensor, workers: cutlass.Int32, epoch: cutlass.Int32):
-    # One arrival atomic per CTA. The last arrival clears the counter before
-    # releasing the epoch flag, so the counter is zero between barriers and no
-    # CTA can arrive at the next barrier before the clear. The previous design
-    # polled every worker's flag serially from one thread, which cost one
-    # acquire round trip per worker (13 us per barrier at 60 workers).
-    thread, _, _ = cute.arch.thread_idx()
-    cute.arch.sync_threads()
-    if thread == 0:
-        arrived = cute.arch.atomic_add(
-            ready.iterator + workers + 1,
-            cutlass.Int32(1),
-            sem="acq_rel",
-            scope="gpu",
-        )
-        if arrived == workers - 1:
-            cute.arch.atomic_exch(
-                ready.iterator + workers + 1,
-                cutlass.Int32(0),
-                sem="relaxed",
-                scope="gpu",
-            )
-            cute.arch.atomic_exch(
-                ready.iterator + workers,
-                epoch,
-                sem="release",
-                scope="gpu",
-            )
-        else:
-            released = False
-            while not released:
-                seen = cute.arch.atomic_cas(
-                    ready.iterator + workers,
-                    cmp=epoch,
-                    val=epoch,
-                    sem="acquire",
-                    scope="gpu",
-                )
-                released = seen == epoch
-    cute.arch.sync_threads()
-
 
 @cute.jit
 def trap_if(condition):
@@ -464,73 +408,6 @@ def prefetch_tensormap(address: cutlass.Int64):
     copy does not fetch it on its critical path."""
     pointer = cute.make_ptr(cutlass.Int8, address, cute.AddressSpace.generic, assumed_align=64)
     cute.arch.prefetch(pointer.llvm_ptr, tensormap=True)
-
-
-@cute.jit
-def cooperative_worker_loop(
-    ready: cute.Tensor,
-    workers: cutlass.Int32,
-    epoch_base: cutlass.Int32,
-    phases: cutlass.Constexpr,
-):
-    for phase_index, run_phase, drain, publish in phases:
-        run_phase(phase_index)
-        drain()
-        publish(epoch_base)
-
-
-@cute.jit
-def cooperative_event_worker_loop(
-    events: cute.Tensor,
-    workers: cutlass.Int32,
-    epoch: cutlass.Int32,
-    phases: cutlass.Constexpr,
-):
-    for phase_index, wait, run, publish in phases:
-        wait(epoch)
-        run(phase_index)
-        publish()
-
-
-@cute.jit
-def publish_event(
-    events: cute.Tensor,
-    event_id: cutlass.Int32,
-):
-    """Publish one producer CTA after the caller has drained async body work."""
-    cute.arch.sync_threads()
-    thread, _, _ = cute.arch.thread_idx()
-    if thread == 0:
-        cute.arch.atomic_add(
-            events.iterator + event_id,
-            1,
-            sem="release",
-            scope="gpu",
-        )
-    cute.arch.sync_threads()
-
-
-@cute.jit
-def wait_for_event(
-    events: cute.Tensor,
-    event_id: cutlass.Int32,
-    trigger_count: cutlass.Int32,
-    epoch: cutlass.Int32,
-):
-    thread, _, _ = cute.arch.thread_idx()
-    cute.arch.sync_threads()
-    if thread == 0:
-        target = (epoch + 1) * trigger_count
-        count = 0
-        while count < target:
-            count = cute.arch.atomic_cas(
-                events.iterator + event_id,
-                cmp=target,
-                val=target,
-                sem="acquire",
-                scope="gpu",
-            )
-    cute.arch.sync_threads()
 
 
 # --------------------------------------------------------------------------

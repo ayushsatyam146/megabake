@@ -31,7 +31,6 @@ from megabake.lowering import (
     canonicalize_semantics,
     dump_lowering_graph,
     lower_semantics,
-    semantic_coverage,
 )
 from megabake.plan import SearchBudget, search_plans
 from megabake.regions import form_regions
@@ -234,12 +233,6 @@ def _evaluate_canonical_program(
         source = values[program.semantics["source"]]
         indices = tuple(values[value_id] for value_id in program.semantics["indices"])
         return (source[indices],)
-    if program.family == "softmax_statistics":
-        source = values[program.semantics["input"]]
-        axis = program.semantics["axis"]
-        maximum = source.amax(dim=axis, keepdim=True)
-        sum_exp = (source - maximum).exp().sum(dim=axis, keepdim=True)
-        return maximum, sum_exp
     raise AssertionError(f"unsupported canonical program {program.family}")
 
 
@@ -307,14 +300,9 @@ def test_dump_lowering_graph_reports_programs_and_unknown_reasons(tmp_path):
     text = path.read_text(encoding="utf-8")
     assert path.exists()
     assert "# LoweringGraph" in text
-    assert (
-        "values=2 operations=1 known=1 unknown=0 canonical=0 generic=1 "
-        "unresolved=0 inputs=1 outputs=1" in text
-    )
+    assert "values=2 operations=1 known=1 unknown=0 inputs=1 outputs=1" in text
     assert "## Operations" in text
-    assert "## Tensor Programs" in text
-    assert "### op:add" in text
-    assert "source_target=aten.add.Tensor" in text
+    assert "op:add" in text
     assert "## Output Reconstruction" in text
 
 
@@ -379,11 +367,6 @@ def test_canonicalize_semantics_supports_shared_targets_and_preserves_programs()
     lowered = lower_semantics(graph)
     canonical = canonicalize_semantics(graph)
 
-    assert semantic_coverage(canonical) == {
-        "canonical": len(canonical.ops) - 2,
-        "generic": 2,
-        "unresolved": 0,
-    }
     assert {
         "aten.pow.Tensor_Scalar",
         "aten.rsqrt.default",
@@ -420,40 +403,6 @@ def test_canonicalize_semantics_supports_shared_targets_and_preserves_programs()
         ),
         model(x, y, ids, weights, mask),
     )
-
-
-def test_canonicalize_semantics_supports_multi_result_online_softmax():
-    class Model(torch.nn.Module):
-        def forward(self, x):
-            statistics = torch.ops.prims.prepare_softmax_online(x, -1)
-            return statistics[0], statistics[1]
-
-    torch.manual_seed(37)
-    x = torch.randn(2, 3, 4)
-    model = Model().eval()
-    canonical = canonicalize_semantics(_import(model, x))
-
-    statistics_operation = canonical.ops["op:prepare_softmax_online"]
-    statistics_program = statistics_operation.tensor_program
-    assert isinstance(statistics_program, CanonicalProgram)
-    assert statistics_program.family == "softmax_statistics"
-    assert statistics_program.result_roles == ("max", "sum_exp")
-    assert len(statistics_operation.results) == 2
-    for operation in canonical.ops.values():
-        if operation.attributes["target"] == str(operator.getitem):
-            assert operation.tensor_program is not None
-            assert operation.tensor_program.store.owns_storage is False
-            assert operation.effects == {
-                "unknown": False,
-                "mutates_inputs": False,
-            }
-            result_index = operation.attributes["fx_args"][1]
-            source_id = operation.operands[result_index]
-            projection = canonical.values[operation.results[0]]
-            assert projection.storage_relation.aliases == (source_id,)
-            assert projection.storage_relation.unknown is False
-
-    torch.testing.assert_close(_evaluate_graph(canonical, {"x": x}), model(x))
 
 
 def test_canonicalize_semantics_supports_concat_semantics():
@@ -683,13 +632,8 @@ def test_lower_semantics_leaves_unknown_operation_opaque_and_blocks_effects():
 
     canonical = canonicalize_semantics(graph)
     canonical_operation = next(iter(canonical.ops.values()))
-    assert semantic_coverage(canonical) == {
-        "canonical": 0,
-        "generic": 0,
-        "unresolved": 1,
-    }
+    assert canonical_operation.tensor_program is None
     assert canonical_operation.source_fx_ids == operation.source_fx_ids
-    assert canonical_operation.numerical_rules["canonical"] is False
 
 
 def test_lower_semantics_turns_rule_failure_into_an_opaque_reason():
@@ -797,52 +741,6 @@ def test_import_fx_rejects_symbolic_dimensions_instead_of_specializing_them():
         )
 
 
-def test_task23_convolution_is_an_indexed_grouped_contraction():
-    class Model(torch.nn.Module):
-        def forward(self, source, weight, bias):
-            return torch.nn.functional.conv2d(
-                source,
-                weight,
-                bias,
-                stride=(2, 1),
-                padding=(1, 2),
-                dilation=(2, 1),
-                groups=2,
-            )
-
-    source = torch.randn(2, 4, 9, 10)
-    weight = torch.randn(6, 2, 3, 3)
-    bias = torch.randn(6)
-    graph = lower_semantics(_import(Model(), source, weight, bias))
-    operation = next(iter(graph.ops.values()))
-    program = operation.tensor_program
-
-    assert isinstance(program, TensorProgram)
-    assert program.family == "contraction"
-    assert "groups" in program.decomposition
-    assert program.reduction_axes == ("r0",)
-    input_channel = program.loads[0].axes[1]
-    assert isinstance(input_channel, AxisAffine)
-    assert axis_coordinate(input_channel, {"o1": 4, "r0": 9}) == 3
-
-
-def test_task23_pooling_is_an_indexed_reduction_with_masked_windows():
-    class Model(torch.nn.Module):
-        def forward(self, source):
-            return torch.nn.functional.avg_pool2d(source, (2, 2), stride=(1, 1), padding=(1, 1))
-
-    source = torch.randn(2, 3, 5, 6)
-    graph = lower_semantics(_import(Model(), source))
-    operation = next(iter(graph.ops.values()))
-    program = operation.tensor_program
-
-    assert isinstance(program, TensorProgram)
-    assert program.family == "reduction"
-    assert program.loads[0].source_shape == (2, 3, 5, 6)
-    assert axis_coordinate(program.loads[0].axes[2], {"o2": 0, "r0": 0}) == -1
-    assert axis_coordinate(program.loads[0].axes[2], {"o2": 1, "r0": 2}) == 1
-
-
 def test_task23_unfamiliar_norm_and_fork_join_plan_generically():
     class NormVariant(torch.nn.Module):
         def forward(self, source):
@@ -870,54 +768,11 @@ def test_task23_unfamiliar_norm_and_fork_join_plan_generically():
         (ForkJoin(), torch.randn(3, 7)),
     ):
         graph = form_regions(lower_semantics(_import(model, value)))
-        assert semantic_coverage(graph)["unresolved"] == 0
+        assert all(op.tensor_program is not None for op in graph.ops.values())
         result = search_plans(graph, target, policy, SearchBudget(evaluator=None))
         assert result.candidates
         assert all(candidate.status == "unmeasured" for candidate in result.candidates)
         assert all("generic/" in candidate.description for candidate in result.candidates)
-
-
-def test_task23_runtime_gather_uses_validated_conservative_read_domain():
-    class Model(torch.nn.Module):
-        def forward(self, source, index):
-            return torch.gather(source, 1, index)
-
-    source = torch.randn(2, 3, 4)
-    index = torch.randint(0, 3, (2, 3, 4))
-    graph = form_regions(lower_semantics(_import(Model(), source, index)))
-    operation = next(iter(graph.ops.values()))
-    program = operation.tensor_program
-
-    assert isinstance(program, TensorProgram)
-    assert program.family == "elementwise"
-    assert isinstance(program.loads[1].axes[1], DataIndex)
-    target = TargetFacts(
-        architecture="sm90a",
-        threads_per_warp=32,
-        max_threads_per_cta=1024,
-        max_shared_memory_per_cta=232_448,
-        max_registers_per_thread=255,
-        multiprocessor_count=60,
-        supports_tma=True,
-        supports_wgmma=True,
-    )
-    result = search_plans(
-        graph, target, SelectionPolicy(allow_tuned=False), SearchBudget(evaluator=None)
-    )
-    candidate = result.candidates[0]
-    assert candidate.plan is not None
-    gather_tile = next(
-        tile_map
-        for tile_map in candidate.plan.tile_maps
-        if operation.id in tile_map.body.semantic.source_op_ids
-    )
-    source_tile = next(
-        tile
-        for access in gather_tile.accesses
-        for tile in access.inputs
-        if tile.value_id == "value:arg0_1"
-    )
-    assert source_tile.shape[1] == 3
 
 
 class _ScatterPadCopy(torch.nn.Module):

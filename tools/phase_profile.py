@@ -228,7 +228,7 @@ def cta_profile(callable_, compiled, run, calls: int) -> dict:
             # the fastest and the median CTA's time for the phase.
             "fastest_cta_us": median(fastest) / 1e3,
             "median_cta_us": median(typical) / 1e3,
-            "phase": f"{_category(phase)} tiles={len(phase.work_items)}",
+            "phase": f"{_category(phase)} tiles={phase.work_item_count}",
             "recompute": phase.recompute,
             "barrier": barriers[index],
         }
@@ -283,7 +283,7 @@ def cta_profile(callable_, compiled, run, calls: int) -> dict:
                 "busy_ctas": row["busy_ctas"],
                 "busy_per_cta_us": [round(value / 1e3, 3) for value in row["busy_per_cta"]],
                 "phase_indices": [phase.index for phase in group],
-                "phases": [f"{_category(phase)} tiles={len(phase.work_items)}" for phase in group],
+                "phases": [f"{_category(phase)} tiles={phase.work_item_count}" for phase in group],
             }
             for row, group in intervals
         ],
@@ -293,7 +293,7 @@ def cta_profile(callable_, compiled, run, calls: int) -> dict:
                 "critical_us": row["critical"] / 1e3,
                 "straggler_wait_us": row["straggler_wait"] / 1e3,
                 "busy_ctas": row["busy_ctas"],
-                "phases": [f"{_category(phase)} tiles={len(phase.work_items)}" for phase in group],
+                "phases": [f"{_category(phase)} tiles={phase.work_item_count}" for phase in group],
             }
             for row, group in sorted(intervals, key=lambda item: -item[0]["straggler_wait"])[:12]
         ],
@@ -318,13 +318,13 @@ def profile(callable_, compiled, run, calls: int) -> dict:
     by_category: dict[str, float] = collections.defaultdict(float)
     counts: dict[str, int] = collections.Counter()
     for duration, group in intervals:
-        weights = [max(1, len(phase.work_items)) for phase in group]
+        weights = [max(1, phase.work_item_count) for phase in group]
         for phase, weight in zip(group, weights, strict=True):
             by_category[_category(phase)] += duration * weight / sum(weights)
             counts[_category(phase)] += 1
     total = sum(duration for duration, _ in intervals)
     gemm_tiles = collections.Counter(
-        len(phase.work_items) for phase in phases if phase.body.tiles.mma_family is not None
+        phase.work_item_count for phase in phases if phase.body.tiles.mma_family is not None
     )
     return {
         "workers": compiled.plan.launch.grid_size,
@@ -343,7 +343,7 @@ def profile(callable_, compiled, run, calls: int) -> dict:
         "slowest_intervals": [
             {
                 "us": duration / 1e3,
-                "phases": [f"{_category(phase)} tiles={len(phase.work_items)}" for phase in group],
+                "phases": [f"{_category(phase)} tiles={phase.work_item_count}" for phase in group],
             }
             for duration, group in sorted(intervals, key=lambda item: -item[0])[:12]
         ],

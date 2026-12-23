@@ -500,38 +500,6 @@ def test_task25_matches_window_mask_bounds():
     assert mask.window_offsets == (-1, 2)
 
 
-def test_task25_preserves_functional_kv_cache_append_effects():
-    class Model(torch.nn.Module):
-        def forward(self, source, past_key, key, past_value, value, mask):
-            full_key = torch.cat((past_key, key), dim=1)
-            full_value = torch.cat((past_value, value), dim=1)
-            output, scores = _grouped_attention(source, full_key, full_value, mask)
-            return output, scores, full_key, full_value
-
-    torch.manual_seed(25)
-    source = torch.randn(1, 2, 2, 8, dtype=torch.bfloat16)
-    past_key = torch.randn(1, 1, 2, 8, dtype=torch.bfloat16)
-    key = torch.randn(1, 2, 2, 8, dtype=torch.bfloat16)
-    past_value = torch.randn(1, 1, 2, 8, dtype=torch.bfloat16)
-    value = torch.randn(1, 2, 2, 8, dtype=torch.bfloat16)
-    mask = torch.randn(1, 1, 2, 3)
-    graph = form_regions(_import(Model(), source, past_key, key, past_value, value, mask))
-
-    candidate = next(
-        candidate
-        for region in graph.regions
-        for candidate in region.fusion_candidates
-        if isinstance(candidate.semantics, Attention)
-    )
-    attention = candidate.semantics
-    assert attention.cache == CacheEffects(
-        "functional_append",
-        reads=("value:arg1_1", "value:arg3_1"),
-        appends=("value:arg2_1", "value:arg4_1"),
-        updates=(attention.k.value_id, attention.v.value_id),
-    )
-
-
 def test_task25_soft_cap_and_row_dependent_hooks_miss_but_preserve_source():
     class Model(torch.nn.Module):
         def forward(self, source, key, value):

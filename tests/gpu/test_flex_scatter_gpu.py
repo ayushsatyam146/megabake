@@ -71,10 +71,6 @@ def test_flex_prefill_mods_match_eager_flex():
 def test_flex_decode_bounds_keys_and_tests_the_rest(monkeypatch):
     from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 
-    from megabake import compiler
-
-    monkeypatch.setattr(compiler, "_TABLE_LAUNCH_OPS", 0)
-
     class Decode(torch.nn.Module):
         def forward(self, q, k, v, position, padding):
             def score_mod(score, b, h, q_idx, kv_idx):

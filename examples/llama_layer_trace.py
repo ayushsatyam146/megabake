@@ -309,7 +309,7 @@ def trace_megabake(model, inputs, out: Path):
     for phase in plan.phases:
         lines.append(
             f"{phase.index:>3}  {phase.body.provider + '/' + phase.body.name:<44} "
-            f"{len(phase.work_items):>5} {'yes' if phase.barrier else '':>7} "
+            f"{phase.work_item_count:>5} {'yes' if phase.barrier else '':>7} "
             f"{'yes' if phase.recompute else '':>9}  {phase.region_id}"
         )
     lines += ["", "region -> source ops:"]

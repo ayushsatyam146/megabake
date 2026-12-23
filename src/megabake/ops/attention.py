@@ -2469,66 +2469,14 @@ def _comparison_offset(condition: Op, graph: ComputeGraph) -> int | None:
 
 
 def _cache_effects(key_root: str, value_root: str, graph: ComputeGraph) -> CacheEffects:
-    key_state, key_append = _cache_access(key_root, graph)
-    value_state, value_append = _cache_access(value_root, graph)
     updates = tuple(value_id for value_id in (key_root, value_root) if value_id in graph.outputs)
     if updates:
         policy = "functional_append"
-    elif _in_place_cache_update((key_state, value_state, key_root, value_root), graph):
+    elif _in_place_cache_update((key_root, value_root), graph):
         policy = "in_place"
     else:
         policy = "read_only"
-    return CacheEffects(
-        policy,
-        reads=(key_state, value_state),
-        appends=tuple(value_id for value_id in (key_append, value_append) if value_id is not None),
-        updates=updates,
-    )
-
-
-def _cache_access(value_id: str, graph: ComputeGraph) -> tuple[str, str | None]:
-    operation = producer_of(value_id, graph)
-    if (
-        operation is not None
-        and matches_target(operation, "aten.cat.default")
-        and len(operation.operands) == 2
-        and _is_sequence_append(operation, graph)
-    ):
-        return operation.operands[0], operation.operands[1]
-    return value_id, None
-
-
-def _is_sequence_append(operation: Op, graph: ComputeGraph) -> bool:
-    # A cache append extends a boundary cache along a non-feature axis; a
-    # feature-axis cat (for example rotate-half RoPE) is ordinary computation.
-    cache = graph.values.get(operation.operands[0])
-    if cache is None or cache.shape is None:
-        return False
-    arguments = operation.attributes.get("fx_args", ())
-    dimension = arguments[1] if len(arguments) > 1 else 0
-    if not isinstance(dimension, int):
-        return False
-    if dimension % len(cache.shape) == len(cache.shape) - 1:
-        return False
-    seen: set[str] = set()
-    pending = [cache.id]
-    while pending:
-        current = pending.pop()
-        if current in seen:
-            continue
-        seen.add(current)
-        if current in graph.inputs:
-            return True
-        value = graph.values.get(current)
-        if value is None:
-            continue
-        pending.extend(value.storage_relation.aliases)
-        producer = producer_of(current, graph)
-        if producer is not None and len(producer.operands) == 1:
-            program = producer.tensor_program
-            if isinstance(program, TensorProgram) and program.family in {"view", "copy"}:
-                pending.append(producer.operands[0])
-    return False
+    return CacheEffects(policy, reads=(key_root, value_root), appends=(), updates=updates)
 
 
 def _in_place_cache_update(cache_values: tuple[str, ...], graph: ComputeGraph) -> bool:

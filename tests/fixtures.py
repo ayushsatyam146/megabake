@@ -479,7 +479,7 @@ class _MegaBakeKernel:
     """The compiled megakernel with every binding fixed ahead of the launch."""
 
     def __init__(self, kernel, inputs, graph_inputs):
-        from megabake.compiler import _initial_ready, _input_tensors
+        from megabake.compiler import _input_tensors
         from megabake.bodies.cuda.session import _RuntimeState
         from megabake.bodies.cuda.platform import cuda
 
@@ -490,25 +490,20 @@ class _MegaBakeKernel:
             plan,
             kernel.generated,
             _input_tensors(plan.graph, graph_inputs),
-            ready=_initial_ready(kernel, inputs[0].device),
+            ready=None,
             max_active_clusters=kernel.max_active_clusters,
-            work_iterators=kernel.work_iterators,
         )
         self.output = self.state.tensor_for_value(plan.graph.outputs[0])
         self.stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
-        if kernel.event_schedule is not None:
-            self.state.ready.zero_()
-            self.stride = 1
-        else:
-            self.state.reset_ready()
-            self.stride = max(
-                max(
-                    (phase.index for phase in plan.phases if phase.barrier is not None),
-                    default=-1,
-                )
-                + 1,
-                1,
+        self.state.reset_ready()
+        self.stride = max(
+            max(
+                (phase.index for phase in plan.phases if phase.barrier is not None),
+                default=-1,
             )
+            + 1,
+            1,
+        )
         torch.cuda.synchronize()
         self.epoch = 0
         self.fast_path = hasattr(self.executor, "generate_execution_args") and hasattr(
@@ -530,3 +525,56 @@ class _MegaBakeKernel:
 
     def launch_call(self, token):
         self.state.run_launch(self.executor, token, torch.cuda.current_stream())
+
+
+def capture_exported(
+    exported,
+    args=(),
+    kwargs=None,
+    *,
+    model=None,
+    model_name=None,
+    backend=None,
+):
+    """Test helper replacing the removed megabake.fx_handler.export shim."""
+    from torch.export.graph_signature import InputKind
+    from torch.utils._pytree import tree_flatten
+
+    from megabake.frontend import prepare_fx_graph
+
+    sig = exported.graph_signature
+    params = dict(model.named_parameters()) if model is not None else {}
+    buffers = dict(model.named_buffers()) if model is not None else {}
+    flat_user, _ = tree_flatten((args, kwargs or {}))
+    user_iter = iter(flat_user)
+    lifted_values = []
+    parameter_names = set()
+    input_kinds = {}
+    for spec in sig.input_specs:
+        name = spec.arg.name
+        if spec.kind == InputKind.PARAMETER:
+            val = params.get(spec.target, exported.state_dict.get(spec.target))
+            lifted_values.append(val)
+            parameter_names.add(name)
+            input_kinds[name] = "parameter"
+        elif spec.kind == InputKind.BUFFER:
+            val = buffers.get(spec.target, exported.state_dict.get(spec.target))
+            lifted_values.append(val)
+            input_kinds[name] = "buffer"
+        elif spec.kind in (InputKind.CONSTANT_TENSOR, InputKind.CUSTOM_OBJ):
+            lifted_values.append(exported.constants[spec.target])
+            input_kinds[name] = "constant"
+        elif spec.kind == InputKind.USER_INPUT:
+            lifted_values.append(next(user_iter))
+            input_kinds[name] = "runtime"
+    prepared = prepare_fx_graph(
+        exported.graph_module,
+        tuple(lifted_values),
+        backend=backend,
+        input_kinds=input_kinds,
+        parameter_names=parameter_names,
+        output_tree_spec=exported.call_spec.out_spec,
+        model_name=model_name,
+    )
+    prepared.lifted_values = tuple(lifted_values)
+    return prepared

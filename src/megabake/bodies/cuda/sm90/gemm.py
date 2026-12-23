@@ -25,7 +25,6 @@ from ...interface import (
     InvalidBodyConfig,
     LayoutContract,
     MemoryContract,
-    NormFoldContract,
     ParticipantContract,
     PipelineContract,
     ProviderRejection,
@@ -308,38 +307,6 @@ def _epilogue_rejection(program, policy: SelectionPolicy) -> str | None:
     return None
 
 
-def norm_fold_enabled() -> bool:
-    """Fold RMSNorms between swapAB GEMMs into the GEMMs' epilogues
-    (schedule._fold_norms, through ``NormFoldContract``), opt-in with
-    MEGABAKE_NORM_FOLD=1. Off, a norm phase sits between two grid barriers.
-
-    Off by default because it measured slower (Llama-3.2-1B batch-64 decode
-    at 16 keys, docs/decode-dataflow-plan.md §8.9): 1,541 -> 1,975-2,028 us.
-    The fold code alone (every GEMM variant compiled with it, nothing
-    folded) took 1,621 us: the kernel grew from 23,449 to 39,225 SASS lines.
-    The norm intervals it removes cost 98 us."""
-    return os.environ.get("MEGABAKE_NORM_FOLD", "0") == "1"
-
-
-def weight_streaming_enabled() -> bool:
-    """Opt-in weight streaming (MEGABAKE_WEIGHT_STREAM_STAGES > 0) preloads a
-    GEMM's A stages across the grid barrier in front of its interval, and
-    codegen then builds no producer ring for counted GEMMs to wait in.
-    Codegen binds the stage count at import, so a test that patches the
-    runtime's or the codegen module's constant counts too; codegen is only
-    consulted once imported."""
-    import sys
-
-    from .. import runtime_ops
-
-    if os.environ.get("MEGABAKE_WEIGHT_STREAM_STAGES", "0") not in {"", "0"}:
-        return True
-    if runtime_ops.WEIGHT_STREAM_STAGES > 0:
-        return True
-    codegen = sys.modules.get("megabake.bodies.cuda.codegen")
-    return codegen is not None and getattr(codegen, "WEIGHT_STREAM_STAGES", 0) > 0
-
-
 # The producer ring's pages: 64 weight rows of a 64-wide K tile plus an
 # activation slot of the launch's token rows, BF16
 # (HopperWgmmaGemmPersistentKernel.ring_pages). One GEMM pipeline stage holds
@@ -358,15 +325,13 @@ def g0_staging_contract(swap_ab: bool, tile: tuple[int, int], splits: int) -> St
     """A swapAB GEMM whose token tile the ring's pages hold reads its
     weights from the producer ring (unsplit, unless MEGABAKE_RING_SPLIT
     takes split GEMMs too); any other G0 GEMM keeps the ring from the
-    launch. Weight streaming replaces the ring altogether."""
+    launch."""
     from ..runtime_ops import producer_warp_enabled, ring_split_enabled, ring_token_rows
 
-    streaming = weight_streaming_enabled()
     rows = tile[0]
     if (
         swap_ab
         and producer_warp_enabled()
-        and not streaming
         and rows in ring_token_rows()
         and (ring_split_enabled() or splits == 1)
     ):
@@ -378,16 +343,7 @@ def g0_staging_contract(swap_ab: bool, tile: tuple[int, int], splits: int) -> St
             max_body_threads=_RING_MAX_BODY_THREADS,
             body_thread_multiple=_RING_THREAD_MULTIPLE,
         )
-    return StagingContract(blocks_producer_ring=True, preloads_across_barrier=streaming)
-
-
-def g0_norm_fold_contract(swap_ab: bool, tile: tuple[int, int], paired: bool) -> NormFoldContract:
-    """swapAB GEMMs fold an RMSNorm between them (``schedule._fold_norms``):
-    any of them scales its rows by the norm's statistics, and an unpaired
-    one also produces them."""
-    if not (swap_ab and norm_fold_enabled()):
-        return NormFoldContract()
-    return NormFoldContract(can_produce=not paired, can_consume=True, max_rows=tile[0])
+    return StagingContract(blocks_producer_ring=True)
 
 
 def _table_gemm_work(program: TensorProgram, config: BodyConfig, ctx: Any, splits: int) -> Any:
@@ -395,12 +351,12 @@ def _table_gemm_work(program: TensorProgram, config: BodyConfig, ctx: Any, split
     split ``splits`` ways, streaming through its pipeline stages or, when a
     producer stages them, the ring's pages."""
     from ....costmodel import gemm_work
-    from ....einsum import einsum_view, traffic_lower_bound_bytes
+    from ....einsum import einsum_view
     from ..runtime_ops import ring_split_enabled
 
     tree = ctx.tree
     view = einsum_view(program)
-    bound = traffic_lower_bound_bytes(view, tree.leaf.capacity_bytes) + view.bytes_written()
+    bound = view.bytes_read() + view.bytes_written()
     paged = "swapab" in config.name and (splits == 1 or ring_split_enabled())
     ring = ctx.ring_pages if paged else 0
     depth = (ring or config.pipeline.stage_count) * RING_PAGE_WEIGHT_BYTES
@@ -592,15 +548,8 @@ class QuackGemmBodyProvider:
 
         if not quack_gemm_enabled(policy.mode):
             return reject("quack GEMM disabled for this mode/configuration")
-        if os.environ.get("MEGABAKE_QUACK_GEMM") != "1":
-            from .. import codegen as cuda_codegen
-
-            if cuda_codegen.WEIGHT_STREAM_STAGES > 0:
-                return reject("weight streaming uses G0 when MEGABAKE_QUACK_GEMM is unset")
         if not policy.table_launch or not launch_options_of(policy).swap_ab:
             return reject("quack GEMM bodies run in swapAB table launches")
-        if norm_fold_enabled():
-            return reject("quack GEMMs do not implement G0's folded-norm epilogue")
         base = G0RangeBodyProvider().get_candidates(region, target, policy)
         if not base.configurations:
             return CandidateSet(
@@ -666,9 +615,8 @@ class QuackGemmBodyProvider:
                     name=name,
                     # No counters: the phase ends at its grid barrier.
                     sync=SyncContract(),
-                    # quack takes no producer ring pages and folds no norms.
+                    # quack takes no producer ring pages.
                     staging=StagingContract(),
-                    norm_fold=NormFoldContract(),
                     # Every quack variant reuses one shared-memory buffer.
                     scratch=replace(config.scratch, pool_mode="max"),
                     # A residual-aliased output: quack's TMA reduce-add
@@ -1601,7 +1549,6 @@ def _g0_config(
             reduction_splits=splits,
         ),
         staging=g0_staging_contract(swap_ab, tile, splits),
-        norm_fold=g0_norm_fold_contract(swap_ab, tile, paired),
         # In quack launches (MEGABAKE_ADD_RESIDUAL) an unsplit swapAB GEMM's
         # pure residual add shares the residual's storage; G0's epilogue
         # reads each residual element before it stores the same element.

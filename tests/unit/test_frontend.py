@@ -51,7 +51,7 @@ def test_make_backend_rejects_invalid_fallback():
 
 def test_make_backend_defaults_to_measured_scheduler_selection():
     backend = make_backend()
-    assert backend.megabake_options["scheduler"] == "auto"
+    assert backend.megabake_options["scheduler"] == "phase"
 
 
 def test_make_backend_rejects_training_inputs():
@@ -86,34 +86,6 @@ def test_prepare_fx_graph_remains_fx_and_skips_inductor_compilation(monkeypatch)
     assert prepared.context.phase == "post_grad"
     with torch.no_grad():
         torch.testing.assert_close(prepared.forward(value), model(value))
-
-
-def test_prepare_fx_graph_dumps_every_stage(tmp_path):
-    class Model(torch.nn.Module):
-        def forward(self, value):
-            return torch.nn.functional.gelu(value) * 2
-
-    value = torch.randn(3, 4)
-    exported = torch.export.export(Model(), (value,))
-    prepared = prepare_fx_graph(
-        exported.graph_module,
-        (value,),
-        dump_dir=tmp_path,
-        model_name="test-model",
-        output_tree_spec=exported.call_spec.out_spec,
-    )
-    expected = {
-        "phase_0_input_fx.txt",
-        "phase_1_normalized.txt",
-        "phase_2_pre_grad.txt",
-        "phase_3_aot_inference.txt",
-        "phase_4_prepared.txt",
-        "phase_5_cache_check.txt",
-        "phase_6_post_grad.txt",
-    }
-    dump_directory = tmp_path / "test-model"
-    assert {path.name for path in dump_directory.iterdir()} == expected
-    assert prepared.context.phase == "post_grad"
 
 
 def test_torch_compile_returns_fx_reference_and_follows_parameters():

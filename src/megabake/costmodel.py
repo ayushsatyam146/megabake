@@ -207,21 +207,14 @@ def plan_bounds(intervals: Sequence[Interval], tree: DeviceTree) -> Bounds:
         # What the interval must move: every item once. A recomputed producer
         # is read by every leaf in the plan, but need not be.
         needed = sum(work.items * work.item_bytes for work in interval.work)
-        floor = max(
-            needed,
-            sum(
-                work.items * (work.item_bytes if work.bound_bytes is None else work.bound_bytes)
-                for work in interval.work
-            ),
-        )
         compute = timed.flops / (peak * tree.workers) if timed.flops else 0.0
         active = max(1, timed.active)
         covered = max(
-            floor / tree.read_bandwidth(active),
+            needed / tree.read_bandwidth(active),
             timed.flops / (peak * active) if timed.flops else 0.0,
         )
         b0 += max(needed / tree.read_bandwidth(), compute)
-        b1 += max(floor / tree.read_bandwidth(), compute)
+        b1 = b0
         b2 += covered
         b3 += covered + (tree.sync.handoff_s if interval.sync != "none" else 0.0)
     return Bounds(b0, b1, b2, b3)
@@ -426,7 +419,7 @@ def plan_intervals(
         traffic = phase_traffic(plan, phase, kv_valid_length)
         context = WorkContext(
             region_id=phase.region_id,
-            items=max(1, len(phase.work_items)),
+            items=max(1, phase.work_item_count),
             bytes_moved=float(traffic.bytes_moved),
             flops=float(traffic.flops),
             workers=workers,

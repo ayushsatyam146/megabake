@@ -25,26 +25,21 @@ _DECODE = """
 import sys
 sys.path.insert(0, {root!r})
 import torch
-import megabake.compiler
+torch.backends.cuda.enable_cudnn_sdp(False)
 from megabake import make_backend
 from tests.fixtures import StatefulSmolLMArchitecture
-
-# Real models take the table launch, which carries the checks; make this
-# 2-layer model take it too.
-megabake.compiler._TABLE_LAUNCH_OPS = 0
 
 torch.manual_seed(3)
 layers = 2
 model = StatefulSmolLMArchitecture(layers=layers, device="cuda", dtype=torch.bfloat16)
-keys = tuple(torch.zeros(1, 4, 3, 64, device="cuda", dtype=torch.bfloat16) for _ in range(layers))
-values = tuple(torch.zeros(1, 4, 3, 64, device="cuda", dtype=torch.bfloat16) for _ in range(layers))
-lengths = tuple(torch.zeros(1, device="cuda", dtype=torch.int32) for _ in range(layers))
+keys = tuple(torch.zeros(model.cache_shape(3), device="cuda", dtype=torch.bfloat16) for _ in range(layers))
+values = tuple(torch.zeros(model.cache_shape(3), device="cuda", dtype=torch.bfloat16) for _ in range(layers))
 backend = make_backend(mode="decode", compile_kernel=True, cache=False, scheduler="phase")
 optimized = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
 with torch.no_grad():
     for position in range(2):
         token = torch.tensor([[position + 1]], device="cuda")
-        optimized(token, torch.tensor([[position]], device="cuda"), *keys, *values, *lengths)
+        optimized(token, torch.tensor([[position]], device="cuda"), *keys, *values)
     torch.cuda.synchronize()
 assert backend.megabake_last_compiled.generated.launch.launch_policy == "megabake_cooperative_table"
 print("decode finished")
@@ -83,7 +78,11 @@ def test_producer_ring_stall_names_the_unreleased_page():
     # X1.1: the MMA warps never release page 0, so the producer warp waits
     # for it on its next lap and reports it.
     completed = _run(
-        MEGABAKE_PRODUCER_WARP="1", MEGABAKE_STALL_INJECT_RING="1", MEGABAKE_STALL_TIMEOUT_S="0.3"
+        MEGABAKE_GEMV="0",
+        MEGABAKE_QUACK_GEMM="0",
+        MEGABAKE_PRODUCER_WARP="1",
+        MEGABAKE_STALL_INJECT_RING="1",
+        MEGABAKE_STALL_TIMEOUT_S="0.3",
     )
     assert completed.returncode != 0
     assert "decode finished" not in completed.stdout
@@ -95,7 +94,12 @@ def test_producer_ring_stall_names_the_unreleased_page():
 
 
 def test_producer_ring_decode_runs_with_checked_waits():
-    completed = _run(MEGABAKE_PRODUCER_WARP="1", MEGABAKE_STALL_TIMEOUT_S="0.3")
+    completed = _run(
+        MEGABAKE_GEMV="0",
+        MEGABAKE_QUACK_GEMM="0",
+        MEGABAKE_PRODUCER_WARP="1",
+        MEGABAKE_STALL_TIMEOUT_S="0.3",
+    )
     assert completed.returncode == 0, completed.stderr[-2000:]
     assert "decode finished" in completed.stdout
     assert "MegaBake stall report" not in completed.stderr

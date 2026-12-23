@@ -122,22 +122,16 @@ class CudaTargetBackend:
     def target_facts_for(self, architecture: str, **facts: Any) -> TargetFacts:
         return target_facts_for(architecture, **facts)
 
-    def supports_norm_absorption(self, target: TargetFacts | None = None) -> bool:
-        from ..catalog import supports_norm_absorption
-
-        return supports_norm_absorption(target)
-
     def cache_key_data(self, target: TargetFacts | None = None) -> Mapping[str, Any]:
         """Generation-time knobs of the CUDA bodies and codegen, and the
         CUTLASS version, that change a kernel beyond its plan."""
         from .platform import cutlass
-        from .runtime_ops import WEIGHT_STREAM_STAGES, producer_ring_pages, producer_warp_enabled
+        from .runtime_ops import producer_ring_pages, producer_warp_enabled
 
         environ = os.environ
         quack = environ.get("MEGABAKE_QUACK_GEMM", "0")
         return {
             "cutlass": str(getattr(cutlass, "__version__", "unknown")),
-            "weight_stream_stages": WEIGHT_STREAM_STAGES,
             "producer_warp": producer_warp_enabled(),
             # quack GEMM bodies (sm90/quack_gemm.py) and their shell knobs.
             "quack_gemm": (
@@ -170,20 +164,10 @@ class CudaTargetBackend:
             ),
             "ring_pages": producer_ring_pages(),
             "stall_inject_ring": environ.get("MEGABAKE_STALL_INJECT_RING"),
-            # Folded norms change the schedule and every GEMM epilogue.
-            "norm_fold": environ.get("MEGABAKE_NORM_FOLD", "0"),
-            # Interval-wide GEMV rows change the q, k and v bodies.
-            "gemv_interval_rows": environ.get("MEGABAKE_GEMV_INTERVAL_ROWS", "1"),
             # Forced split-K changes the selected GEMM bodies.
             "split_k_force": environ.get("MEGABAKE_SPLIT_K_FORCE"),
-            # CTA balancing changes every phase's rotation.
-            "balance_ctas": environ.get("MEGABAKE_BALANCE_CTAS", "0"),
-            # GEMV bodies change the selected bodies of narrow decode GEMMs.
-            "gemv": (
-                environ.get("MEGABAKE_GEMV", "1"),
-                environ.get("MEGABAKE_GEMV_MIN_ROWS"),
-                environ.get("MEGABAKE_GEMV_MAX_ROWS"),
-            ),
+            # Contraction warp-row decode toggle.
+            "gemv": environ.get("MEGABAKE_GEMV", "1"),
         }
 
     def doctor_checks(self, required: str) -> list[Any]:
@@ -198,12 +182,11 @@ class CudaTargetBackend:
         plan: Any,
         output_dir: Path | str | None,
         *,
-        event_schedule: Any | None = None,
-        table: bool = False,
+        table: bool = True,
     ) -> Any:
         from .codegen import emit_cute
 
-        return emit_cute(plan, output_dir, event_schedule=event_schedule, table=table)
+        return emit_cute(plan, output_dir, table=table)
 
     def max_active_clusters(self, generated: Any) -> Any | None:
         from .session import _max_active_clusters
@@ -218,7 +201,6 @@ class CudaTargetBackend:
         *,
         max_active_clusters: Any = None,
         ready: Any = None,
-        work_iterators: Mapping[str, Any] | None = None,
     ) -> Any:
         from .session import CudaRuntimeSession
 
@@ -228,7 +210,6 @@ class CudaTargetBackend:
             input_tensors,
             max_active_clusters=max_active_clusters,
             ready=ready,
-            work_iterators=work_iterators,
         )
 
     def compile_module(self, module: Any, generated: Any, session: Any) -> Any:
@@ -395,7 +376,7 @@ class CudaTargetBackend:
         epoch_stride: int,
         reset_state: Callable[[], None] | None,
     ) -> tuple[float, ...]:
-        from ...compiler import _initial_ready, _input_tensors
+        from ...compiler import _input_tensors
         from ...runtime import DYNAMIC_ADDRESS_RING
 
         state = self.create_session(
@@ -403,41 +384,18 @@ class CudaTargetBackend:
             compiled_kernel.generated,
             _input_tensors(compiled_kernel.plan.graph, graph_inputs),
             max_active_clusters=compiled_kernel.max_active_clusters,
-            ready=_initial_ready(compiled_kernel, torch.cuda.current_stream().device),
-            work_iterators=compiled_kernel.work_iterators,
+            ready=None,
         )
-        if compiled_kernel.event_schedule is not None:
-            state.ready.zero_()
-        else:
-            state.reset_ready()
+        state.reset_ready()
         torch_stream = torch.cuda.current_stream()
-        stream = self.native_stream(torch_stream)
         compiled = compiled_kernel.compiled
-        table_launch = compiled_kernel.generated.launch.launch_policy == "megabake_cooperative_table"
-        fast_path = hasattr(compiled, "generate_execution_args") and hasattr(
-            compiled, "run_compiled_program"
-        )
         epoch = 0
 
         def prepare() -> tuple[Any, ...]:
-            nonlocal epoch
-            if table_launch:
-                return state.prepare_launch(compiled, epoch, torch_stream)
-            arguments = state.arguments(epoch, stream)
-            epoch += epoch_stride
-            if not fast_path:
-                return arguments, arguments, arguments
-            packed = compiled.generate_execution_args(*arguments)
-            execution = packed[0] if isinstance(packed, tuple) and len(packed) == 2 else packed
-            return execution, packed, arguments
+            return state.prepare_launch(compiled, epoch, torch_stream)
 
         def launch(token: tuple[Any, ...]) -> None:
-            if table_launch:
-                state.run_launch(compiled, token, torch_stream)
-            elif fast_path:
-                compiled.run_compiled_program(token[0])
-            else:
-                compiled(*token[0])
+            state.run_launch(compiled, token, torch_stream)
 
         samples: list[float] = []
         # A stateful launch advances its state, so time one launch per reset.
@@ -473,11 +431,6 @@ class CudaTargetBackend:
         return wrap_cudagraph_trees(
             forward, inner_compiled, dynamo_graph, original_context, original_inputs, compiled_kernel
         )
-
-    def graphed(self, function: Callable[..., Any], *args: Any, warmup: int = 2) -> Any:
-        from .cudagraphs import GraphedCall
-
-        return GraphedCall(function, args, max(warmup, 2))
 
     # -- calibration ------------------------------------------------------------
 

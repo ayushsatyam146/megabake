@@ -16,7 +16,6 @@ from megabake import (
 )
 from megabake.bodies import SelectionPolicy, TargetFacts
 from megabake.compiler import _gather_index_is_static
-from megabake.fx_handler.export import capture_exported_program
 from megabake.graph import import_fx
 from megabake.lowering import canonicalize_semantics
 from megabake.regions import form_regions
@@ -24,6 +23,7 @@ from tests.fixtures import (
     SMOLLM_MODEL_NAME,
     SmolLMArchitecture,
     StatefulSmolLMArchitecture,
+    capture_exported,
 )
 
 
@@ -58,7 +58,7 @@ def test_task31_builds_and_emits_complete_smollm_architecture_plan(tmp_path):
             "return_dict": False,
         },
     )
-    capture = capture_exported_program(
+    capture = capture_exported(
         exported,
         args=(input_ids,),
         kwargs={
@@ -116,7 +116,7 @@ def test_task31_builds_and_emits_stateful_smollm_decode_plan(tmp_path):
     model = StatefulSmolLMArchitecture(layers=2, device="cpu", dtype=torch.bfloat16)
     args = _decode_args(model, 2)
     exported = torch.export.export(model, args)
-    capture = capture_exported_program(
+    capture = capture_exported(
         exported,
         args=args,
         model=model,
@@ -160,7 +160,7 @@ def _sliced_projection_graph():
     source = torch.randn(1, 4, 576)
     weight = torch.randn(576, 576)
     exported = torch.export.export(Model(), (source, weight))
-    capture = capture_exported_program(exported, args=(source, weight))
+    capture = capture_exported(exported, args=(source, weight))
     return import_fx(capture.graph, capture.context)
 
 
@@ -194,9 +194,9 @@ def test_task31_plan_search_restores_state_between_runs():
 
     model = StatefulSmolLMArchitecture(layers=1, device="cpu", dtype=torch.bfloat16)
     args = _decode_args(model, 1, factory=torch.zeros)
-    capture = capture_exported_program(torch.export.export(model, args), args=args, model=model)
+    capture = capture_exported(torch.export.export(model, args), args=args, model=model)
     graph = canonicalize_semantics(import_fx(capture.graph, capture.context))
-    graph_inputs = capture.binding_values(args)
+    graph_inputs = capture.lifted_values
     snapshot = _StateSnapshot.create(graph, graph_inputs)
 
     # The two caches the step writes in place; the position stays an input.
@@ -217,7 +217,7 @@ def _table_decode_plan(monkeypatch, counted: str):
     torch.manual_seed(31)
     model = StatefulSmolLMArchitecture(layers=2, device="cpu", dtype=torch.bfloat16)
     args = _decode_args(model, 2)
-    capture = capture_exported_program(
+    capture = capture_exported(
         torch.export.export(model, args), args=args, model=model, model_name=SMOLLM_MODEL_NAME
     )
     graph = form_regions(canonicalize_semantics(import_fx(capture.graph, capture.context)))

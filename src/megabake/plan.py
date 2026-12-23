@@ -8,14 +8,12 @@ from time import monotonic
 from typing import TYPE_CHECKING, Any, Protocol
 
 from .bodies.interface import (
-    AxisExpression,
     BodyConfig,
     ParticipantContract,
     ScratchContract,
     SelectionPolicy,
     TargetFacts,
     TensorLayout,
-    WorkItem,
 )
 from .graph import ComputeGraph
 from .ir import TensorProgram
@@ -30,29 +28,13 @@ class InvalidTileMap(ValueError):
 
 
 @dataclass(frozen=True)
-class AddressSwizzle:
-    """An XOR swizzle of element offsets: bits ``[shift, shift + log2 mask)``
-    of an offset flip by the bits ``shift`` above them. DSL-neutral: a CuTe
-    ``Swizzle``, a Triton or hand-written body can realize it alike."""
-
-    mask: int
-    shift: int
-
-    def apply(self, offset: int) -> int:
-        return offset ^ (((offset >> self.shift) & self.mask) << self.shift)
-
-
-@dataclass(frozen=True)
 class TensorBufferLayout:
-    """A buffer's dtype, row-major shape, element strides, alignment and
-    optional address swizzle, independent of the DSL a body is written in
-    (``cute_shape``/``cute_stride`` give CuTe's column-major order)."""
+    """A buffer's dtype, row-major shape, element strides and alignment."""
 
     dtype: str
     shape: tuple[int, ...]
     strides: tuple[int, ...]
     alignment_bytes: int
-    swizzle: AddressSwizzle | None = None
 
     def __post_init__(self) -> None:
         if len(self.shape) != len(self.strides):
@@ -61,12 +43,6 @@ class TensorBufferLayout:
             raise InvalidTileMap("layout dimensions must be positive")
         if self.alignment_bytes <= 0 or self.alignment_bytes & (self.alignment_bytes - 1):
             raise InvalidTileMap("layout alignment must be a power of two")
-        if self.swizzle is not None and (
-            self.swizzle.mask <= 0
-            or self.swizzle.mask & (self.swizzle.mask - 1)
-            or self.swizzle.shift < 0
-        ):
-            raise InvalidTileMap("XOR address swizzle is invalid")
 
     @classmethod
     def from_contract(cls, layout: TensorLayout) -> TensorBufferLayout:
@@ -89,11 +65,10 @@ class TensorBufferLayout:
         for coordinate, size in zip(coordinates, self.shape, strict=True):
             if not 0 <= coordinate < size:
                 raise InvalidTileMap("coordinates are outside the layout")
-        offset = sum(
+        return sum(
             coordinate * stride
             for coordinate, stride in zip(coordinates, self.strides, strict=True)
         )
-        return self.swizzle.apply(offset) if self.swizzle is not None else offset
 
     def same_dense_memory(self, other: TensorBufferLayout) -> bool:
         """Whether both layouts are row-major and dense over the same number
@@ -105,7 +80,7 @@ class TensorBufferLayout:
                 if size != 1 and actual != stride:
                     return False
                 stride *= size
-            return layout.swizzle is None
+            return True
 
         return (
             self.dtype == other.dtype
@@ -113,61 +88,6 @@ class TensorBufferLayout:
             and dense(self)
             and dense(other)
         )
-
-    def needs_conversion_to(self, other: TensorBufferLayout) -> bool:
-        if self.shape != other.shape and self.same_dense_memory(other):
-            # A GEMM with a fused epilogue stores its consumer's result as
-            # the 2-D GEMM output; consumers read the same memory reshaped.
-            return False
-        if self.dtype != other.dtype or self.shape != other.shape:
-            raise InvalidTileMap("conversion layouts must have the same value domain")
-
-        def normalize(layout):
-            return tuple(
-                stride if size != 1 else 0
-                for stride, size in zip(layout.strides, layout.shape, strict=True)
-            )
-
-        return (normalize(self), self.swizzle) != (normalize(other), other.swizzle)
-
-
-# The names before the core became DSL-neutral (external tests import them).
-CuTeLayout = TensorBufferLayout
-CuTeSwizzle = AddressSwizzle
-
-
-@dataclass(frozen=True)
-class LogicalTile:
-    value_id: str
-    axes: tuple[AxisExpression, ...]
-    layout: TensorBufferLayout
-    origin: tuple[int, ...]
-    shape: tuple[int, ...]
-
-    def element_offset(self, coordinates: Sequence[int]) -> int:
-        if len(coordinates) != len(self.origin):
-            raise InvalidTileMap("coordinates do not match the logical tile rank")
-        for coordinate, begin, extent, size in zip(
-            coordinates,
-            self.origin,
-            self.shape,
-            self.layout.shape,
-            strict=True,
-        ):
-            if not begin <= coordinate < begin + extent or not 0 <= coordinate < size:
-                raise InvalidTileMap("coordinates are outside the logical tile")
-        return self.layout.offset(coordinates)
-
-
-@dataclass(frozen=True)
-class TileAccess:
-    output: LogicalTile
-    inputs: tuple[LogicalTile, ...]
-    reduction_range: tuple[int, int] | None
-
-    @property
-    def work_item(self) -> WorkItem:
-        return WorkItem(self.output.origin, self.reduction_range)
 
 
 @dataclass(frozen=True)
@@ -217,17 +137,6 @@ class UnsupportedRegion:
 
 
 @dataclass(frozen=True)
-class ConversionBody:
-    value_id: str
-    source_region_id: str
-    target_region_id: str
-    source_layout: TensorBufferLayout
-    target_layout: TensorBufferLayout
-    cost_bytes: int
-    dependencies: tuple[str, ...]
-
-
-@dataclass(frozen=True)
 class SelectedBody:
     region_id: str
     source_op_ids: tuple[str, ...]
@@ -245,7 +154,6 @@ class PlanReport:
     selected_region_ids: tuple[str, ...]
     rejections: tuple[RejectionRecord, ...]
     unsupported_regions: tuple[UnsupportedRegion, ...]
-    conversions: tuple[ConversionBody, ...]
 
     @property
     def complete(self) -> bool:
@@ -257,7 +165,6 @@ class BodySelectionPlan:
     selections: tuple[SelectedBody, ...]
     rejections: tuple[RejectionRecord, ...]
     unsupported_regions: tuple[UnsupportedRegion, ...]
-    conversions: tuple[ConversionBody, ...]
     graph: ComputeGraph | None = None
     target: TargetFacts | None = None
     target_options: Any = None
@@ -268,25 +175,7 @@ class BodySelectionPlan:
             tuple(selection.region_id for selection in self.selections),
             self.rejections,
             self.unsupported_regions,
-            self.conversions,
         )
-
-
-@dataclass(frozen=True)
-class TileMap:
-    region_id: str
-    body: BodyConfig
-    participants: ParticipantContract
-    resources: ResourceRequirements
-    output_grid: TileGrid
-    output_layout: TensorBufferLayout
-    input_layouts: tuple[tuple[str, TensorBufferLayout], ...]
-    accesses: tuple[TileAccess, ...]
-    conversion_bodies: tuple[ConversionBody, ...] = ()
-
-    @property
-    def work_items(self) -> tuple[WorkItem, ...]:
-        return tuple(access.work_item for access in self.accesses)
 
 
 @dataclass(frozen=True)
@@ -294,12 +183,10 @@ class KernelPlan:
     selection: BodySelectionPlan
     dependencies: DependencyPlan
     phases: tuple[ScheduledPhase, ...]
-    tile_maps: tuple[TileMap, ...]
     storage: StoragePlan
     launch: LaunchRequirements
     # What the planner decided with the device tree (``mapping.KernelMapping``):
-    # region mappings, the producer's staging, and the cost model's estimate.
-    # None when the launch was planned without a tree.
+    # the producer's staging, and the cost model's estimate.
     mapping: Any = None
 
     @property
@@ -458,7 +345,7 @@ def search_plans(
     budget: SearchBudget | int | None = None,
 ) -> PlanSearchResult:
     from .memory import assign_storage, verify_plan
-    from .planner import enumerate_body_selections, make_tile_maps
+    from .planner import enumerate_body_selections, region_tile_count
     from .schedule import derive_dependencies, make_phase_schedule
 
     if budget is None:
@@ -523,8 +410,9 @@ def search_plans(
             )
             continue
         try:
-            tile_maps = make_tile_maps(selection)
-            maximum_work = max((len(tile_map.accesses) for tile_map in tile_maps), default=0)
+            maximum_work = max(
+                (region_tile_count(selected) for selected in selection.selections), default=0
+            )
             active_blocks = min(
                 (
                     selected.resources.maximum_active_blocks or 1

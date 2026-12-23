@@ -36,7 +36,6 @@
 
 import contextlib
 import os
-from typing import Tuple
 import math
 
 from ..platform import (
@@ -44,9 +43,6 @@ from ..platform import (
     cuda,
     cute,
     cutlass,
-    dsl_user_op,
-    ir,
-    llvm,
     pipeline,
     pipeline_init_arrive,
     pipeline_init_wait,
@@ -119,57 +115,13 @@ Constraints are same as dense_gemm.py:
 """
 
 
-# MegaBake: the slot of the GEMM shared storage's split_arrival that holds
-# the streamed GEMM's tag; the next slot holds its streamed K tiles.
-STREAM_TAG_SLOT = 2
-# Ring mode (ring_pages): the consumers' (page, lap) cursor, in the same
-# slots streaming would use (the two modes exclude each other).
+# Ring mode (ring_pages): the consumers' (page, lap) cursor.
 RING_CURSOR_SLOT = 2
 # Split-K: the count of published non-owner partials (see _reduce_splits).
 # Past the ring's slots (0-1 stall base, 2-3 cursor), so a ring GEMM can split.
 SPLIT_PUBLISHED_SLOT = 4
 # Int32 slots of the GEMM shared storage's split_arrival.
 SPLIT_ARRIVAL_SLOTS = 8
-
-# Diagnostics, off unless MEGABAKE_GEMM_STAMPS=1 (tools/gemm_stages.py): every
-# variant writes globaltimer stamps per (CTA, work item) into one global Int32
-# buffer; the last phase to run each slot leaves its stamps there.
-GEMM_STAMP_CTAS = 160
-GEMM_STAMP_ITEMS = 24
-GEMM_STAMP_FIELDS = 16
-GEMM_STAMP_VARIANTS = 12
-_STAMP_BUFFER = None
-
-
-def gemm_stamp_address() -> int:
-    """The stamp buffer's address (0 without MEGABAKE_GEMM_STAMPS=1)."""
-    global _STAMP_BUFFER
-    import os
-
-    if os.environ.get("MEGABAKE_GEMM_STAMPS") != "1":
-        return 0
-    if _STAMP_BUFFER is None:
-        import torch
-
-        _STAMP_BUFFER = torch.zeros(
-            GEMM_STAMP_VARIANTS * GEMM_STAMP_CTAS * GEMM_STAMP_ITEMS * GEMM_STAMP_FIELDS,
-            dtype=torch.int32,
-            device="cuda",
-        )
-    return _STAMP_BUFFER.data_ptr()
-
-
-def gemm_stamps():
-    """(variant tags, CTAs, items, fields) stamps; fields: 0 producer item
-    start, 1 producer last issue, 2 consumer item start, 3 first stage ready,
-    4 mainloop done, 5 reduction done, 6 store done, 7 variant tag, 8 body
-    entry (item 0), 9 after the pipeline-init CTA sync (item 0), 10 producer
-    issued the item's first TMA load, 11 consumer leaves the body (item 0),
-    12 the consumer item's tile coordinate (m | n << 10 | split << 20), 13 a
-    split owner's MMA threads saw every other split arrive."""
-    return _STAMP_BUFFER.view(
-        GEMM_STAMP_VARIANTS, GEMM_STAMP_CTAS, GEMM_STAMP_ITEMS, GEMM_STAMP_FIELDS
-    )
 
 
 @contextlib.contextmanager
@@ -259,15 +211,8 @@ class HopperWgmmaGemmPersistentKernel:
         direct_store: bool = False,
         epilogues: tuple = (),
         paired: bool = False,
-        stream_stages: int = 0,
-        stamp_address: int = 0,
-        stamp_tag: int = 0,
         ring_pages: int = 0,
         split_spread: bool = False,
-        fold: bool = False,
-        fold_width: int = 0,
-        fold_eps: float = 0.0,
-        fold_slots: int = 0,
     ):
         """
         Initializes the configuration for a Hopper dense GEMM kernel.
@@ -358,15 +303,6 @@ class HopperWgmmaGemmPersistentKernel:
         if paired and tile_shape_mn[0] != 128:
             raise ValueError("paired GEMMs use a 128-row tile")
         self.paired = paired
-        # MegaBake: weight streaming. A table launch may load A (the weight of
-        # a swapAB GEMM) for up to this many leading K tiles of a CTA's first
-        # tile into the pipeline stages before the phase starts, from the
-        # previous grid barrier (preload_table). The phase then initializes
-        # no mbarriers and loads only B for those K tiles. A shared-memory tag
-        # names the GEMM whose stages a CTA loaded.
-        self.stream_stages = stream_stages
-        self.stamp_address = stamp_address
-        self.stamp_tag = stamp_tag
         # MegaBake X1.1/X1.2: a persistent ring of ``ring_pages`` weight pages
         # (64 rows x one K tile of A each) shared by every variant of the
         # launch, with one B slot and one full/empty mbarrier pair per page.
@@ -379,8 +315,8 @@ class HopperWgmmaGemmPersistentKernel:
         # one full and one empty phase per lap, skipped pages included.
         # Split-K items are (tile, K range) pairs: the scheduler's L mode
         # selects the range, so producer and consumers walk the same pages.
-        if ring_pages and (ring_pages % 2 or stream_stages):
-            raise ValueError("ring pages must be even, without streaming")
+        if ring_pages and ring_pages % 2:
+            raise ValueError("ring pages must be even")
         self.ring_pages = ring_pages
         # MegaBake: spread split-K fixup (MEGABAKE_SPLIT_SPREAD). Every split
         # stores its partial and waits until all of its tile's splits have;
@@ -395,21 +331,6 @@ class HopperWgmmaGemmPersistentKernel:
         if split_spread and (splits < 2 or paired or not direct_store):
             raise ValueError("the spread fixup needs an unpaired direct-store split GEMM")
         self.split_spread = split_spread
-        # MegaBake: folded RMSNorm (schedule._fold_norms; per phase, fold mode
-        # 1 or 2 at run time). A producer (mode 1) also stores BF16(h * w),
-        # h its stored output and w the norm weight, where the norm's output
-        # lives, and per token the sum of h ** 2 over the elements it stored
-        # into one FP32 slot per (tile, split). A consumer (mode 2) scales its
-        # accumulators by rsqrt(sum of the token's slots / fold_width +
-        # fold_eps) before its epilogue. Both stage through the epilogue
-        # stages (sC), which direct-store GEMMs leave unused.
-        if fold and (not direct_store or not ring_pages):
-            raise ValueError("a folded norm needs a direct-store ring GEMM")
-        self.fold = fold
-        self.fold_width = fold_width
-        self.fold_eps = fold_eps
-        # The most slots per token of any folded norm of the launch.
-        self.fold_slots = fold_slots
 
         self.ab_stage = None
         self.epi_stage = None
@@ -435,12 +356,6 @@ class HopperWgmmaGemmPersistentKernel:
         self.split_ready_barrier = pipeline.NamedBarrier(
             barrier_id=2, num_threads=self.num_mma_threads + 32
         )
-        # Folded norm consumers: the MMA threads that sum one token's slots,
-        # and the butterfly levels that combine them.
-        self.fold_lanes = max(1, self.num_mma_threads // tile_shape_mn[1])
-        # A spread producer's tokens per split.
-        self.fold_spread_tokens = -(-tile_shape_mn[1] // max(1, splits))
-        self.fold_levels = self.fold_lanes.bit_length() - 1
 
     def _setup_attributes(self):
         """Set up configurations that are dependent on GEMM inputs
@@ -631,8 +546,7 @@ class HopperWgmmaGemmPersistentKernel:
                 cutlass.Int64, self.b_stage * 2
             ]
             # MegaBake: per-CTA scalars: the split-K published count
-            # (SPLIT_PUBLISHED_SLOT), the streamed GEMM's tag and K tiles
-            # (STREAM_TAG_SLOT), or in ring mode the stall base and cursor.
+            # (SPLIT_PUBLISHED_SLOT), or in ring mode the stall base and cursor.
             split_arrival: cute.struct.MemRange[cutlass.Int32, SPLIT_ARRIVAL_SLOTS]
             sA: cute.struct.Align[
                 cute.struct.MemRange[self.a_dtype, cute.cosize(self.a_smem_layout_staged)],
@@ -766,9 +680,7 @@ class HopperWgmmaGemmPersistentKernel:
         bias_address=None,
         c_address=None,
         epilogue_state=None,
-        stream_tag=None,
         publish=None,
-        fold_state=None,
     ):
         """Run one table-launched phase whose TMA descriptors live in global
         memory. ``prepared`` is this variant's ``prepare`` result; the kernel
@@ -777,9 +689,7 @@ class HopperWgmmaGemmPersistentKernel:
         partials, Int32 tile arrival counters, this phase's partial offset,
         its counter offset). Fused epilogues take ``epilogue_state``: a
         callable returning (the phase's epilogue kind, one tuple of extra
-        tensors per epilogue), called after the mainloop. Streaming variants
-        take ``stream_tag``, this phase's nonzero tag: the CTA's pipeline
-        stages are already loaded when ``preload_table`` stored that tag."""
+        tensors per epilogue), called after the mainloop."""
         tensor_bindings, epilogue, tile_sched_params = prepared
         (
             tma_atom_a,
@@ -813,108 +723,8 @@ class HopperWgmmaGemmPersistentKernel:
             bias_address,
             c_address,
             epilogue_state,
-            stream_tag,
             publish,
-            fold_state,
         )
-
-    @cute.jit
-    def preload_table(
-        self,
-        prepared,
-        scratch,
-        tma_descs,
-        rotated_block,
-        stream_tag,
-    ):
-        """Load A of the leading K tiles of this CTA's first tile of a later
-        table phase into the pipeline stages, and tag the stages with that
-        phase's ``stream_tag`` and the number of K tiles loaded (see
-        ``stream_stages``).
-
-        Called by warp 0 when every warp of the CTA has finished its previous
-        body (whose pipeline is drained), with the rotated block index the
-        phase will run with. Each stage expects its full A + B bytes, so it
-        completes once the phase loads B. A must not be written by the
-        launch."""
-        tensor_bindings, _, tile_sched_params = prepared
-        (
-            tma_atom_a,
-            mA_mkl,
-            _,
-            _,
-            _,
-            cta_layout_mnk,
-            a_smem_layout_staged,
-            b_smem_layout_staged,
-        ) = tensor_bindings
-        desc_a, _, _, desc_a2 = tma_descs
-        storage = scratch
-
-        mainloop_pipeline = self._mainloop_pipeline(
-            storage, a_smem_layout_staged, b_smem_layout_staged, cta_layout_mnk
-        )
-        cute.arch.mbarrier_init_fence()
-
-        a_tma_smem_layout_staged = a_smem_layout_staged
-        if cutlass.const_expr(self.paired):
-            a_tma_smem_layout_staged = self._paired_a_smem_layout_staged()
-        sA_tma = storage.sA.get_tensor(
-            a_tma_smem_layout_staged.outer, swizzle=a_tma_smem_layout_staged.inner
-        )
-        gA_mkl = cute.local_tile(mA_mkl, self.a_tma_tile, (None, None, None))
-        cluster_coord_mnk = cta_layout_mnk.get_flat_coord(
-            cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
-        )
-        tAsA, tAgA = cute.nvgpu.cpasync.tma_partition(
-            tma_atom_a,
-            cluster_coord_mnk[1],
-            cute.make_layout(cute.slice_(cta_layout_mnk, (0, None, 0)).shape),
-            cute.group_modes(sA_tma, 0, 2),
-            cute.group_modes(gA_mkl, 0, 2),
-        )
-        block_x, block_y, _ = cute.arch.block_idx()
-        tile_sched = utils.StaticPersistentTileScheduler.create(
-            tile_sched_params, (block_x, block_y, rotated_block), cute.arch.grid_dim()
-        )
-        work_tile = tile_sched.initial_work_tile_info()
-        k_tiles = self._streamed_k_tiles(cute.size(gA_mkl, mode=[3]))
-
-        cute.nvgpu.cpasync.fence_tma_desc_acquire(desc_a)
-        if cutlass.const_expr(self.paired):
-            cute.nvgpu.cpasync.fence_tma_desc_acquire(desc_a2)
-        if work_tile.is_valid_tile:
-            tile_coord_mnl = work_tile.tile_idx
-            tAgA_mkl = tAgA[(None, tile_coord_mnl[0], None, tile_coord_mnl[2])]
-            producer_state = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Producer, self.ab_stage
-            )
-            for k_tile in range(k_tiles):
-                mainloop_pipeline.producer_acquire(producer_state)
-                a_stage = producer_state.index
-                if cutlass.const_expr(self.paired):
-                    a_stage = producer_state.index * 2
-                cute.copy(
-                    tma_atom_a,
-                    tAgA_mkl[(None, producer_state.count)],
-                    tAsA[(None, a_stage)],
-                    tma_bar_ptr=mainloop_pipeline.producer_get_barrier(producer_state),
-                    mcast_mask=0,
-                    tma_desc_ptr=desc_a,
-                )
-                if cutlass.const_expr(self.paired):
-                    cute.copy(
-                        tma_atom_a,
-                        tAgA_mkl[(None, producer_state.count)],
-                        tAsA[(None, a_stage + 1)],
-                        tma_bar_ptr=mainloop_pipeline.producer_get_barrier(producer_state),
-                        mcast_mask=0,
-                        tma_desc_ptr=desc_a2,
-                    )
-                producer_state.advance()
-            # The phase loads A itself from K tile ``k_tiles`` on.
-            storage.split_arrival[STREAM_TAG_SLOT + 1] = k_tiles
-            storage.split_arrival[STREAM_TAG_SLOT] = stream_tag
 
     # ------------------------------------------------------------------
     # Ring mode (X1.1/X1.2)
@@ -1102,10 +912,6 @@ class HopperWgmmaGemmPersistentKernel:
             work_tile = tile_sched.get_current_work()
         return page, lap
 
-    def _streamed_k_tiles(self, k_tile_cnt):
-        """K tiles whose A ``preload_table`` loads for a tile of ``k_tile_cnt``."""
-        return cutlass.min(k_tile_cnt, min(self.ab_stage, self.stream_stages))
-
     def _mainloop_pipeline(
         self,
         storage,
@@ -1193,9 +999,7 @@ class HopperWgmmaGemmPersistentKernel:
         bias_address=None,
         c_address=None,
         epilogue_state=None,
-        stream_tag=None,
         publish=None,
-        fold_state=None,
     ):
         """
         GPU device kernel performing the batched GEMM computation.
@@ -1229,9 +1033,6 @@ class HopperWgmmaGemmPersistentKernel:
         tidx, _, _ = cute.arch.thread_idx()
         warp_idx = cute.arch.warp_idx()
         warp_idx = cute.arch.make_warp_uniform(warp_idx)
-        if cutlass.const_expr(self.stamp_address != 0):
-            if tidx == 0:
-                self._stamp(cutlass.Int32(0), 8)
 
         # MegaBake: phases sharing a barrier interval start their tiles on
         # different CTAs, so the scheduler sees a rotated block index.
@@ -1267,16 +1068,12 @@ class HopperWgmmaGemmPersistentKernel:
         # The enclosing worker owns shared storage for the whole range.
         storage = scratch
 
-        # MegaBake: a streamed phase's stages were loaded, and their
-        # mbarriers initialized, by preload_table; only warp 0 initializes
-        # and produces, so only it reads the tag.
-        streaming = self.stream_stages > 0 and stream_tag is not None
         mainloop_pipeline = self._mainloop_pipeline(
             storage,
             a_smem_layout_staged,
             b_smem_layout_staged,
             cta_layout_mnk,
-            initialize=not streaming and not self.ring_pages,
+            initialize=not self.ring_pages,
         )
         # Ring mode: where this phase's stages start. The previous GEMM
         # phase's MMA threads wrote it before the CTA synchronization that
@@ -1291,11 +1088,6 @@ class HopperWgmmaGemmPersistentKernel:
         ring_stall = cutlass.Int64(0)
         if cutlass.const_expr(self.ring_pages):
             ring_stall = self._ring_stall_base(storage)
-        if cutlass.const_expr(streaming):
-            if warp_idx == 0:
-                if storage.split_arrival[STREAM_TAG_SLOT] != stream_tag:
-                    mainloop_pipeline.sync_object_full.mbarrier_init()
-                    mainloop_pipeline.sync_object_empty.mbarrier_init()
 
         if cutlass.const_expr(self.splits > 1):
             # Split-K: non-owner items whose partials the MMA threads stored
@@ -1388,9 +1180,6 @@ class HopperWgmmaGemmPersistentKernel:
 
         # Cluster wait for barrier init
         pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
-        if cutlass.const_expr(self.stamp_address != 0):
-            if tidx == 0:
-                self._stamp(cutlass.Int32(0), 9)
 
         is_dma_warp_group = warp_group_idx < self.num_dma_warp_groups
         if cutlass.const_expr(self.reallocate_registers):
@@ -1422,11 +1211,7 @@ class HopperWgmmaGemmPersistentKernel:
                 page, lap = ring_page, ring_lap
                 if cutlass.const_expr(self.paired):
                     page, lap = self._ring_align(page, lap)
-                stamp_item = cutlass.Int32(0)
                 while work_tile.is_valid_tile:
-                    if cutlass.const_expr(self.stamp_address != 0):
-                        if tidx == 0:
-                            self._stamp(stamp_item, 0)
                     tile_coord_mnl = work_tile.tile_idx
                     tBgB_nkl = tBgB[(None, tile_coord_mnl[1], None, tile_coord_mnl[2])]
                     for k_tile in cutlass.range(k_tile_cnt, unroll=1):
@@ -1468,31 +1253,14 @@ class HopperWgmmaGemmPersistentKernel:
                             mcast_mask=b_mcast_mask,
                             tma_desc_ptr=desc_b,
                         )
-                        if cutlass.const_expr(self.stamp_address != 0):
-                            if tidx == 0 and k_tile == 0:
-                                self._stamp(stamp_item, 10)
                         if cutlass.const_expr(self.paired):
                             page, lap = self._ring_advance(page, lap, 2)
                         else:
                             page, lap = self._ring_advance(page, lap, 1)
-                    if cutlass.const_expr(self.stamp_address != 0):
-                        if tidx == 0:
-                            self._stamp(stamp_item, 1)
-                        stamp_item = stamp_item + 1
                     tile_sched.advance_to_next_work()
                     work_tile = tile_sched.get_current_work()
             else:
-                # MegaBake: K tiles of the first tile whose A preload_table loaded.
-                if cutlass.const_expr(streaming):
-                    streamed_k_tiles = cutlass.Int32(0)
-                    if storage.split_arrival[STREAM_TAG_SLOT] == stream_tag:
-                        streamed_k_tiles = cutlass.Int32(storage.split_arrival[STREAM_TAG_SLOT + 1])
-
-                stamp_item = cutlass.Int32(0)
                 while work_tile.is_valid_tile:
-                    if cutlass.const_expr(self.stamp_address != 0):
-                        if tidx == 0:
-                            self._stamp(stamp_item, 0)
                     tile_coord_mnl = work_tile.tile_idx
                     tAgA_mkl = tAgA[(None, tile_coord_mnl[0], None, tile_coord_mnl[2])]
                     tBgB_nkl = tBgB[(None, tile_coord_mnl[1], None, tile_coord_mnl[2])]
@@ -1500,12 +1268,8 @@ class HopperWgmmaGemmPersistentKernel:
                     mainloop_producer_state.reset_count()
 
                     for k_tile in range(k_tile_cnt):
-                        load_a = True
-                        if cutlass.const_expr(streaming):
-                            load_a = k_tile >= streamed_k_tiles
-                        if load_a:
-                            # Conditionally wait for AB buffer empty
-                            mainloop_pipeline.producer_acquire(mainloop_producer_state)
+                        # Conditionally wait for AB buffer empty
+                        mainloop_pipeline.producer_acquire(mainloop_producer_state)
                         # Slice to global/shared memref to current k_tile
                         tAgA_k = tAgA_mkl[(None, mainloop_producer_state.count)]
                         a_stage = mainloop_producer_state.index
@@ -1516,30 +1280,29 @@ class HopperWgmmaGemmPersistentKernel:
                         tBgB_k = tBgB_nkl[(None, mainloop_producer_state.count)]
                         tBsB_pipe = tBsB[(None, mainloop_producer_state.index)]
 
-                        if load_a:
-                            # TMA load A/B
+                        # TMA load A/B
+                        cute.copy(
+                            tma_atom_a,
+                            tAgA_k,
+                            tAsA_pipe,
+                            tma_bar_ptr=mainloop_pipeline.producer_get_barrier(
+                                mainloop_producer_state
+                            ),
+                            mcast_mask=a_mcast_mask,
+                            tma_desc_ptr=desc_a,
+                        )
+                        if cutlass.const_expr(self.paired):
+                            # The second A's rows of this tile, into rows 64-127.
                             cute.copy(
                                 tma_atom_a,
                                 tAgA_k,
-                                tAsA_pipe,
+                                tAsA[(None, a_stage + 1)],
                                 tma_bar_ptr=mainloop_pipeline.producer_get_barrier(
                                     mainloop_producer_state
                                 ),
                                 mcast_mask=a_mcast_mask,
-                                tma_desc_ptr=desc_a,
+                                tma_desc_ptr=desc_a2,
                             )
-                            if cutlass.const_expr(self.paired):
-                                # The second A's rows of this tile, into rows 64-127.
-                                cute.copy(
-                                    tma_atom_a,
-                                    tAgA_k,
-                                    tAsA[(None, a_stage + 1)],
-                                    tma_bar_ptr=mainloop_pipeline.producer_get_barrier(
-                                        mainloop_producer_state
-                                    ),
-                                    mcast_mask=a_mcast_mask,
-                                    tma_desc_ptr=desc_a2,
-                                )
                         cute.copy(
                             tma_atom_b,
                             tBgB_k,
@@ -1553,17 +1316,8 @@ class HopperWgmmaGemmPersistentKernel:
 
                         # Mainloop pipeline's producer commit is a NOP
                         mainloop_pipeline.producer_commit(mainloop_producer_state)
-                        if cutlass.const_expr(self.stamp_address != 0):
-                            if tidx == 0 and k_tile == 0:
-                                self._stamp(stamp_item, 10)
                         mainloop_producer_state.advance()
 
-                    if cutlass.const_expr(self.stamp_address != 0):
-                        if tidx == 0:
-                            self._stamp(stamp_item, 1)
-                        stamp_item = stamp_item + 1
-                    if cutlass.const_expr(streaming):
-                        streamed_k_tiles = cutlass.Int32(0)
                     tile_sched.advance_to_next_work()
                     work_tile = tile_sched.get_current_work()
 
@@ -1743,7 +1497,6 @@ class HopperWgmmaGemmPersistentKernel:
                     (None, None, None),
                 )
 
-            stamp_item = cutlass.Int32(0)
             page, lap = ring_page, ring_lap
             if cutlass.const_expr(self.ring_pages and self.paired):
                 if work_tile.is_valid_tile:
@@ -1752,27 +1505,8 @@ class HopperWgmmaGemmPersistentKernel:
                         with cute.arch.elect_one():
                             cute.arch.mbarrier_arrive(ring_empty + page)
                         page, lap = self._ring_advance(page, lap, 1)
-            fold_words = None
-            if cutlass.const_expr(self.fold):
-                # Folded norm consumer: the tokens' scales, while the first
-                # page's B loads.
-                fold_words = self._fold_words(storage)
-                if work_tile.is_valid_tile:
-                    self._fold_scales(
-                        fold_words,
-                        fold_state,
-                        tidx - self.num_dma_warp_groups * self.num_threads_per_warp_group,
-                    )
             while work_tile.is_valid_tile:
                 tile_coord_mnl = work_tile.tile_idx
-                if cutlass.const_expr(self.stamp_address != 0):
-                    if tidx == self.num_dma_warp_groups * self.num_threads_per_warp_group:
-                        self._stamp(stamp_item, 2)
-                        self._stamp_value(
-                            stamp_item,
-                            12,
-                            tile_coord_mnl[0] + tile_coord_mnl[1] * 1024 + tile_coord_mnl[2] * 1048576,
-                        )
                 if cutlass.const_expr(self.direct_store and self.splits > 1):
                     # The split index is not a C coordinate; set after the reduction.
                     gC_mnl_slice = gC_direct[
@@ -1818,9 +1552,6 @@ class HopperWgmmaGemmPersistentKernel:
                     for k_tile in range(prologue_mma_cnt):
                         # Wait for TMA copies to complete
                         mainloop_pipeline.consumer_wait(mainloop_consumer_read_state)
-                        if cutlass.const_expr(self.stamp_address != 0):
-                            if tidx == self.num_dma_warp_groups * self.num_threads_per_warp_group:
-                                self._stamp(stamp_item, 3)
                         # WGMMA
                         for k_block_idx in cutlass.range_constexpr(num_k_blocks):
                             k_block_coord = (
@@ -1872,9 +1603,6 @@ class HopperWgmmaGemmPersistentKernel:
                         mainloop_pipeline.consumer_release(mainloop_consumer_release_state)
                         mainloop_consumer_release_state.advance()
 
-                if cutlass.const_expr(self.stamp_address != 0):
-                    if tidx == self.num_dma_warp_groups * self.num_threads_per_warp_group:
-                        self._stamp(stamp_item, 4)
                 run_epilogue = True
                 if cutlass.const_expr(self.split_spread):
                     self._reduce_spread(
@@ -1884,7 +1612,6 @@ class HopperWgmmaGemmPersistentKernel:
                         tidx - self.num_dma_warp_groups * self.num_threads_per_warp_group,
                         storage.split_arrival.data_ptr(),
                         split_state,
-                        stamp_item,
                         gC_mnl_slice,
                         thr_copy_r2s,
                         size_tRS_rD,
@@ -1892,8 +1619,6 @@ class HopperWgmmaGemmPersistentKernel:
                         c_extent,
                         epilogue_state,
                         c_address,
-                        fold_words,
-                        fold_state,
                     )
                     run_epilogue = False
                 elif cutlass.const_expr(self.splits > 1):
@@ -1904,7 +1629,6 @@ class HopperWgmmaGemmPersistentKernel:
                         tidx - self.num_dma_warp_groups * self.num_threads_per_warp_group,
                         storage.split_arrival.data_ptr(),
                         split_state,
-                        stamp_item,
                     )
                     # Every split's result lands in C's single L slice.
                     if cutlass.const_expr(not self.direct_store):
@@ -1912,9 +1636,6 @@ class HopperWgmmaGemmPersistentKernel:
                             (None, None, tile_coord_mnl[0], tile_coord_mnl[1], 0)
                         ]
 
-                if cutlass.const_expr(self.stamp_address != 0):
-                    if tidx == self.num_dma_warp_groups * self.num_threads_per_warp_group:
-                        self._stamp(stamp_item, 5)
                 if cutlass.const_expr(self.paired):
                     if run_epilogue:
                         self._store_paired_tile(
@@ -1925,8 +1646,6 @@ class HopperWgmmaGemmPersistentKernel:
                             c_address,
                             c_extent,
                             epilogue_state,
-                            fold_words,
-                            fold_state,
                         )
                 else:
                     if run_epilogue:
@@ -1951,9 +1670,6 @@ class HopperWgmmaGemmPersistentKernel:
                             c_extent,
                             epilogue_state,
                             c_address,
-                            fold_words,
-                            fold_state,
-                            tidx - self.num_dma_warp_groups * self.num_threads_per_warp_group,
                         )
 
                 if cutlass.const_expr(publish is not None and self.direct_store):
@@ -1973,10 +1689,6 @@ class HopperWgmmaGemmPersistentKernel:
                                 sem="release",
                                 scope="gpu",
                             )
-                if cutlass.const_expr(self.stamp_address != 0):
-                    if tidx == self.num_dma_warp_groups * self.num_threads_per_warp_group:
-                        self._stamp(stamp_item, 6)
-                    stamp_item = stamp_item + 1
                 tile_sched.advance_to_next_work()
                 work_tile = tile_sched.get_current_work()
 
@@ -1985,9 +1697,6 @@ class HopperWgmmaGemmPersistentKernel:
                 if tidx == self.num_dma_warp_groups * self.num_threads_per_warp_group:
                     storage.split_arrival[RING_CURSOR_SLOT] = page
                     storage.split_arrival[RING_CURSOR_SLOT + 1] = lap
-            if cutlass.const_expr(self.stamp_address != 0):
-                if tidx == self.num_dma_warp_groups * self.num_threads_per_warp_group:
-                    self._stamp(cutlass.Int32(0), 11)
             if cutlass.const_expr(not self.direct_store):
                 tma_store_pipeline.producer_tail()
                 # MegaBake: the tail only waits until shared memory has been
@@ -1999,52 +1708,6 @@ class HopperWgmmaGemmPersistentKernel:
                     cute.arch.fence_proxy("async.global")
 
     @cute.jit
-    def _stamp(self, item, field):
-        """Write one diagnostic stamp for this CTA's work item (one thread)."""
-        if cutlass.const_expr(self.stamp_address != 0):
-            slot = (
-                (self.stamp_tag % GEMM_STAMP_VARIANTS * GEMM_STAMP_CTAS + cute.arch.block_idx()[2])
-                * GEMM_STAMP_ITEMS
-                + cutlass.min(item, cutlass.Int32(GEMM_STAMP_ITEMS - 1))
-            ) * GEMM_STAMP_FIELDS
-            stamps = cute.make_tensor(
-                cute.make_ptr(
-                    cutlass.Int32,
-                    cutlass.Int64(self.stamp_address),
-                    cute.AddressSpace.gmem,
-                    assumed_align=4,
-                ),
-                cute.make_layout(
-                    GEMM_STAMP_VARIANTS * GEMM_STAMP_CTAS * GEMM_STAMP_ITEMS * GEMM_STAMP_FIELDS
-                ),
-            )
-            stamps[slot + field] = cute.arch.globaltimer_lo().to(cutlass.Int32)
-            if field == 8:
-                stamps[slot + 7] = cutlass.Int32(self.stamp_tag)
-
-    @cute.jit
-    def _stamp_value(self, item, field, value):
-        """Write one diagnostic value for this CTA's work item (one thread)."""
-        if cutlass.const_expr(self.stamp_address != 0):
-            slot = (
-                (self.stamp_tag % GEMM_STAMP_VARIANTS * GEMM_STAMP_CTAS + cute.arch.block_idx()[2])
-                * GEMM_STAMP_ITEMS
-                + cutlass.min(item, cutlass.Int32(GEMM_STAMP_ITEMS - 1))
-            ) * GEMM_STAMP_FIELDS
-            stamps = cute.make_tensor(
-                cute.make_ptr(
-                    cutlass.Int32,
-                    cutlass.Int64(self.stamp_address),
-                    cute.AddressSpace.gmem,
-                    assumed_align=4,
-                ),
-                cute.make_layout(
-                    GEMM_STAMP_VARIANTS * GEMM_STAMP_CTAS * GEMM_STAMP_ITEMS * GEMM_STAMP_FIELDS
-                ),
-            )
-            stamps[slot + field] = cutlass.Int32(value)
-
-    @cute.jit
     def _reduce_splits(
         self,
         accumulators,
@@ -2053,7 +1716,6 @@ class HopperWgmmaGemmPersistentKernel:
         mma_thread,
         arrival_flag,
         split_state,
-        stamp_item,
     ):
         """Fixed-owner split-K. The tile's last split (the latest work item in
         every CTA's static order: L is the scheduler's slowest mode) owns it.
@@ -2074,9 +1736,6 @@ class HopperWgmmaGemmPersistentKernel:
         owner = split == self.splits - 1
         if owner:
             self.split_ready_barrier.arrive_and_wait()
-            if cutlass.const_expr(self.stamp_address != 0):
-                if mma_thread == 0:
-                    self._stamp(stamp_item, 13)
             first = partial_base + tile * self.splits * tile_elements + mma_thread
             for index in cutlass.range_constexpr(count):
                 total = cutlass.Float32(0.0)
@@ -2120,7 +1779,6 @@ class HopperWgmmaGemmPersistentKernel:
         mma_thread,
         arrival_flag,
         split_state,
-        stamp_item,
         gC_mnl_slice,
         thr_copy_r2s,
         size_tRS_rD: cutlass.Constexpr,
@@ -2128,8 +1786,6 @@ class HopperWgmmaGemmPersistentKernel:
         c_extent,
         epilogue_state,
         c_address,
-        fold_words=None,
-        fold_state=None,
     ):
         """Spread split-K fixup (see ``split_spread``). Partials are
         element-major in the epilogue's register order (``tRS_rAcc``), so a
@@ -2163,53 +1819,22 @@ class HopperWgmmaGemmPersistentKernel:
                     scope="cta",
                 )
         self.split_ready_barrier.arrive_and_wait()
-        if cutlass.const_expr(self.stamp_address != 0):
-            if mma_thread == 0:
-                self._stamp(stamp_item, 13)
         if cutlass.const_expr(len(self.epilogues) > 0):
             epilogue_state = epilogue_state()
         epi_coordinates = thr_copy_r2s.partition_S(cute.make_identity_tensor(self.epi_tile))
         epi_columns = self.tile_shape_mnk[1] // self.epi_tile[1]
-        fold_mode = cutlass.Int32(0)
-        fold = None
-        if cutlass.const_expr(self.fold):
-            fold = fold_state()
-            fold_mode = fold[0]
-            self._fold_clear(fold_words, fold_mode, mma_thread)
-        if cutlass.const_expr(self.fold):
-            if fold_mode == 1:
-                # A folded norm's producer: split s takes the tile's tokens
-                # [s * T, (s + 1) * T) for every feature instead, so each
-                # token's sum of squares over the tile is one split's.
-                self._spread_tokens(
-                    tRS_rAcc, partials, first, tile_elements, split, epi_coordinates,
-                    epi_columns, size_tRS_rD, tile_coord_mnl, bias_address, c_extent,
-                    epilogue_state, c_address, gC_mnl_slice, fold_words, fold,
-                )
-                self._fold_sums(
-                    fold_words, fold, mma_thread, tile_coord_mnl, c_extent,
-                    mma_thread // self.fold_spread_tokens == split,
-                )
-            else:
-                self._spread_slices(
-                    tRS_rAcc, partials, first, tile_elements, split, per, epi_coordinates,
-                    epi_columns, size_tRS_rD, tile_coord_mnl, bias_address, c_extent,
-                    epilogue_state, c_address, gC_mnl_slice, fold_words, fold, fold_mode,
-                )
-        else:
-            self._spread_slices(
-                tRS_rAcc, partials, first, tile_elements, split, per, epi_coordinates,
-                epi_columns, size_tRS_rD, tile_coord_mnl, bias_address, c_extent,
-                epilogue_state, c_address, gC_mnl_slice, fold_words, fold, fold_mode,
-            )
+        self._spread_slices(
+            tRS_rAcc, partials, first, tile_elements, split, per, epi_coordinates,
+            epi_columns, size_tRS_rD, tile_coord_mnl, bias_address, c_extent,
+            epilogue_state, c_address, gC_mnl_slice,
+        )
         # Reconverge before the next tile's wgmma (see _store_tile).
         self.epilog_sync_barrier.arrive_and_wait()
 
     @cute.jit
     def _spread_element(
         self, value, index, epi_coordinates, epi_columns, size_tRS_rD, tile_coord_mnl,
-        bias_address, c_extent, epilogue_state, c_address, gC_mnl_slice, fold_words, fold,
-        fold_mode,
+        bias_address, c_extent, epilogue_state, c_address, gC_mnl_slice,
     ):
         """Store slot ``index`` of this thread's tile (its summed ``value``)
         through the epilogue (bias, fused kinds, bounds)."""
@@ -2219,9 +1844,6 @@ class HopperWgmmaGemmPersistentKernel:
         column = epi_idx % epi_columns * self.epi_tile[1] + coordinate[1]
         feature = tile_coord_mnl[0] * self.tile_shape_mnk[0] + row
         token = tile_coord_mnl[1] * self.tile_shape_mnk[1] + column
-        if cutlass.const_expr(self.fold):
-            if fold_mode == 2:
-                value = value * fold_words[column]
         if cutlass.const_expr(self.bias_features > 0):
             bias = cute.make_tensor(
                 cute.make_ptr(
@@ -2240,21 +1862,17 @@ class HopperWgmmaGemmPersistentKernel:
                 out,
                 cutlass.Int32(feature < c_extent[0] and token < c_extent[1]),
             )
-            if cutlass.const_expr(self.fold):
-                self._fold_store(fold_words, fold, out, row, column, feature, token, c_extent)
         elif feature < c_extent[0] and token < c_extent[1]:
             out = self._apply_epilogue(
                 value.to(self.c_dtype), value, value, token, feature, epilogue_state
             )
             gC_mnl_slice[row, column] = out
-            if cutlass.const_expr(self.fold):
-                self._fold_store(fold_words, fold, out, row, column, feature, token, c_extent)
 
     @cute.jit
     def _spread_slices(
         self, tRS_rAcc, partials, first, tile_elements, split, per: cutlass.Constexpr,
         epi_coordinates, epi_columns, size_tRS_rD, tile_coord_mnl, bias_address, c_extent,
-        epilogue_state, c_address, gC_mnl_slice, fold_words, fold, fold_mode,
+        epilogue_state, c_address, gC_mnl_slice,
     ):
         """Split s sums and stores slots [s * per, (s + 1) * per) of every
         thread (see _reduce_spread)."""
@@ -2282,49 +1900,8 @@ class HopperWgmmaGemmPersistentKernel:
                 index = cutlass.min(index, cutlass.Int32(count - 1))
             self._spread_element(
                 totals[j], index, epi_coordinates, epi_columns, size_tRS_rD, tile_coord_mnl,
-                bias_address, c_extent, epilogue_state, c_address, gC_mnl_slice, fold_words,
-                fold, fold_mode,
+                bias_address, c_extent, epilogue_state, c_address, gC_mnl_slice,
             )
-
-    @cute.jit
-    def _spread_tokens(
-        self, tRS_rAcc, partials, first, tile_elements, split, epi_coordinates, epi_columns,
-        size_tRS_rD, tile_coord_mnl, bias_address, c_extent, epilogue_state, c_address,
-        gC_mnl_slice, fold_words, fold,
-    ):
-        """Split s sums and stores the slots of every thread whose token is
-        one of the tile's [s * T, (s + 1) * T), T = fold_spread_tokens. Each
-        element still sums every split's partial in split order."""
-        count = cute.size(tRS_rAcc)
-        totals = cute.make_rmem_tensor(cute.make_layout(count), self.acc_dtype)
-        for index in cutlass.range_constexpr(count):
-            epi_idx = index // size_tRS_rD
-            column = (
-                epi_idx % epi_columns * self.epi_tile[1]
-                + epi_coordinates[index % size_tRS_rD][1]
-            )
-            total = cutlass.Float32(0.0)
-            if column // self.fold_spread_tokens == split:
-                for other in cutlass.range_constexpr(self.splits):
-                    total = total + cute.arch.load(
-                        partials.iterator + first + other * tile_elements
-                        + index * self.num_mma_threads,
-                        cutlass.Float32,
-                        cop="cg",
-                    )
-            totals[index] = total
-        for index in cutlass.range_constexpr(count):
-            epi_idx = index // size_tRS_rD
-            column = (
-                epi_idx % epi_columns * self.epi_tile[1]
-                + epi_coordinates[index % size_tRS_rD][1]
-            )
-            if column // self.fold_spread_tokens == split:
-                self._spread_element(
-                    totals[index], index, epi_coordinates, epi_columns, size_tRS_rD,
-                    tile_coord_mnl, bias_address, c_extent, epilogue_state, c_address,
-                    gC_mnl_slice, fold_words, fold, cutlass.Int32(1),
-                )
 
     @cute.jit
     def _store_tile(
@@ -2349,19 +1926,10 @@ class HopperWgmmaGemmPersistentKernel:
         c_extent=None,
         epilogue_state=None,
         c_address=None,
-        fold_words=None,
-        fold_state=None,
-        mma_thread=None,
     ):
         # Epilogue
         if cutlass.const_expr(len(self.epilogues) > 0):
             epilogue_state = epilogue_state()
-        fold_mode = cutlass.Int32(0)
-        fold = None
-        if cutlass.const_expr(self.fold):
-            fold = fold_state()
-            fold_mode = fold[0]
-            self._fold_clear(fold_words, fold_mode, mma_thread)
         tCgC_for_tma_partition = cute.zipped_divide(gC_mnl_slice, self.epi_tile)
 
         # thread(b)lock-partition for (s)mem to (g)mem copy (bSG_)
@@ -2396,15 +1964,6 @@ class HopperWgmmaGemmPersistentKernel:
             # Copy from accumulators to D registers
             for epi_v in cutlass.range_constexpr(size_tRS_rD):
                 tRS_rD[epi_v] = tRS_rAcc[epi_idx * size_tRS_rD + epi_v]
-            if cutlass.const_expr(self.fold):
-                # A folded norm's consumer scales each token's accumulators.
-                if fold_mode == 2:
-                    fold_m, fold_n = epi_tile_layout.get_hier_coord(epi_idx)
-                    for epi_v in cutlass.range_constexpr(size_tRS_rD):
-                        coordinate = epi_coordinates[epi_v]
-                        tRS_rD[epi_v] = tRS_rD[epi_v] * fold_words[
-                            fold_n * self.epi_tile[1] + coordinate[1]
-                        ]
             if cutlass.const_expr(self.bias_features > 0):
                 # addmm: add the output feature's bias in FP32, then round once.
                 epi_m, epi_n = epi_tile_layout.get_hier_coord(epi_idx)
@@ -2447,11 +2006,6 @@ class HopperWgmmaGemmPersistentKernel:
                             tRS_rD_out[epi_v],
                             cutlass.Int32(feature < c_extent[0] and token < c_extent[1]),
                         )
-                        if cutlass.const_expr(self.fold):
-                            self._fold_store(
-                                fold_words, fold, tRS_rD_out[epi_v],
-                                row, column, feature, token, c_extent,
-                            )
                     elif feature < c_extent[0] and token < c_extent[1]:
                         # swapAB: CUTLASS rows are the source GEMM's columns.
                         out = self._apply_epilogue(
@@ -2463,11 +2017,6 @@ class HopperWgmmaGemmPersistentKernel:
                             epilogue_state,
                         )
                         gC_mnl_slice[row, column] = out
-                        if cutlass.const_expr(self.fold):
-                            self._fold_store(
-                                fold_words, fold, out,
-                                row, column, feature, token, c_extent,
-                            )
                 continue
 
             # Copy from D registers to shared memory
@@ -2498,8 +2047,6 @@ class HopperWgmmaGemmPersistentKernel:
 
             self.epilog_sync_barrier.arrive_and_wait()
 
-        if cutlass.const_expr(self.fold):
-            self._fold_sums(fold_words, fold, mma_thread, tile_coord_mnl, c_extent)
         if cutlass.const_expr(self.direct_store):
             # MegaBake: reconverge the MMA warpgroup after its per-element
             # stores before the next tile's wgmma.
@@ -2515,16 +2062,11 @@ class HopperWgmmaGemmPersistentKernel:
         c_address,
         c_extent,
         epilogue_state,
-        fold_words=None,
-        fold_state=None,
     ):
         """Store one paired tile from registers: output feature f of the tile
         combines row f of the first product (accumulator rows 0-63) with row
         f of the second (rows 64-127) through the fused epilogue."""
         epilogue_state = epilogue_state()
-        fold_mode = cutlass.Int32(0)
-        if cutlass.const_expr(self.fold):
-            fold_mode = fold_state()[0]
         # swapAB writes C^T, so C is M-major: features are contiguous.
         out = cute.make_tensor(
             cute.make_ptr(self.c_dtype, c_address, cute.AddressSpace.gmem, assumed_align=16),
@@ -2549,12 +2091,6 @@ class HopperWgmmaGemmPersistentKernel:
                 if feature < c_extent[0] and token < c_extent[1]:
                     first = tRS_rAcc[epi_n * size_tRS_rD + epi_v]
                     second = tRS_rAcc[(epi_columns + epi_n) * size_tRS_rD + epi_v]
-                    if cutlass.const_expr(self.fold):
-                        # A folded norm's consumer scales both products.
-                        if fold_mode == 2:
-                            scale = fold_words[epi_n * self.epi_tile[1] + coordinate[1]]
-                            first = first * scale
-                            second = second * scale
                     out[feature, token] = self._apply_epilogue(
                         first.to(self.c_dtype),
                         first,
@@ -2565,108 +2101,6 @@ class HopperWgmmaGemmPersistentKernel:
                     )
         # Reconverge before the next tile's wgmma (see _store_tile).
         self.epilog_sync_barrier.arrive_and_wait()
-
-    def _fold_words(self, storage):
-        """The epilogue stages as FP32 words: a folded norm consumer's token
-        scales, or its producer's tile of squares (feature-major)."""
-        # codegen checks that the stages hold a tile of FP32 squares.
-        words = self.tile_shape_mnk[0] * self.tile_shape_mnk[1]
-        return cute.make_tensor(
-            cute.make_ptr(
-                cutlass.Float32,
-                storage.sC.data_ptr().toint(),
-                cute.AddressSpace.smem,
-                assumed_align=16,
-            ),
-            cute.make_layout(words),
-        )
-
-    @cute.jit
-    def _fold_scales(self, fold_words, fold_state, mma_thread):
-        """Consumer (mode 2): rsqrt(mean of h ** 2 + eps) of every token of
-        the tile into fold_words, from the producer's slots in their fixed
-        order (the token's lanes sum consecutive runs, then pairwise)."""
-        mode, partials, base, count, _, _ = fold_state()
-        lanes = self.fold_lanes
-        per = -(-self.fold_slots // lanes)
-        if mode == 2:
-            token = mma_thread // lanes
-            part = mma_thread % lanes
-            # Every slot's load is issued before the first add (one L2
-            # round trip; a loop waited once per few slots: +40 us per
-            # interval at batch 64), then the sums run in slot order.
-            first = base + token * count + part * per
-            last = base + token * count + count - 1
-            values = cute.make_rmem_tensor(cute.make_layout(per), cutlass.Float32)
-            for j in cutlass.range_constexpr(per):
-                values[j] = cute.arch.load(
-                    partials.iterator + cutlass.min(first + j, last), cutlass.Float32, cop="cg"
-                )
-            total = cutlass.Float32(0.0)
-            for j in cutlass.range_constexpr(per):
-                if part * per + j < count:
-                    total = total + values[j]
-            for level in cutlass.range_constexpr(self.fold_levels):
-                total = total + cute.arch.shuffle_sync_bfly(total, offset=1 << level)
-            if part == 0:
-                fold_words[token] = cute.rsqrt(
-                    total / cutlass.Float32(self.fold_width) + cutlass.Float32(self.fold_eps)
-                )
-            self.epilog_sync_barrier.arrive_and_wait()
-
-    @cute.jit
-    def _fold_clear(self, fold_words, fold_mode, mma_thread):
-        """Producer (mode 1): zero the tile of squares before the stores."""
-        if fold_mode == 1:
-            words = self.tile_shape_mnk[0] * self.tile_shape_mnk[1]
-            for i in cutlass.range_constexpr(words // self.num_mma_threads):
-                fold_words[mma_thread + i * self.num_mma_threads] = cutlass.Float32(0.0)
-            self.epilog_sync_barrier.arrive_and_wait()
-
-    @cute.jit
-    def _fold_store(self, fold_words, fold, out, row, column, feature, token, c_extent):
-        """Producer (mode 1): BF16(h * w) where the norm's output lives, and
-        h ** 2 into the tile of squares, for one stored element h. ``fold``
-        is the phase's fold_state()."""
-        fold_mode, _, _, _, weight_address, folded_address = fold
-        if fold_mode == 1:
-            h = out.to(cutlass.Float32)
-            weight = cute.make_tensor(
-                cute.make_ptr(cutlass.BFloat16, weight_address, cute.AddressSpace.gmem, assumed_align=2),
-                cute.make_layout(c_extent[0]),
-            )
-            inside = feature < c_extent[0] and token < c_extent[1]
-            store_bf16_if(
-                folded_address
-                + (cutlass.Int64(feature) + cutlass.Int64(token) * c_extent[0]) * 2,
-                (h * weight[cutlass.min(feature, c_extent[0] - 1)].to(cutlass.Float32)).to(
-                    cutlass.BFloat16
-                ),
-                cutlass.Int32(inside),
-            )
-            if inside:
-                fold_words[row * self.tile_shape_mnk[1] + column] = h * h
-
-    @cute.jit
-    def _fold_sums(self, fold_words, fold, mma_thread, tile_coord_mnl, c_extent, owned=True):
-        """Producer (mode 1): each token's sum of squares over the tile's
-        features, in feature order, into the token's slot of this tile
-        (``owned``: this CTA stored the token's elements)."""
-        fold_mode, partials, base, count, _, _ = fold
-        if fold_mode == 1:
-            self.epilog_sync_barrier.arrive_and_wait()
-            tokens = self.tile_shape_mnk[1]
-            if mma_thread < tokens:
-                total = cutlass.Float32(0.0)
-                for feature in cutlass.range_constexpr(self.tile_shape_mnk[0]):
-                    total = total + fold_words[feature * tokens + mma_thread]
-                token = tile_coord_mnl[1] * tokens + mma_thread
-                if token < c_extent[1] and owned:
-                    cute.arch.store(
-                        partials.iterator + base + token * count + tile_coord_mnl[0],
-                        total,
-                        cop="cg",
-                    )
 
     @cute.jit
     def _apply_epilogue(self, plain, accumulator, accumulator_1, token, feature, epilogue_state):
@@ -2965,155 +2399,3 @@ class HopperWgmmaGemmPersistentKernel:
         )
         return tma_atom, tma_tensor
 
-    @staticmethod
-    def is_valid_dtypes(
-        a_dtype: type[cutlass.Numeric],
-        b_dtype: type[cutlass.Numeric],
-        acc_dtype: type[cutlass.Numeric],
-        c_dtype: type[cutlass.Numeric],
-        a_major: str,
-        b_major: str,
-    ) -> bool:
-        """
-        Check if the dtypes are valid
-
-        :param a_dtype: The data type of tensor A
-        :type a_dtype: Type[cutlass.Numeric]
-        :param b_dtype: The data type of tensor B
-        :type b_dtype: Type[cutlass.Numeric]
-        :param acc_dtype: The data type of the accumulator
-        :type acc_dtype: Type[cutlass.Numeric]
-        :param c_dtype: The data type of the output tensor
-        :type c_dtype: Type[cutlass.Numeric]
-        :param a_major: major mode of tensor A
-        :type a_major: str
-        :param b_major: major mode of tensor B
-        :type b_major: str
-
-        :return: True if the dtypes are valid, False otherwise
-        :rtype: bool
-        """
-        is_valid = True
-
-        valid_ab_dtypes = {
-            cutlass.Float16,
-            cutlass.Float8E4M3FN,
-            cutlass.Float8E5M2,
-            cutlass.Uint8,
-            cutlass.Int8,
-        }
-        if a_dtype not in valid_ab_dtypes:
-            is_valid = False
-        if b_dtype not in valid_ab_dtypes:
-            is_valid = False
-
-        # make sure a_dtype == b_dtype for Float16
-        if a_dtype.width == 16 and a_dtype != b_dtype:
-            is_valid = False
-        if a_dtype.width != b_dtype.width:
-            is_valid = False
-        if not a_dtype.is_same_kind(b_dtype):
-            is_valid = False
-
-        # for 8-bit types, this implementation only supports k-major layout
-        if (a_dtype.width == 8 and a_major != "k") or (b_dtype.width == 8 and b_major != "k"):
-            is_valid = False
-
-        # Define compatibility mapping between accumulator type and AB type
-        acc_ab_compatibility = {
-            cutlass.Float32: {
-                cutlass.Float16,
-                cutlass.Float8E4M3FN,
-                cutlass.Float8E5M2,
-            },
-            cutlass.Float16: {
-                cutlass.Float16,
-                cutlass.Float8E4M3FN,
-                cutlass.Float8E5M2,
-            },
-            cutlass.Int32: {cutlass.Uint8, cutlass.Int8},
-        }
-        # Check compatibility between accumulator type and A type
-        if a_dtype not in acc_ab_compatibility[acc_dtype]:
-            is_valid = False
-
-        # Define compatibility mapping between accumulator type and C type
-        acc_c_compatibility = {
-            cutlass.Float32: {
-                cutlass.Float32,
-                cutlass.Float16,
-                cutlass.Float8E4M3FN,
-                cutlass.Float8E5M2,
-            },
-            cutlass.Float16: {
-                cutlass.Float32,
-                cutlass.Float16,
-                cutlass.Float8E4M3FN,
-                cutlass.Float8E5M2,
-            },
-            cutlass.Int32: {
-                cutlass.Float32,
-                cutlass.Float16,
-                cutlass.Int32,
-                cutlass.Int8,
-                cutlass.Uint8,
-            },
-        }
-        # Check compatibility between accumulator type and C type
-        if c_dtype not in acc_c_compatibility[acc_dtype]:
-            is_valid = False
-
-        return is_valid
-
-    @staticmethod
-    def is_valid_tensor_alignment(
-        m: int,
-        n: int,
-        k: int,
-        l: int,
-        ab_dtype: type[cutlass.Numeric],
-        c_dtype: type[cutlass.Numeric],
-        a_major: str,
-        b_major: str,
-        c_major: str,
-    ) -> bool:
-        """
-        Check if the tensor alignment is valid
-
-        :param m: The number of rows in the A tensor
-        :type m: int
-        :param n: The number of columns in the B tensor
-        :type n: int
-        :param k: The number of columns in the A tensor
-        :type k: int
-        :param l: The number of columns in the C tensor
-        :type l: int
-        :param ab_dtype: The data type of the A and B operands
-        :type ab_dtype: Type[cutlass.Numeric]
-        :param c_dtype: The data type of the output tensor
-        :type c_dtype: Type[cutlass.Numeric]
-        :param a_major: The major axis of the A tensor
-        :type a_major: str
-        :param b_major: The major axis of the B tensor
-        :type b_major: str
-        :param c_major: The major axis of the C tensor
-        :type c_major: str
-
-        :return: True if the problem shape is valid, False otherwise
-        :rtype: bool
-        """
-        is_valid = True
-
-        def check_contigous_16B_alignment(dtype, is_mode0_major, tensor_shape):
-            major_mode_idx = 0 if is_mode0_major else 1
-            num_major_elements = tensor_shape[major_mode_idx]
-            num_contiguous_elements = 16 * 8 // dtype.width
-            return num_major_elements % num_contiguous_elements == 0
-
-        if (
-            not check_contigous_16B_alignment(ab_dtype, a_major == "m", (m, k, l))
-            or not check_contigous_16B_alignment(ab_dtype, b_major == "n", (n, k, l))
-            or not check_contigous_16B_alignment(c_dtype, c_major == "m", (m, n, l))
-        ):
-            is_valid = False
-        return is_valid

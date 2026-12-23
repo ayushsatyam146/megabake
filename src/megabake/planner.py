@@ -8,21 +8,17 @@ from typing import Any
 
 from .bodies.catalog import get_candidates
 from .bodies.interface import BodyConfig, SelectionPolicy, StagingContract, TargetFacts
-from .graph import DTYPE_BYTES, ComputeGraph, Region
-from .ir import AxisAffine, DataIndex, ExprIndex, TensorProgram, reduced_row_axes
+from .graph import ComputeGraph, Region
+from .ir import TensorProgram, reduced_row_axes
 from .ops import Attention
 from .plan import (
     BodySelectionPlan,
-    ConversionBody,
-    TensorBufferLayout,
     InvalidTileMap,
-    LogicalTile,
     RejectionRecord,
     ResourceRequirements,
     SelectedBody,
-    TileAccess,
+    TensorBufferLayout,
     TileGrid,
-    TileMap,
     UnsupportedRegion,
 )
 
@@ -41,7 +37,6 @@ def select_bodies(
             (),
             tuple(rejections),
             tuple(unsupported),
-            (),
             graph,
             target,
             policy.target_options,
@@ -313,13 +308,11 @@ def _enumerate_body_selections(
         ]
         selected_bodies = _live_bodies(graph, selected_bodies, producer_regions_by_value)
         selected_bodies = _topological_sort_bodies(selected_bodies)
-        conversions = _insert_layout_conversions(tuple(selected_bodies))
         selections.append(
             BodySelectionPlan(
                 tuple(selected_bodies),
                 tuple(rejections),
                 (),
-                conversions,
                 graph,
                 target,
                 selected_policy.target_options,
@@ -507,41 +500,56 @@ def _contraction_body_order(
     )
 
 
-def make_tile_maps(selection: BodySelectionPlan) -> tuple[TileMap, ...]:
-    return tuple(
-        _cached_tile_map(selected, selection.conversions) for selected in selection.selections
+def region_tile_count(selected: SelectedBody) -> int:
+    """Number of output tiles for ``selected`` without enumerating them."""
+    program = selected.program
+    if not program.store.shape:
+        return 1
+    grid = TileGrid(program.store.shape, _output_tile_shape(program, selected.body))
+    return prod(grid.counts)
+
+
+def region_layouts(
+    selected: SelectedBody,
+) -> tuple[TensorBufferLayout, tuple[tuple[str, TensorBufferLayout], ...]]:
+    """Validate and return ``(output_layout, input_layouts)`` for ``selected``."""
+    program = selected.program
+    body = selected.body
+    output_contract = body.layouts.outputs.get(program.store.value_id)
+    if output_contract is None:
+        raise InvalidTileMap(f"{selected.region_id} has no output layout")
+    output_layout = TensorBufferLayout.from_contract(output_contract)
+    output_axes = tuple(
+        domain.axis for domain in program.iteration_domains if domain.axis not in program.reduction_axes
     )
+    if program.store.axes is None and tuple(output_contract.axes) != output_axes:
+        raise InvalidTileMap(f"{selected.region_id} output axes do not match its domains")
 
-
-# Tile maps enumerate every output tile and its input tiles, which for large
-# graphs costs minutes, and plan search, scheduling, and storage planning each
-# ask for the same region's map. A map depends only on the selected body and
-# the conversions into it, so it is built once per (body, conversions) pair.
-# Entries hold their keys' objects, so an id is never reused while cached.
-_TILE_MAP_CACHE: dict[tuple[int, tuple[int, ...]], tuple[Any, tuple[Any, ...], TileMap]] = {}
-_TILE_MAP_CACHE_LIMIT = 8192
-
-
-def _cached_tile_map(selected: SelectedBody, conversions: Sequence[ConversionBody]) -> TileMap:
-    relevant = tuple(
-        conversion
-        for conversion in conversions
-        if conversion.target_region_id == selected.region_id
-        or conversion.source_region_id == selected.region_id
-    )
-    key = (id(selected), tuple(id(conversion) for conversion in relevant))
-    entry = _TILE_MAP_CACHE.get(key)
-    if (
-        entry is not None
-        and entry[0] is selected
-        and all(old is new for old, new in zip(entry[1], relevant, strict=True))
-    ):
-        return entry[2]
-    tile_map = _make_tile_map(selected, conversions)
-    if len(_TILE_MAP_CACHE) >= _TILE_MAP_CACHE_LIMIT:
-        _TILE_MAP_CACHE.pop(next(iter(_TILE_MAP_CACHE)))
-    _TILE_MAP_CACHE[key] = (selected, relevant, tile_map)
-    return tile_map
+    input_layouts: list[tuple[str, TensorBufferLayout]] = []
+    domain_sizes = {domain.axis: domain.size for domain in program.iteration_domains}
+    for load in program.loads:
+        contract = body.layouts.inputs.get(load.value_id)
+        if contract is None:
+            raise InvalidTileMap(f"{selected.region_id} has no layout for {load.value_id}")
+        if contract.dtype != load.dtype or tuple(contract.strides) != tuple(load.strides):
+            raise InvalidTileMap(
+                f"{selected.region_id} input layout does not match {load.value_id}"
+            )
+        base_layout = TensorBufferLayout.from_contract(contract)
+        if tuple(contract.axes) == tuple(load.axes):
+            layout = base_layout
+        else:
+            shape = load.source_shape or tuple(
+                1 if isinstance(axis, int) else domain_sizes[axis] for axis in load.axes
+            )
+            layout = TensorBufferLayout(
+                load.dtype,
+                shape,
+                base_layout.strides,
+                contract.alignment_bytes,
+            )
+        input_layouts.append((load.value_id, layout))
+    return output_layout, tuple(input_layouts)
 
 
 def _body_cost(config: BodyConfig) -> tuple[int, int]:
@@ -564,159 +572,6 @@ def _resource_requirements(config: BodyConfig) -> ResourceRequirements:
         barriers=config.pipeline.barriers,
         maximum_active_blocks=active_blocks if isinstance(active_blocks, int) else None,
     )
-
-
-def _insert_layout_conversions(
-    selections: Sequence[SelectedBody],
-) -> tuple[ConversionBody, ...]:
-    output_layouts: dict[str, tuple[str, TensorBufferLayout]] = {}
-    for selected in selections:
-        value_id = selected.program.store.value_id
-        contract = selected.body.layouts.outputs.get(value_id)
-        if contract is None:
-            raise InvalidTileMap(f"{selected.region_id} has no output layout for {value_id}")
-        output_layouts[value_id] = (selected.region_id, TensorBufferLayout.from_contract(contract))
-
-    conversions: list[ConversionBody] = []
-    for selected in selections:
-        for value_id in selected.inputs:
-            contract = selected.body.layouts.inputs.get(value_id)
-            if contract is None:
-                raise InvalidTileMap(f"{selected.region_id} has no input layout for {value_id}")
-            produced = output_layouts.get(value_id)
-            if produced is None:
-                continue
-            source_region_id, source_layout = produced
-            target_layout = TensorBufferLayout.from_contract(contract)
-            if not source_layout.needs_conversion_to(target_layout):
-                continue
-            conversions.append(
-                ConversionBody(
-                    value_id=value_id,
-                    source_region_id=source_region_id,
-                    target_region_id=selected.region_id,
-                    source_layout=source_layout,
-                    target_layout=target_layout,
-                    cost_bytes=_conversion_cost(target_layout),
-                    dependencies=(source_region_id,),
-                )
-            )
-    return tuple(conversions)
-
-
-def _make_tile_map(
-    selected: SelectedBody,
-    conversions: Sequence[ConversionBody],
-) -> TileMap:
-    program = selected.program
-    body = selected.body
-    output_contract = body.layouts.outputs.get(program.store.value_id)
-    if output_contract is None:
-        raise InvalidTileMap(f"{selected.region_id} has no output layout")
-    output_layout = TensorBufferLayout.from_contract(output_contract)
-    output_domains = tuple(
-        domain for domain in program.iteration_domains if domain.axis not in program.reduction_axes
-    )
-    output_axes = tuple(domain.axis for domain in output_domains)
-    if program.store.axes is None and tuple(output_contract.axes) != output_axes:
-        raise InvalidTileMap(f"{selected.region_id} output axes do not match its domains")
-
-    input_layouts: list[tuple[str, TensorBufferLayout]] = []
-    for load in program.loads:
-        contract = body.layouts.inputs.get(load.value_id)
-        if contract is None:
-            raise InvalidTileMap(f"{selected.region_id} has no layout for {load.value_id}")
-        conversion = next(
-            (
-                candidate
-                for candidate in conversions
-                if candidate.value_id == load.value_id
-                and candidate.target_region_id == selected.region_id
-            ),
-            None,
-        )
-        if contract.dtype != load.dtype or (
-            conversion is None and tuple(contract.strides) != tuple(load.strides)
-        ):
-            raise InvalidTileMap(
-                f"{selected.region_id} input layout does not match {load.value_id}"
-            )
-        base_layout = (
-            conversion.target_layout
-            if conversion is not None
-            else TensorBufferLayout.from_contract(contract)
-        )
-        if tuple(contract.axes) == tuple(load.axes):
-            layout = base_layout
-        else:
-            domain_sizes = {domain.axis: domain.size for domain in program.iteration_domains}
-            shape = load.source_shape or tuple(
-                1 if isinstance(axis, int) else domain_sizes[axis] for axis in load.axes
-            )
-            layout = TensorBufferLayout(
-                load.dtype,
-                shape,
-                base_layout.strides,
-                contract.alignment_bytes,
-            )
-        input_layouts.append((load.value_id, layout))
-
-    grid = TileGrid(program.store.shape, _output_tile_shape(program, body))
-    logical_output_layout = (
-        TensorBufferLayout(
-            program.store.dtype,
-            program.store.shape,
-            _contiguous_strides(program.store.shape),
-            output_layout.alignment_bytes,
-        )
-        if program.store.axes is not None
-        else output_layout
-    )
-    reduction_size = prod(
-        domain.size for domain in program.iteration_domains if domain.axis in program.reduction_axes
-    )
-    reduction_range = (0, reduction_size) if program.reduction_axes else None
-    accesses = tuple(
-        TileAccess(
-            output=_logical_tile(
-                program.store.value_id,
-                output_axes,
-                logical_output_layout,
-                origin,
-                grid.tile_shape,
-            ),
-            inputs=tuple(
-                _input_tile(load, layout, origin, grid.tile_shape, output_axes, program)
-                for load, (_, layout) in zip(program.loads, input_layouts, strict=True)
-            ),
-            reduction_range=reduction_range,
-        )
-        for origin in grid.origins()
-    )
-    return TileMap(
-        region_id=selected.region_id,
-        body=body,
-        participants=selected.participants,
-        resources=selected.resources,
-        output_grid=grid,
-        output_layout=output_layout,
-        input_layouts=tuple(input_layouts),
-        accesses=accesses,
-        conversion_bodies=tuple(
-            conversion
-            for conversion in conversions
-            if conversion.target_region_id == selected.region_id
-        ),
-    )
-
-
-def _contiguous_strides(shape: Sequence[int]) -> tuple[int, ...]:
-    strides = []
-    stride = 1
-    for size in reversed(shape):
-        strides.append(stride)
-        stride *= size
-    return tuple(reversed(strides))
 
 
 def _output_tile_shape(program: TensorProgram, body: BodyConfig) -> tuple[int, ...]:
@@ -752,94 +607,6 @@ def _row_major_tile_shape(shape: Sequence[int], element_limit: int) -> tuple[int
         if extent < shape[dimension]:
             break
     return tuple(tile_shape)
-
-
-def _input_tile(
-    load: Any,
-    layout: TensorBufferLayout,
-    output_origin: tuple[int, ...],
-    output_tile_shape: tuple[int, ...],
-    output_axes: tuple[str, ...],
-    program: TensorProgram,
-) -> LogicalTile:
-    origin: list[int] = []
-    shape: list[int] = []
-    reduction_domains = {
-        domain.axis: domain.size
-        for domain in program.iteration_domains
-        if domain.axis in program.reduction_axes
-    }
-    axis_ranges = {
-        **{
-            axis: (output_origin[index], output_origin[index] + output_tile_shape[index] - 1)
-            for index, axis in enumerate(output_axes)
-        },
-        **{axis: (0, size - 1) for axis, size in reduction_domains.items()},
-    }
-    for axis in load.axes:
-        if isinstance(axis, (DataIndex, ExprIndex)):
-            # A computed index may address any element of its dimension.
-            origin.append(0)
-            shape.append(layout.shape[len(origin) - 1])
-            continue
-        if isinstance(axis, int):
-            origin.append(axis)
-            shape.append(1)
-            continue
-        if axis in output_axes:
-            output_dimension = output_axes.index(axis)
-            origin.append(output_origin[output_dimension])
-            shape.append(output_tile_shape[output_dimension])
-            continue
-        if axis in reduction_domains:
-            origin.append(0)
-            shape.append(reduction_domains[axis])
-            continue
-        if not isinstance(axis, AxisAffine):
-            raise InvalidTileMap(f"input axis {axis} is not connected to the iteration domains")
-        minimum, maximum = _affine_bounds(axis, axis_ranges)
-        if maximum < 0 or minimum >= layout.shape[len(origin)]:
-            origin.append(0)
-            shape.append(1)
-        else:
-            origin.append(max(minimum, 0))
-            shape.append(max(maximum - max(minimum, 0) + 1, 1))
-    return _logical_tile(load.value_id, tuple(load.axes), layout, tuple(origin), tuple(shape))
-
-
-def _affine_bounds(axis: AxisAffine, ranges: dict[str, tuple[int, int]]) -> tuple[int, int]:
-    if any(term.scale <= 0 or term.divisor <= 0 or term.modulus < 0 for term in axis.terms):
-        raise InvalidTileMap("affine input axis is not monotonic")
-    values = []
-    for bound in (0, 1):
-        value = axis.offset
-        for term in axis.terms:
-            coordinate = ranges[term.axis][bound] // term.divisor
-            if term.modulus:
-                coordinate %= term.modulus
-            value += coordinate * term.scale
-        values.append(value)
-    return min(values), max(values)
-
-
-def _logical_tile(
-    value_id: str,
-    axes: tuple[str | int, ...],
-    layout: TensorBufferLayout,
-    origin: tuple[int, ...],
-    tile_shape: tuple[int, ...],
-) -> LogicalTile:
-    clipped_shape = tuple(
-        min(extent, dimension - begin)
-        for extent, dimension, begin in zip(tile_shape, layout.shape, origin, strict=True)
-    )
-    if any(extent <= 0 for extent in clipped_shape):
-        raise InvalidTileMap(f"tile for {value_id} is empty")
-    return LogicalTile(value_id, axes, layout, origin, clipped_shape)
-
-
-def _conversion_cost(layout: TensorBufferLayout) -> int:
-    return 2 * prod(layout.shape) * DTYPE_BYTES.get(layout.dtype, 0)
 
 
 # --------------------------------------------------------------------------
@@ -878,11 +645,9 @@ def map_plan(plan: Any, tree: Any, kv_valid_length: int | None = None) -> Any:
     from dataclasses import replace as _replace
 
     from .costmodel import estimate, plan_intervals
-    from .mapping import KernelMapping, StagePlan, edge_formats, region_mapping
+    from .mapping import KernelMapping, StagePlan
     from .staging import plan_staging
 
-    root = tree.root.name
-    regions = tuple(region_mapping(selected, tree.leaf.name) for selected in plan.selection.selections)
     staging = StagePlan(reason="the plan's GEMMs take no producer pages")
     ring = kernel_staging_contract(plan)
     if ring is not None:
@@ -895,9 +660,7 @@ def map_plan(plan: Any, tree: Any, kv_valid_length: int | None = None) -> Any:
             staged_bytes_per_page=ring.staged_bytes_per_page,
         )
     mapping = KernelMapping(
-        regions=regions,
         staging=staging,
-        edges=edge_formats(plan.selection, root),
         device=tree.name,
         kv_valid_length=kv_valid_length,
         tree=tree,

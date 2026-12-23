@@ -354,7 +354,7 @@ def test_catalog_describes_g0_range_and_rejects_incompatible_target():
         for region in _regions(Model(), source, weight)
         if isinstance(region.semantics, ViewPlusGemm)
     )
-    result = get_candidates(region, _target(), _policy())
+    result = get_candidates(region, _target(), replace(_policy(), table_launch=False))
 
     assert [config.provider for config in result.configurations] == [
         "generic",
@@ -373,7 +373,11 @@ def test_catalog_describes_g0_range_and_rejects_incompatible_target():
     assert tuned.evidence.revision == "0b55a2f691d69981583568fd9eb69687b1f0de8a"
     assert "WGMMA accumulators" in tuned.completion.register_fragments
 
-    rejected = get_candidates(region, _target(max_shared_memory_per_cta=230_399), _policy())
+    rejected = get_candidates(
+        region,
+        _target(max_shared_memory_per_cta=230_399),
+        replace(_policy(), table_launch=False),
+    )
     assert [config.provider for config in rejected.configurations] == [
         "generic",
         "g0_range",
@@ -396,7 +400,7 @@ def test_gemm_candidates_reject_incompatible_operand_layout():
     )
     program = region.tensor_programs[0]
 
-    assert len(gemm_candidates(region, _target()).configurations) == 2
+    assert len(gemm_candidates(region, _target()).configurations) == 1
 
     left = replace(program.loads[0], strides=(1, 576))
     incompatible = replace(program, loads=(left, program.loads[1]))
@@ -489,7 +493,7 @@ def test_catalog_offers_a_target_the_generic_and_its_generation_providers():
     def names(target):
         return [provider.provider_name for provider in catalog.providers(target)]
 
-    assert names(_target()) == ["generic", "quack_sm90", "g0_range", "contraction", "gemv", "flash_decode", "attention"]
+    assert names(_target()) == ["generic", "quack_sm90", "g0_range", "contraction", "flash_decode", "attention"]
     assert names(_target(architecture="sm100")) == [
         "generic",
         "blackwell_mma",
@@ -522,3 +526,30 @@ def test_catalog_offers_a_target_the_generic_and_its_generation_providers():
     )
     assert catalog.launch_options(graph, _target(), table_launch=False) == HopperLaunchOptions()
     assert catalog.launch_options(graph, _target(architecture="sm100"), table_launch=True) is None
+
+
+def test_multi_arch_table_dispatch_and_priority():
+    from megabake.bodies import catalog
+    from megabake.bodies.cuda.sm100 import table as sm100_table
+    from megabake.bodies.cuda.sm100.gemm import split_k as sm100_split_k
+    from megabake.bodies.cuda.sm90.gemm import TABLE_DESCRIPTORS_PER_GEMM
+    from megabake.bodies.cuda.sm90.gemm import split_k as hopper_split_k
+    from megabake.bodies.cuda.sm100 import descriptors
+    from megabake.planner import _contraction_body_order
+
+    assert catalog.is_table_gemm("g0_range")
+    assert catalog.table_gemm("g0_range") is None
+    assert catalog.is_table_gemm("sm100_tma")
+    assert catalog.table_gemm("sm100_tma") is sm100_table
+    assert not catalog.is_table_gemm("generic")
+    assert hopper_split_k(SimpleNamespace(name="g0_range_swapab_16x64_k4_bias")) == 4
+    assert sm100_split_k(SimpleNamespace(name="sm100_tma_swapab_8x128_k8_epilogue")) == 8
+    assert descriptors._DESCRIPTORS_PER_GEMM == TABLE_DESCRIPTORS_PER_GEMM
+    body = SimpleNamespace(
+        provider="new_provider",
+        selection_priority=-3,
+        participants=SimpleNamespace(participating_threads=128, registers_per_thread=32),
+        scratch=SimpleNamespace(size_bytes=0),
+        evidence=SimpleNamespace(measurements={}),
+    )
+    assert _contraction_body_order(body, None, SelectionPolicy())[0] == -3

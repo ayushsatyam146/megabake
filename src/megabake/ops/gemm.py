@@ -41,21 +41,10 @@ from .matching import (
 )
 
 
-def _absorbed_unscaled(value_id: str, graph: ComputeGraph) -> bool:
-    """Whether an absorbed RMSNorm's GEMM wrote this value before its rstd
-    scale: its region multiplies the raw FP32 accumulator."""
-    value = graph.values.get(value_id)
-    node = graph.source_nodes.get(value.source_fx_id) if value is not None else None
-    return bool(node is not None and node.meta.get("megabake_unscaled_absorbed"))
-
-
 @dataclass(frozen=True)
 class _FoundContraction:
     contraction: Op
     views: tuple[Op, ...]
-    scale_dtype: str | None = None
-    scale_value_id: str | None = None
-    prefix_ops: tuple[Op, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -134,45 +123,7 @@ def _absorbed_by_consumer_chain(operation: Op, graph: ComputeGraph) -> bool:
     )
 
 
-def _scalar_or_view(node: Op, graph: ComputeGraph) -> bool:
-    return (
-        is_scalar_operation(node)
-        or producing_view(node.results[0], graph) is not None
-    )
-
-
-def _feeds_combined_chain(tail: Op, graph: ComputeGraph) -> bool:
-    """Whether an absorbed scale's result later combines with another
-    contraction (a gate/up pair). Fusing it here would make the pair wait for
-    this GEMM instead of running one shared epilogue."""
-    pending = [tail]
-    seen: set[str] = set()
-    while pending:
-        operation = pending.pop()
-        if operation.id in seen:
-            continue
-        seen.add(operation.id)
-        for user_id in graph.values[operation.results[0]].users:
-            user = graph.ops.get(user_id)
-            if user is None or not _scalar_or_view(user, graph):
-                continue
-            if any(
-                operand_id != operation.results[0]
-                and _viewed_contraction(operand_id, graph) is not None
-                for operand_id in user.operands
-            ):
-                return True
-            pending.append(user)
-    return False
-
-
 def _gemm_epilogue_candidate(tail: Op, graph: ComputeGraph) -> RegionCandidate | None:
-    tail_node = graph.source_nodes.get(tail.source_fx_ids[0]) if tail.source_fx_ids else None
-    if tail_node is not None and (
-        tail_node.meta.get("megabake_absorbed_scale")
-        or tail_node.meta.get("megabake_absorbed_scale_cast")
-    ) and _feeds_combined_chain(tail, graph):
-        return None
     chain = _epilogue_chain(tail, graph)
     chain_ids = {operation.id for operation in chain}
     if any(has_illegal_effects(operation) for operation in chain):
@@ -220,12 +171,10 @@ def _gemm_epilogue_candidate(tail: Op, graph: ComputeGraph) -> RegionCandidate |
             if found.contraction.id == contraction.id
         ]
         views = [view for found in found_for_contraction for view in found.views]
-        prefix = [op for found in found_for_contraction for op in found.prefix_ops]
-        allowed = chain_ids | {view.id for view in views} | {op.id for op in prefix}
+        allowed = chain_ids | {view.id for view in views}
         path_values = (
             contraction.results[0],
             *(view.results[0] for view in views),
-            *(op.results[0] for op in prefix),
         )
         if any(
             value_id in graph.outputs
@@ -271,38 +220,6 @@ def _gemm_epilogue_candidate(tail: Op, graph: ComputeGraph) -> RegionCandidate |
                 # Only reads at the output position come from the accumulators.
                 return None
             replacement = posts[contraction.id]
-            if _absorbed_unscaled(contraction.results[0], graph):
-                # rstd scales the FP32 accumulator before the single rounding
-                # to the output dtype; the graph's own cast then does that
-                # rounding, so do not round the accumulator first.
-                replacement = Accumulator(
-                    "torch.float32",
-                    0 if contraction.id == contractions[0].id else 1,
-                )
-            if found.scale_value_id is not None:
-                scale_value = graph.values[found.scale_value_id]
-                shape = scale_value.shape or ()
-                if not shape or any(size != 1 for size in shape[1:]):
-                    return None
-                load_id = f"load:{len(base_loads) + len(extra_loads)}"
-                extra_loads.append(
-                    IndexedLoad(
-                        id=load_id,
-                        value_id=found.scale_value_id,
-                        axes=("o0", *(0 for _ in shape[1:])),
-                        strides=scale_value.strides or (),
-                        dtype=scale_value.dtype or "",
-                        source_shape=scale_value.shape,
-                    )
-                )
-                combined = Binary(
-                    "mul", replacement, Load(load_id, scale_value.dtype or ""), "torch.float32"
-                )
-                replacement = combined
-                if found.scale_dtype is not None:
-                    replacement = Cast(
-                        replacement, found.scale_dtype, cast_rounding_for(found.scale_dtype)
-                    )
             replacements[load.id] = replacement
             continue
         axes = _gemm_load_axes(load.axes, axis_map)
@@ -322,14 +239,7 @@ def _gemm_epilogue_candidate(tail: Op, graph: ComputeGraph) -> RegionCandidate |
         post=post,
         store=TensorStore(store.value_id, (rows, columns), store.dtype, (columns, 1), True),
     )
-    prefix_ops = tuple(
-        dict.fromkeys(
-            operation.id
-            for found in leaves.values()
-            for operation in found.prefix_ops
-        )
-    )
-    operations = (*contractions, *chain, *(graph.ops[op_id] for op_id in prefix_ops))
+    operations = (*contractions, *chain)
     return RegionCandidate(
         id=f"region:{tail.id.removeprefix('op:')}:gemm_epilogue",
         source_op_ids=tuple(operation.id for operation in operations),
@@ -401,34 +311,6 @@ def _viewed_contraction(value_id: str, graph: ComputeGraph) -> _FoundContraction
         return None
     if is_contraction(producer):
         return _FoundContraction(producer, tuple(views))
-    if producer.attributes.get("target") not in {
-        "prims.convert_element_type.default",
-        "aten._to_copy.default",
-    }:
-        return None
-    scale = producer_of(producer.operands[0], graph) if producer.operands else None
-    if scale is None or not any(
-        (node := graph.source_nodes.get(fx_id)) is not None
-        and node.meta.get("megabake_absorbed_scale")
-        for fx_id in scale.source_fx_ids
-    ):
-        return None
-    for operand_id in scale.operands:
-        found = _viewed_contraction(operand_id, graph)
-        if found is not None and found.scale_value_id is None:
-            scale_value_id = next(
-                (item for item in scale.operands if item != operand_id), None
-            )
-            if scale_value_id is None:
-                return None
-            result = graph.values[producer.results[0]]
-            return _FoundContraction(
-                found.contraction,
-                tuple(views) + found.views,
-                result.dtype,
-                scale_value_id,
-                (scale, producer),
-            )
     return None
 
 

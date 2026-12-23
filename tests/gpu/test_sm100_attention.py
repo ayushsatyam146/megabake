@@ -7,7 +7,7 @@ import torch
 
 from megabake import make_backend
 from tests.fixtures import SmolLMArchitecture
-from tests.gpu.test_task26_attention import Attention, compile_and_compare
+from tests.gpu.test_attention import Attention, compile_and_compare
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability(0) != (10, 0),
@@ -109,10 +109,8 @@ def test_sm100_compiles_small_causal_model(tmp_path, precise_bf16_reference):
 
 @pytest.mark.parametrize("capacity,positions", [(130, (0, 63, 64, 129)), (2050, (511, 512, 1023, 2048))])
 def test_sm100_split_decode_preserves_cache(tmp_path, monkeypatch, precise_bf16_reference, capacity, positions):
-    from megabake import compiler
     from tests.fixtures import CachedDecodeAttention, cached_decode_inputs
 
-    monkeypatch.setattr(compiler, "_TABLE_LAUNCH_OPS", 0)
     torch.manual_seed(28)
     query, key, value, original_keys, original_values, _ = cached_decode_inputs(capacity=capacity, device="cuda")
     model = CachedDecodeAttention().eval()

@@ -1,8 +1,6 @@
 from __future__ import annotations
 
-import contextlib
 import os
-from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -10,7 +8,6 @@ import torch
 
 from .memory import verify_plan
 from .plan import KernelPlan
-from .schedule import EventSchedule, simulate_event_schedule
 
 
 class InvalidRuntime(ValueError):
@@ -240,41 +237,10 @@ def install_stall_hook() -> None:
     _STALL_HOOK_INSTALLED = True
 
 
-# Runtime sessions launched by the graph capture in progress
-# (``compiler.graphed``); None outside a capture.
-_GRAPH_CAPTURE: list | None = None
-
-
-def note_graph_launch(session: object) -> None:
-    """Record that ``session`` launched inside the graph capture in progress."""
-    if _GRAPH_CAPTURE is not None:
-        _GRAPH_CAPTURE.append(session)
-
-
-@contextlib.contextmanager
-def recording_graph_launches() -> Iterator[list]:
-    """Collect the runtime sessions that launch while the block runs."""
-    global _GRAPH_CAPTURE
-    _GRAPH_CAPTURE = []
-    try:
-        yield _GRAPH_CAPTURE
-    finally:
-        _GRAPH_CAPTURE = None
-
-
 class PhaseKernel(Protocol):
     def __call__(
         self,
         ready: torch.Tensor,
-        epoch: int,
-        stream: Any,
-    ) -> None: ...
-
-
-class EventKernel(Protocol):
-    def __call__(
-        self,
-        events: torch.Tensor,
         epoch: int,
         stream: Any,
     ) -> None: ...
@@ -291,19 +257,6 @@ class RuntimeAdmission:
 class RuntimeInvocation:
     epoch: int
     barrier_count: int
-
-
-@dataclass(frozen=True)
-class EventRuntimeAdmission:
-    schedule: EventSchedule
-    event_count: int
-    max_invocations: int
-
-
-@dataclass(frozen=True)
-class EventRuntimeInvocation:
-    epoch: int
-    event_count: int
 
 
 def admit_runtime(plan: KernelPlan) -> RuntimeAdmission:
@@ -361,83 +314,6 @@ def execute_phase_plan(
             backend.synchronize(active_stream)
 
     return RuntimeInvocation(selected_epoch, selected_admission.barrier_count)
-
-
-def admit_event_runtime(schedule: EventSchedule) -> EventRuntimeAdmission:
-    if not isinstance(schedule, EventSchedule):
-        raise InvalidRuntime("admit_event_runtime expects an EventSchedule")
-    simulate_event_schedule(schedule)
-    event_count = len(schedule.events)
-    if event_count > _MAX_INT32:
-        raise InvalidRuntime("event IDs would overflow int32")
-    if any(event.trigger_count < 1 for event in schedule.events):
-        raise InvalidRuntime("event plans require at least one producer per event")
-    max_invocations = min(
-        (_MAX_INT32 // event.trigger_count for event in schedule.events),
-        default=_MAX_INT32,
-    )
-    if max_invocations < 1:
-        raise InvalidRuntime("event counters would overflow int32")
-    return EventRuntimeAdmission(schedule, event_count, max_invocations)
-
-
-def execute_event_plan(
-    schedule: EventSchedule,
-    kernel: EventKernel,
-    stream: Any = None,
-    *,
-    admission: EventRuntimeAdmission | None = None,
-    events: torch.Tensor | None = None,
-    epoch: int | None = None,
-    validate_counters: bool = True,
-    synchronize: bool = True,
-) -> EventRuntimeInvocation:
-    # An event schedule names no target: it runs on the default device's backend.
-    backend = _backend(None)
-    active_stream = stream or backend.current_stream()
-    device = active_stream.device
-    selected_admission = admission
-    if selected_admission is None:
-        with backend.device_context(device):
-            selected_admission = admit_event_runtime(schedule)
-
-    if backend.is_stream_capturing(active_stream):
-        raise InvalidRuntime("CUDA Graph capture is not supported for event plans")
-    with backend.stream_context(active_stream):
-        selected_events = (
-            events
-            if events is not None
-            else torch.zeros(
-                selected_admission.event_count,
-                dtype=torch.int32,
-                device=device,
-            )
-        )
-        if tuple(selected_events.shape) != (selected_admission.event_count,):
-            raise InvalidRuntime("event tensor shape does not match the event plan")
-        if selected_events.dtype != torch.int32 or selected_events.device != device:
-            raise InvalidRuntime("event tensor must be an int32 tensor on the stream device")
-        if epoch is not None and not 0 <= epoch < selected_admission.max_invocations:
-            raise InvalidRuntime("event epoch would overflow int32 counters")
-        selected_epoch = 0 if epoch is None else epoch
-        if events is not None and validate_counters:
-            if selected_epoch == 0:
-                if selected_events.count_nonzero():
-                    raise InvalidRuntime("the first event invocation requires zeroed counters")
-            else:
-                for event in schedule.events:
-                    if selected_events[event.id].item() != selected_epoch * event.trigger_count:
-                        raise InvalidRuntime(
-                            f"event {event.id} counters do not match epoch {selected_epoch}"
-                        )
-        kernel(selected_events, selected_epoch, active_stream)
-        if synchronize:
-            backend.synchronize(active_stream)
-
-    return EventRuntimeInvocation(
-        selected_epoch,
-        selected_admission.event_count,
-    )
 
 
 def _backend(target) -> Any:

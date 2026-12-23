@@ -35,9 +35,6 @@ PROJECTIONS = 6 * LAYERS + 1
 
 @pytest.fixture
 def table_launch(monkeypatch):
-    from megabake import compiler
-
-    monkeypatch.setattr(compiler, "_TABLE_LAUNCH_OPS", 0)
     # Gate and up stay one tensor-core paired GEMM here (PROJECTIONS): the
     # paired CUDA-core GEMV reduces K in another order than eager's GEMM, so
     # its logits are not bit-exact (as close to fp32, measured on SmolLM-135M).
@@ -197,31 +194,6 @@ def test_forced_split_k_ring_takes_wide_token_tiles(tmp_path, table_launch, monk
     assert ".produce_table(" in compiled.generated.source
 
 
-def test_table_launch_streams_weights_in_stateful_decode(tmp_path, table_launch, monkeypatch):
-    from megabake.bodies.cuda import codegen
-
-    # Streaming is off by default (ROADMAP step 3); it must stay exact.
-    monkeypatch.setattr(codegen, "WEIGHT_STREAM_STAGES", 64)
-    backend = _run_stateful_decode(tmp_path)
-
-    _assert_tuned_table_projections(backend)
-    if _quack():
-        return
-    generated = backend.megabake_last_compiled.generated
-    # Every barrier before a GEMM interval streams, and every variant streams
-    # somewhere: Q/O, K/V, gate/up, down and the vocabulary projection.
-    stream_rows = generated.launch.stream_table[1:]
-    # Layer 0's prologue folds into Q/K/V's interval (commit 6b0c8f1), leaving
-    # four streamed barriers per layer across plain SDPA decode.
-    assert len(stream_rows) == 4 * LAYERS
-    assert {
-        row[3 * cta + 1] for row in stream_rows for cta in range(len(row) // 3) if row[3 * cta]
-    } == set(range(len(generated.launch.gemm_template_phases)))
-    assert generated.source.count(".preload_table(") == len(generated.launch.gemm_template_phases)
-
-
-
-
 def _relative(actual, expected):
     return (actual.float() - expected.float()).norm().item() / expected.float().norm().item()
 
@@ -359,63 +331,3 @@ def test_spread_split_k_matches_fixed_owner(tmp_path, table_launch, monkeypatch)
         assert torch.equal(first, second)
     for first, second in zip(results["0"][1], results["1"][1], strict=True):
         assert torch.equal(first, second)
-
-
-def test_folded_norms_decode_as_close_to_fp32_as_eager(tmp_path, table_launch, monkeypatch):
-    """RMSNorms folded into the GEMMs around them: decode logits and KV
-    entries over four calls stay as close to FP32 as eager BF16 is, and
-    repeat bit for bit."""
-    import copy
-
-    from megabake import make_backend
-
-    monkeypatch.setenv("MEGABAKE_SPLIT_K_FORCE", "9,9:3;3,9:3;9,24:4;768,9:3")
-    monkeypatch.setenv("MEGABAKE_GEMV", "0")
-    monkeypatch.setenv("MEGABAKE_NORM_FOLD", "1")
-    torch.manual_seed(7)
-    model = StatefulSmolLMArchitecture(layers=LAYERS, device="cuda", dtype=torch.bfloat16)
-    exact_model = copy.deepcopy(model).float()
-    backend = make_backend(mode="decode", compile_kernel=True, cache=False, dump_dir=tmp_path, scheduler="phase")
-    optimized = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
-    with torch.no_grad():
-        runs = [_decode_steps(optimized, model, exact_model, 6)[0] for _ in range(2)]
-    for first, second in zip(*runs, strict=True):
-        assert torch.equal(first, second)
-    if _quack():
-        return
-    compiled = backend.megabake_last_compiled
-    assert sum(bool(phase.folded) for phase in compiled.plan.phases) == 2 * LAYERS
-    assert "fold=True" in compiled.generated.source
-
-
-def test_graphed_stateful_decode_matches_eager(tmp_path, table_launch):
-    """Replays of a CUDA-graphed decode step write the caches exactly as the
-    un-graphed compiled step does, and stay as close to FP32 as eager is."""
-    import copy
-
-    from megabake import graphed, make_backend
-
-    torch.manual_seed(7)
-    model = StatefulSmolLMArchitecture(layers=LAYERS, device="cuda", dtype=torch.bfloat16)
-    exact_model = copy.deepcopy(model).float()
-    graphed_state, plain_state = _caches(model, 6, torch.bfloat16), _caches(model, 6, torch.bfloat16)
-    exact_state = _caches(model, 6, torch.float32)
-    reference_state = _caches(model, 6, torch.bfloat16)
-    backend = make_backend(mode="decode", compile_kernel=True, cache=False, dump_dir=tmp_path, scheduler="phase")
-    optimized = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
-    with torch.no_grad():
-        step = graphed(optimized, torch.tensor([[1]], device="cuda"), torch.tensor([[0]], device="cuda"), *graphed_state)
-        # Warm-up calls must leave the state as it was.
-        for tensor in graphed_state:
-            assert not tensor.any()
-        for position, token in enumerate((5, 6, 7, 8)):
-            token_ids = torch.tensor([[token]], device="cuda")
-            position_ids = torch.tensor([[position]], device="cuda")
-            replayed = step(token_ids, position_ids, *graphed_state).clone()
-            plain = optimized(token_ids, position_ids, *plain_state)
-            expected = model(token_ids, position_ids, *reference_state)
-            exact = exact_model(token_ids, position_ids, *exact_state)
-            assert torch.equal(replayed, plain)
-            assert _relative(replayed, exact) <= 1.25 * _relative(expected, exact) + 1e-3
-    for graphed_tensor, plain_tensor in zip(graphed_state, plain_state, strict=True):
-        assert torch.equal(graphed_tensor, plain_tensor)

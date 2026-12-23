@@ -99,9 +99,6 @@ def test_split_argmax_keeps_each_row_apart(monkeypatch):
     """Batched decode logits (4 rows of 128,256), each row reduced by many
     CTAs: every row's partials and arrival counter stay its own, so each row
     gets its own index (row 3, the largest, must not leak into the others)."""
-    from megabake import compiler
-
-    monkeypatch.setattr(compiler, "_TABLE_LAUNCH_OPS", 0)
     torch.manual_seed(4)
     logits = torch.randn(4, 1, 128256, device="cuda", dtype=torch.bfloat16)
     for row, (index, peak) in enumerate(((198, 15.0), (662, 16.0), (90001, 17.0), (5, 18.0))):

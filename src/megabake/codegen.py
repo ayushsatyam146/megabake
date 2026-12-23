@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .plan import KernelPlan
-    from .schedule import EventSchedule
 
 
 class UnsupportedCodegen(ValueError):
@@ -86,11 +85,6 @@ class LaunchMetadata:
     # descriptor templates on the host.
     gemm_table: tuple[tuple[int, ...], ...] = ()
     gemm_template_phases: tuple[int, ...] = ()
-    # Weight streaming: per barrier that streams, three columns per CTA (the
-    # GEMM row + 1 whose stages it loads, 0 for none; that row's variant;
-    # the CTA's rotated block index in its phase). Row 0 is all zero; empty
-    # without streaming.
-    stream_table: tuple[tuple[int, ...], ...] = ()
     # K splits per GEMM variant (split-K).
     gemm_splits: tuple[int, ...] = ()
     # Phase scratch: FP32 and Int32 global buffers for bodies whose CTAs
@@ -146,22 +140,14 @@ GeneratedKernelModule = GeneratedCuTeModule
 
 def emit_cute(
     plan: KernelPlan,
-    output_dir: Path | str | None = Path("artifacts/generated"),
+    output_dir: Path | str | None = None,
     *,
-    event_schedule: EventSchedule | None = None,
-    table: bool = False,
+    table: bool = True,
 ) -> GeneratedCuTeModule:
-    """Emit one kernel module for ``plan`` with its target's backend.
-
-    ``table`` selects the table-driven launch (tensor addresses and phase
-    records in device memory) even when the plan's bodies would pass their
-    descriptors as kernel parameters; it is required once per-phase kernel
-    parameters would exceed the launch's parameter limit."""
+    """Emit one table-driven kernel module for ``plan`` with its target's backend."""
     from .bodies.catalog import backend_for_architecture
 
-    return backend_for_architecture(plan.launch.architecture).emit(
-        plan, output_dir, event_schedule=event_schedule, table=table
-    )
+    return backend_for_architecture(plan.launch.architecture).emit(plan, output_dir, table=table)
 
 
 emit_kernel = emit_cute

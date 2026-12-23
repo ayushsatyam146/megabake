@@ -60,7 +60,7 @@ megabake = ["devices/*.yaml"]
 line-length = 100
 extend-exclude = [
     # These snapshots are hash-pinned and must remain byte-for-byte identical to upstream.
-    "src/megabake/bodies/cuda/sm90/cutlass_upstream",
+    "src/megabake/bodies/cuda/sm100/cutlass_upstream",
 ]
 
 [tool.ruff.lint]

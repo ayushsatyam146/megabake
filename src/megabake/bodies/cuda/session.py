@@ -18,7 +18,6 @@ from ...plan import KernelPlan
 from ...runtime import (
     DYNAMIC_ADDRESS_RING,
     make_ready,
-    note_graph_launch,
     register_stall_region,
     reset_ready,
     stall_region_words,
@@ -73,7 +72,6 @@ class _RuntimeState:
         generated: GeneratedCuTeModule,
         input_tensors: Mapping[str, torch.Tensor],
         ready: torch.Tensor,
-        work_iterators: Mapping[str, torch.Tensor],
         max_active_clusters: Any | None,
         workspace: Mapping[str, torch.Tensor],
         outputs: Mapping[str, torch.Tensor],
@@ -85,7 +83,6 @@ class _RuntimeState:
         self.generated = generated
         self.input_tensors = input_tensors
         self.ready = ready
-        self.work_iterators = work_iterators
         self.workspace = workspace
         self.workspace_base = workspace_base
         self.outputs = outputs
@@ -93,7 +90,6 @@ class _RuntimeState:
         self._values_stale = False
         self.g0_tensors = g0_tensors
         self._normal_view_cache: dict[str, tuple[tuple[Any, ...], Any]] = {}
-        self._work_iterator_view_cache: dict[str, tuple[tuple[Any, ...], Any]] = {}
         self._g0_view_cache: dict[int, tuple[tuple[tuple[Any, ...], ...], tuple[Any, ...]]] = {}
         self._ready_view: tuple[torch.Tensor, Any] | None = None
         self._max_active_clusters = max_active_clusters
@@ -101,7 +97,6 @@ class _RuntimeState:
         self._address_mirror: np.ndarray | None = None
         self._phase_table: tuple[torch.Tensor, Any] | None = None
         self._gemm_table: tuple[torch.Tensor, Any] | None = None
-        self._stream_table: tuple[torch.Tensor, Any] | None = None
         # Phase scratch of table launches: FP32 elements and Int32 counters.
         self._phase_scratch: tuple[tuple[torch.Tensor, Any], tuple[torch.Tensor, Any]] | None = None
         # Per-invocation TMA descriptors (three 128-byte maps per table GEMM),
@@ -130,7 +125,6 @@ class _RuntimeState:
         self._table_argument_cache: tuple[tuple[Any, ...], tuple[Any, ...], int] | None = None
         # (arguments, packed execution arguments, what keeps them alive)
         self._packed_arguments: tuple[Any, Any, Any] | None = None
-        self._work_iterator_views: tuple[Any, ...] | None = None
         # Address rings of CUDA graphs that captured this state; kept alive
         # with the state because the graphs read them on every replay.
         self._graph_rings: list[torch.Tensor] = []
@@ -143,7 +137,6 @@ class _RuntimeState:
         input_tensors: Mapping[str, torch.Tensor],
         max_active_clusters: Any | None = None,
         ready: torch.Tensor | None = None,
-        work_iterators: Mapping[str, torch.Tensor] | None = None,
     ) -> _RuntimeState:
         if plan.graph is None:
             raise CompilerError(
@@ -156,17 +149,6 @@ class _RuntimeState:
         device = next(iter(input_tensors.values())).device
         if ready is None:
             ready = make_ready(plan.launch.grid_size, device)
-        if work_iterators is None:
-            work_iterators = {
-                iterator.name: torch.arange(
-                    0,
-                    iterator.length * iterator.step,
-                    iterator.step,
-                    device=device,
-                    dtype=torch.int64,
-                )
-                for iterator in generated.launch.work_iterators
-            }
         workspace_base = torch.empty(plan.storage.workspace_bytes, dtype=torch.uint8, device=device)
         workspace: dict[str, torch.Tensor] = {
             assignment.storage_id: _workspace_view(workspace_base, assignment)
@@ -177,7 +159,6 @@ class _RuntimeState:
             generated,
             input_tensors,
             ready,
-            work_iterators,
             max_active_clusters,
             workspace,
             {},
@@ -215,11 +196,6 @@ class _RuntimeState:
                     )
                 )
             self.reset_ready()
-
-    def graph_replayed(self) -> None:
-        """Account for one replay of a graph that captured this state's launch."""
-        self._wrap_calls()
-        self._calls += 1
 
     def snapshot_bindings(self) -> None:
         """Remember the current call bindings so ``restore_bindings`` can drop
@@ -536,72 +512,7 @@ class _RuntimeState:
     def arguments(
         self, epoch: int, stream: cuda.CUstream, *, include_constants: bool = False
     ) -> tuple[Any, ...]:
-        if self.generated.launch.launch_policy == "megabake_cooperative_table":
-            return self._table_arguments(stream, include_constants=include_constants)
-        normal_views = {
-            argument.name: self._cached_view(
-                self._normal_view_cache,
-                argument.name,
-                self.values[argument.value_id],
-            )
-            for argument in self.generated.launch.tensors
-            if not argument.kind.startswith("g0_")
-        }
-        g0_view_groups = tuple(
-            self._cached_gemm_tensors(group_index, tensors)
-            for group_index, tensors in enumerate(self.g0_tensors)
-        )
-        g0_views = tuple(view for group in g0_view_groups for view in group)
-        g0_names = [
-            argument.name
-            for argument in self.generated.launch.tensors
-            if argument.kind.startswith("g0_")
-        ]
-        g0_by_name = dict(zip(g0_names, g0_views, strict=True))
-        max_active_clusters = self._max_active_clusters
-        arguments = []
-        for name in self.generated.launch.arguments:
-            if name == "ready":
-                if self._ready_view is None or self._ready_view[0] is not self.ready:
-                    self._ready_view = (self.ready, _cute_view(self.ready))
-                arguments.append(self._ready_view[1])
-            elif name == "workers":
-                arguments.append(cutlass.Int32(self.plan.launch.grid_size))
-            elif name == "epoch":
-                arguments.append(cutlass.Int32(epoch))
-            elif name == "work_iterators":
-                arguments.append(
-                    tuple(
-                        self._cached_view(
-                            self._work_iterator_view_cache,
-                            iterator.name,
-                            self.work_iterators[iterator.name],
-                        )
-                        for iterator in self.generated.launch.work_iterators
-                    )
-                )
-            elif name == "tensors":
-                arguments.append((*normal_views.values(), *g0_views))
-            elif name == "g0_tensors":
-                arguments.append(g0_view_groups)
-            elif name in normal_views:
-                arguments.append(normal_views[name])
-            elif name in g0_by_name:
-                arguments.append(g0_by_name[name])
-            elif name == "max_active_clusters":
-                if include_constants:
-                    arguments.append(max_active_clusters)
-            elif name == "stream":
-                arguments.append(stream)
-            else:
-                raise CompilerError(
-                    CompilerDiagnostic(
-                        "runtime-binding",
-                        f"generated launch has unknown argument {name}",
-                        requirement="complete launch binding",
-                    )
-                )
-        return tuple(arguments)
+        return self._table_arguments(stream, include_constants=include_constants)
 
     def _compute_addresses(self) -> np.ndarray:
         launch = self.generated.launch
@@ -635,8 +546,6 @@ class _RuntimeState:
         return addresses
 
     def static_upload_needed(self) -> bool:
-        if self.generated.launch.launch_policy != "megabake_cooperative_table":
-            return False
         if self._address_table is None or self._phase_table is None or self._phase_scratch is None:
             return True
         addresses = self._compute_addresses()
@@ -649,8 +558,7 @@ class _RuntimeState:
         return not np.array_equal(self._address_mirror, static_addresses)
 
     def ensure_static_tables(self, stream: cuda.CUstream) -> None:
-        if self.generated.launch.launch_policy == "megabake_cooperative_table":
-            self._table_arguments(stream)
+        self._table_arguments(stream)
 
     def _table_arguments(
         self,
@@ -692,10 +600,6 @@ class _RuntimeState:
             self._phase_table = (phase_table, _cute_view(phase_table))
         if self._ready_view is None or self._ready_view[0] is not self.ready:
             self._ready_view = (self.ready, _cute_view(self.ready))
-        if self._work_iterator_views is None:
-            self._work_iterator_views = tuple(
-                _cute_view(self.work_iterators[iterator.name]) for iterator in launch.work_iterators
-            )
         if self._dynamic_slot_table is None:
             slot_table = torch.tensor(
                 list(launch.dynamic_slots) or [0], dtype=torch.int32, device=device
@@ -723,9 +627,6 @@ class _RuntimeState:
             if self._gemm_table is None:
                 gemm_table = torch.tensor(launch.gemm_table, dtype=torch.int32, device=device)
                 self._gemm_table = (gemm_table, _cute_view(gemm_table))
-            if self._stream_table is None and launch.stream_table:
-                stream_table = torch.tensor(launch.stream_table, dtype=torch.int32, device=device)
-                self._stream_table = (stream_table, _cute_view(stream_table))
             if self._tma_descriptors is None:
                 descriptors = torch.zeros(
                     (
@@ -750,14 +651,12 @@ class _RuntimeState:
             self._ready_view[1],
             self._cached_view(self._normal_view_cache, "addresses", self._address_table),
             self._phase_table[1],
-            self._work_iterator_views,
             self._dynamic_slot_table[1],
             self._phase_scratch[0][1],
             self._phase_scratch[1][1],
             *(
                 (
                     self._gemm_table[1],
-                    *((self._stream_table[1],) if launch.stream_table else ()),
                     self._tma_descriptors[1],
                     *gemm_views,
                 )
@@ -781,7 +680,6 @@ class _RuntimeState:
             cutlass.Int32(self.plan.launch.grid_size),
             parts[1],
             self._phase_table[1],
-            self._work_iterator_views,
             cutlass.Int64((self._dynamic_ring[0] if ring is None else ring).data_ptr()),
             self._dynamic_slot_table[1],
             self._phase_scratch[0][1],
@@ -791,7 +689,6 @@ class _RuntimeState:
             arguments.extend(
                 (
                     self._gemm_table[1],
-                    *((self._stream_table[1],) if launch.stream_table else ()),
                     self._tma_descriptors[1],
                     gemm_views,
                 )
@@ -816,10 +713,6 @@ class _RuntimeState:
         they must run in the order they were prepared.
         """
         cu_stream = cuda.CUstream(stream.cuda_stream)
-        if self.generated.launch.launch_policy != "megabake_cooperative_table":
-            arguments = self.arguments(epoch, cu_stream)
-            execution, keep = _pack_arguments(compiled, arguments)
-            return (None, arguments, execution, keep)
         if _stream_is_capturing(stream):
             # A graph replays these addresses on every call, so every ring
             # entry holds them, stamped -1; the eager ring stays untouched.
@@ -832,7 +725,6 @@ class _RuntimeState:
             ring[:, 0] = -1
             ring[:, 1:] = torch.from_numpy(self._pending_dynamic_addresses)
             self._graph_rings.append(ring)
-            note_graph_launch(self)
             return (None, arguments, *_pack_arguments(compiled, arguments))
         self._wrap_calls()
         arguments = self._table_arguments(cu_stream)

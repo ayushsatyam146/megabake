@@ -19,7 +19,7 @@ import torch
 from torch.utils import _pytree as pytree
 
 from .bodies import SelectionPolicy, TargetFacts
-from .bodies.backend import GraphedCall, UnsupportedTarget
+from .bodies.backend import UnsupportedTarget
 from .bodies.catalog import (
     autotune_options,
     backend_for_architecture,
@@ -35,32 +35,22 @@ from .diagnostics import CompilerDiagnostic, CompilerError
 from .frontend import CaptureContext, PreparedFX
 from .graph import ComputeGraph, import_fx
 from .ir import DataIndex
-from .lowering import canonicalize_semantics, semantic_coverage
+from .lowering import canonicalize_semantics
 from .memory import distinct_workspace, verify_plan
 from .plan import (
     BodySelectionPlan,
     KernelPlan,
     PlanMeasurement,
-    PlanSearchResult,
     SearchBudget,
     search_plans,
 )
 from .planner import enumerate_body_selections, with_emitted_staging
 from .regions import form_regions
 from .runtime import (
-    EventRuntimeAdmission,
     RuntimeAdmission,
-    admit_event_runtime,
     admit_runtime,
-    execute_event_plan,
     execute_phase_plan,
     plan_with_tree,
-)
-from .schedule import (
-    EventSchedule,
-    _recompute_assignments,
-    _worker_assignments,
-    make_region_event_schedule,
 )
 
 
@@ -160,11 +150,9 @@ class CompiledKernel:
     generated: GeneratedCuTeModule
     compiled: Any
     resources: CompiledResources
-    admission: RuntimeAdmission | EventRuntimeAdmission
-    event_schedule: EventSchedule | None
+    admission: RuntimeAdmission
     input_order: tuple[str, ...]
     parameter_names: frozenset[str]
-    work_iterators: Mapping[str, torch.Tensor]
     max_active_clusters: Any | None = None
     search: Any | None = None
 
@@ -175,28 +163,9 @@ class CallableTrace:
     recurring_gpu_operations: tuple[tuple[str, int], ...]
 
 
-# Above this size, per-phase kernel parameters exceed CUDA's limit, so plans
-# use the table-driven launch: tensors come from a device address table and
-# TMA GEMM descriptors are written per phase in the kernel prologue.
-_TABLE_LAUNCH_OPS = 1_000
-
-
-# CUDA kernel parameters are limited to 32 KiB; launches passing one CuTe
-# tensor per value switch to the table launch well before that.
+# CUDA kernel parameters are limited to 32 KiB; used to decide whether a
+# graph is large enough to trigger automatic autotuning sweeps.
 _TABLE_LAUNCH_PARAMETER_BYTES = 24_000
-
-
-def _uses_table_launch(graph: ComputeGraph) -> bool:
-    """Large graphs, and graphs whose tensors would overflow the kernel
-    parameter space even with few ops (wide models with few layers), use
-    the table-driven launch. The estimate counts every shaped value as a
-    pointer plus a dynamic shape and stride per axis."""
-    if len(graph.ops) > _TABLE_LAUNCH_OPS:
-        return True
-    parameter_bytes = sum(
-        8 + 16 * len(value.shape) for value in graph.values.values() if value.shape is not None
-    )
-    return parameter_bytes > _TABLE_LAUNCH_PARAMETER_BYTES
 
 
 # A measured candidate must match the captured reference within this
@@ -206,10 +175,6 @@ def _uses_table_launch(graph: ComputeGraph) -> bool:
 # from an fp32 reference, so those graphs use the 2% model-level tolerance.
 _PLAN_RELATIVE_L2_LIMIT = 0.01
 _TABLE_PLAN_RELATIVE_L2_LIMIT = 0.02
-# Absorbing an RMSNorm into its consumer weights re-rounds each weight once
-# in BF16. That is within the teacher-forced decode check's tolerance (its
-# logits limit is 8%), but above the generic plan model's 1-2%.
-_ABSORBED_PLAN_RELATIVE_L2_LIMIT = 0.08
 # A candidate outside these limits can still be exact: deep models amplify
 # bf16 rounding-order differences. On SmolLM-1.7B's first decode call every
 # region matches PyTorch on its own inputs (GEMMs to 3e-4, everything else
@@ -229,10 +194,8 @@ class _TeacherForcedCheck:
     def failure(self, compiled: CompiledKernel, actual: Any) -> str | None:
         """None when the candidate is verified, otherwise the reason it is not."""
         plan = compiled.plan
-        if plan.graph is None or not _uses_table_launch(plan.graph):
-            # Only table launches read workspace addresses from device memory,
-            # so only they can rerun the same kernel without reuse.
-            return "needs a table launch"
+        if plan.graph is None:
+            return "needs a source graph"
         distinct = replace(compiled, plan=distinct_workspace(plan))
         bound = bind_callable(
             distinct,
@@ -249,13 +212,9 @@ class _TeacherForcedCheck:
         if not _outputs_identical(actual, rerun):
             return "outputs change when workspace is not reused"
         values = bound.megabake_runtime_state.values
-        # A folded norm (schedule._fold_norms) writes nothing of its own: its
-        # output's storage holds BF16(h * w), which its consumer GEMMs scale.
-        # Those consumers are checked against PyTorch's norm recomputed from
-        # the materialized h.
-        folded = {phase.region_id for phase in plan.phases if phase.folded} | set(
-            getattr(compiled.generated.launch, "folded_regions", ())
-        )
+        # A folded warp-row norm writes nothing of its own; its consumers
+        # recompute it internally.
+        folded = set(getattr(compiled.generated.launch, "folded_regions", ()))
         hidden = {
             value_id
             for selected in plan.selection.selections
@@ -285,15 +244,6 @@ class _TeacherForcedCheck:
         hidden |= aliased_values
         nodes = list(self.prepared.graph.graph.nodes)
         by_name = {node.name: node for node in nodes}
-        # An absorbed RMSNorm's GEMM writes the unscaled ``h @ (W * gamma)``;
-        # its consumer multiplies by rstd (the reference has the norm applied
-        # before the GEMM, so this intermediate is deliberately different).
-        unscaled_absorbed = {
-            node.name
-            for node in nodes
-            if node.meta.get("megabake_unscaled_absorbed")
-        }
-        hidden |= {f"value:{name}" for name in unscaled_absorbed}
         # Views of the folded output (a consumer's reshaped activation) too.
         hidden_storage = {storage_of(value_id) for value_id in hidden} | aliased_storage
         values = {
@@ -319,11 +269,6 @@ class _TeacherForcedCheck:
         order = {node.name: index for index, node in enumerate(nodes)}
         for selected in plan.selection.selections:
             if selected.region_id in folded or all_outputs_hidden(selected):
-                continue
-            if (
-                len(selected.source_op_ids) == 1
-                and selected.source_op_ids[0].removeprefix("op:") in unscaled_absorbed
-            ):
                 continue
             reason = _region_failure(
                 selected, values, inputs, state, by_name, order, self.prepared.graph
@@ -423,13 +368,7 @@ def _outputs_identical(expected: Any, actual: Any) -> bool:
 
 def _plan_relative_l2_limit(plan: KernelPlan) -> float:
     if plan.graph is not None:
-        if any(
-            node.meta.get("megabake_unscaled_absorbed")
-            for node in plan.graph.source_nodes.values()
-        ):
-            return _ABSORBED_PLAN_RELATIVE_L2_LIMIT
-        if _uses_table_launch(plan.graph):
-            return _TABLE_PLAN_RELATIVE_L2_LIMIT
+        return _TABLE_PLAN_RELATIVE_L2_LIMIT
     return _PLAN_RELATIVE_L2_LIMIT
 
 
@@ -525,8 +464,8 @@ def compile_post_grad(
     autotune: bool | str = "auto",
 ) -> Callable[..., Any]:
     compile_started = time.perf_counter()
-    if scheduler not in {"phase", "region-events", "auto"}:
-        raise ValueError("scheduler must be 'phase', 'region-events', or 'auto'")
+    if scheduler != "phase":
+        raise ValueError("scheduler must be 'phase'")
     if autotune not in {True, False, "auto"}:
         raise ValueError("autotune must be True, False, or 'auto'")
     graph, selected_target = _post_grad_graph(prepared, target)
@@ -535,17 +474,15 @@ def compile_post_grad(
             f"selection mode {policy.mode!r} does not match backend mode {prepared.context.mode!r}"
         )
     kv_bucket = _infer_kv_valid_length(graph, prepared.example_inputs)
-    natural_table = _uses_table_launch(graph)
     if policy is None:
-        table_launch = natural_table
         # The device tree the launch is planned with: measured on this GPU if
         # tools/calibrate.py has run, else the spec tree of its family.
         tree = device_tree(selected_target) if plan_with_tree() else None
         policy = SelectionPolicy(
             mode=prepared.context.mode,
-            table_launch=table_launch,
+            table_launch=True,
             target_options=launch_options(
-                graph, selected_target, table_launch, tree, kv_valid_length=kv_bucket
+                graph, selected_target, True, tree, kv_valid_length=kv_bucket
             ),
             device=tree,
             kv_valid_length=kv_bucket,
@@ -576,10 +513,9 @@ def compile_post_grad(
         budget = SearchBudget(max_plans=search_budget)
     else:
         budget = search_budget or SearchBudget()
-        if search_budget is None and natural_table:
-            # A full model compiles for minutes, so one plan is compiled by
-            # default; the autotuner below raises this to K (1-2) only when
-            # distinct Pareto register/SMEM trade-offs exist.
+        if search_budget is None:
+            # Compile one plan by default; the autotuner raises this to K (1-2)
+            # only when distinct Pareto register/SMEM trade-offs exist.
             budget = SearchBudget(
                 max_plans=3 if policy.device is not None else 1, max_compilations=1
             )
@@ -643,49 +579,9 @@ def compile_post_grad(
                 prepared.forward(*evaluation.example_inputs),
             )
         teacher_check = _TeacherForcedCheck(prepared, state_snapshot)
-        if scheduler == "auto":
-            phase_result = _search_scheduler(
-                graph,
-                selected_target,
-                effective_policy,
-                effective_budget,
-                evaluation,
-                reference,
-                output_dir,
-                "phase",
-                state_snapshot.reset,
-                teacher_check,
-            )
-            event_result = _search_scheduler(
-                graph,
-                selected_target,
-                effective_policy,
-                effective_budget,
-                evaluation,
-                reference,
-                output_dir,
-                "region-events",
-                state_snapshot.reset,
-                teacher_check,
-            )
-            choices = (phase_result, event_result)
-            chosen = min(
-                (result for result in choices if result.selected is not None),
-                key=_selected_median,
-                default=phase_result,
-            )
-            result = PlanSearchResult(
-                chosen.selected,
-                chosen.selected_compiled,
-                tuple(candidate for labeled in choices for candidate in labeled.candidates),
-                tuple(rejection for labeled in choices for rejection in labeled.rejections),
-                any(labeled.budget_exhausted for labeled in choices),
-                chosen.selected_description,
-            )
-        else:
-            result = _search_scheduler(
-                graph,
-                selected_target,
+        result = _search_scheduler(
+            graph,
+            selected_target,
                 effective_policy,
                 effective_budget,
                 evaluation,
@@ -731,7 +627,6 @@ def compile_post_grad(
         None,
     )
     prepared.context.requirements["generic_coverage"] = {
-        "semantic_support": semantic_coverage(graph),
         "body_names": tuple(
             dict.fromkeys(
                 f"{phase.body.provider}/{phase.body.name}"
@@ -845,8 +740,8 @@ def compile_plan(
     output_dir: Path | str | None = None,
     scheduler: str = "phase",
 ) -> CompiledKernel:
-    if scheduler not in {"phase", "region-events"}:
-        raise ValueError("compile_plan scheduler must be 'phase' or 'region-events'")
+    if scheduler != "phase":
+        raise ValueError("compile_plan scheduler must be 'phase'")
     _reject_invalid_plan(plan)
     if plan.graph is None:
         raise CompilerError(
@@ -867,35 +762,11 @@ def compile_plan(
             )
         )
     with backend_for_device(device).device_context(device):
-        artifact_dir = Path(output_dir) if output_dir is not None else Path("artifacts/generated")
         input_tensors = _input_tensors(plan.graph, example_inputs)
-        event_schedule = (
-            make_region_event_schedule(
-                plan.selection,
-                plan.dependencies,
-                worker_count=plan.launch.grid_size,
-            )
-            if scheduler == "region-events"
-            else None
-        )
         current_plan = plan
         seen_workers = {current_plan.launch.grid_size}
         for _ in range(4):
-            if (
-                event_schedule is not None
-                and event_schedule.worker_count != current_plan.launch.grid_size
-            ):
-                event_schedule = make_region_event_schedule(
-                    current_plan.selection,
-                    current_plan.dependencies,
-                    worker_count=current_plan.launch.grid_size,
-                )
-            generated = emit_cute(
-                current_plan,
-                artifact_dir,
-                event_schedule=event_schedule,
-                table=_uses_table_launch(current_plan.graph),
-            )
+            generated = emit_cute(current_plan, output_dir, table=True)
             module = _load_generated_module(generated)
             backend = backend_for_target(current_plan.target)
             max_active_clusters = backend.max_active_clusters(generated)
@@ -904,15 +775,6 @@ def compile_plan(
                 generated,
                 input_tensors,
                 max_active_clusters=max_active_clusters,
-                ready=(
-                    torch.zeros(
-                        len(event_schedule.events),
-                        dtype=torch.int32,
-                        device=device,
-                    )
-                    if event_schedule is not None
-                    else None
-                ),
             )
             compiled = backend.compile_module(module, generated, state)
             resources = _query_resources(
@@ -971,11 +833,7 @@ def compile_plan(
                     generated.launch.ring_pages,
                 )
             try:
-                admission = (
-                    admit_event_runtime(event_schedule)
-                    if event_schedule is not None
-                    else admit_runtime(current_plan)
-                )
+                admission = admit_runtime(current_plan)
             except Exception as error:
                 raise CompilerError(
                     CompilerDiagnostic(
@@ -1002,10 +860,8 @@ def compile_plan(
                 compiled,
                 resources,
                 admission,
-                event_schedule,
                 input_order,
                 parameter_names,
-                state.work_iterators,
                 max_active_clusters,
             )
 
@@ -1044,20 +900,9 @@ def _current_parameter_tensors(
     return values
 
 
-def _initial_ready(compiled_kernel: CompiledKernel, device: torch.device) -> torch.Tensor | None:
-    if compiled_kernel.event_schedule is None:
-        return None
-    return torch.zeros(
-        len(compiled_kernel.event_schedule.events),
-        dtype=torch.int32,
-        device=device,
-    )
-
-
 def is_capturable_table_launch(compiled_kernel: CompiledKernel | None) -> bool:
     return (
         compiled_kernel is not None
-        and compiled_kernel.event_schedule is None
         and compiled_kernel.generated.launch.launch_policy == "megabake_cooperative_table"
     )
 
@@ -1182,14 +1027,11 @@ def bind_callable(
                         requirement="runtime state before capture",
                     )
                 )
-            ready = _initial_ready(compiled_kernel, active_stream.device)
             state = backend.create_session(
                 compiled_kernel.plan,
                 compiled_kernel.generated,
                 input_tensors,
                 max_active_clusters=compiled_kernel.max_active_clusters,
-                ready=ready,
-                work_iterators=compiled_kernel.work_iterators,
             )
             forward.megabake_runtime_state = state
         else:
@@ -1243,28 +1085,16 @@ def bind_callable(
                 state.launch(compiled_kernel.compiled, epoch, stream)
                 launches += 1
 
-            if compiled_kernel.event_schedule is None:
-                execute_phase_plan(
-                    compiled_kernel.plan,
-                    kernel,
-                    active_stream,
-                    admission=compiled_kernel.admission,
-                    ready=state.ready,
-                    epoch=next_epoch,
-                    synchronize=False,
-                    capturable=capturing,
-                )
-            else:
-                execute_event_plan(
-                    compiled_kernel.event_schedule,
-                    kernel,
-                    active_stream,
-                    admission=compiled_kernel.admission,
-                    events=state.ready,
-                    epoch=next_epoch,
-                    validate_counters=False,
-                    synchronize=False,
-                )
+            execute_phase_plan(
+                compiled_kernel.plan,
+                kernel,
+                active_stream,
+                admission=compiled_kernel.admission,
+                ready=state.ready,
+                epoch=next_epoch,
+                synchronize=False,
+                capturable=capturing,
+            )
             outputs = tuple(state.tensor_for_value(value_id) for value_id in graph.outputs)
             trace.append(
                 CallableTrace(
@@ -1276,10 +1106,7 @@ def bind_callable(
             )
             next_epoch += epoch_stride
             if next_epoch > 2**31 - 1 - epoch_stride:
-                if compiled_kernel.event_schedule is None:
-                    state.reset_ready()
-                else:
-                    state.ready.zero_()
+                state.reset_ready()
                 next_epoch = 0
             return pytree.tree_unflatten(
                 outputs,
@@ -1293,19 +1120,6 @@ def bind_callable(
     forward.megabake_context = context
     forward.megabake_runtime_state = state
     return forward
-
-
-def graphed(function: Callable[..., Any], *args: Any, warmup: int = 2) -> GraphedCall:
-    """Capture one call of a MegaBake-compiled ``function`` in a CUDA graph.
-
-    Each later call copies tensor arguments passed as new objects into the
-    captured ones (pass the captured tensors, updated in place, to skip even
-    that), then replays the graph: no guards, binding or launch work on the
-    host. It returns the captured outputs, which the next call overwrites.
-    ``warmup`` calls run first; tensor arguments are restored afterwards.
-    The backend of the tensor arguments' device captures it.
-    """
-    return backend_for_inputs(pytree.tree_leaves(args)).graphed(function, *args, warmup=warmup)
 
 
 def _post_grad_graph(
@@ -1458,11 +1272,9 @@ def _search_scheduler(
     reset_state: Callable[[], None] | None = None,
     teacher_check: _TeacherForcedCheck | None = None,
 ):
-    if policy is not None:
-        policy = replace(policy, event_schedule=scheduler == "region-events")
     evaluator = (
         budget.evaluator
-        if scheduler == "phase" and budget.evaluator is not None
+        if budget.evaluator is not None
         else _make_plan_evaluator(
             prepared, reference, output_dir, scheduler, reset_state, teacher_check
         )
@@ -1731,8 +1543,6 @@ def _recurring_operations(launches: int, address_uploads: int) -> tuple[tuple[st
 
 
 def _epoch_stride(compiled_kernel: CompiledKernel) -> int:
-    if compiled_kernel.event_schedule is not None:
-        return 1
     if compiled_kernel.generated.launch.barrier_epochs:
         return compiled_kernel.generated.launch.barrier_epochs
     return max(
@@ -1821,29 +1631,19 @@ def _with_worker_count(
     phases = tuple(
         replace(
             phase,
-            workers=(
-                _recompute_assignments(phase.region_id, phase.work_items, worker_count)
-                if phase.recompute
-                else _worker_assignments(phase.region_id, phase.work_items, worker_count)
-            ),
             barrier=None
             if phase.barrier is None
             else replace(phase.barrier, participating_workers=tuple(range(worker_count))),
         )
         for phase in plan.phases
     )
-    prototype = plan.storage.worker_scratch[0]
-    worker_scratch = tuple(
-        replace(prototype, worker_id=worker_id) for worker_id in range(worker_count)
-    )
-    storage = replace(plan.storage, worker_scratch=worker_scratch)
     launch = replace(
         plan.launch,
         grid_size=worker_count,
         max_active_blocks_per_sm=active_blocks_per_sm,
         required_active_blocks=worker_count,
     )
-    return replace(plan, phases=phases, storage=storage, launch=launch)
+    return replace(plan, phases=phases, launch=launch)
 
 
 # Calls kept in a generated callable's ``megabake_trace``.

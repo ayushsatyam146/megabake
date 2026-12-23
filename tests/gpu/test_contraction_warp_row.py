@@ -13,9 +13,6 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a C
 
 
 def _compile(model, monkeypatch):
-    from megabake import compiler
-
-    monkeypatch.setattr(compiler, "_TABLE_LAUNCH_OPS", 0)
     torch._dynamo.reset()
     backend = megabake.make_backend(compile_kernel=True, cache=False, mode="decode", scheduler="phase")
     return backend, torch.compile(model, backend=backend, fullgraph=True, dynamic=False)

@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import importlib.util
+import sys
+
 import pytest
 import torch
 from cuda.bindings import driver as cuda
 from cutlass import cute
+from cutlass.cute.runtime import from_dlpack
 
 from megabake.bodies import SelectionPolicy
 from megabake.bodies.cuda.sm100.gemm import BlackwellGemmProvider, emit_blackwell_gemm
@@ -12,7 +16,54 @@ from megabake.frontend import prepare_fx_graph
 from megabake.graph import import_fx
 from megabake.lowering import canonicalize_semantics
 from megabake.regions import form_regions
-from tests.gpu.test_generic_contraction_body import _load_launcher, _load_module, _view
+
+
+def _load_module(path, name):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _load_launcher(body_name, tensor_count, tmp_path):
+    source = f"""from {body_name} import run
+import cutlass.cute as cute
+import cuda.bindings.driver as cuda
+
+
+@cute.jit
+def launch(
+    work_iterator: cute.Tensor,
+{"".join(f"    tensor_{index}: cute.Tensor,\n" for index in range(tensor_count))}
+    stream: cuda.CUstream,
+):
+    run(
+        work_iterator,
+        ({", ".join(f"tensor_{index}" for index in range(tensor_count))},),
+        None,
+        None,
+    ).launch(
+        grid=[cute.size(work_iterator), 1, 1],
+        block=[128, 1, 1],
+        stream=stream,
+    )
+"""
+    module_name = f"megabake_{body_name}_launcher"
+    path = tmp_path / f"{module_name}.py"
+    path.write_text(source, encoding="utf-8")
+    return _load_module(path, module_name).launch
+
+
+def _view(tensor):
+    result = from_dlpack(tensor, assumed_align=16)
+    leading_dimension = next(
+        (index for index, stride in enumerate(tensor.stride()) if stride == 1),
+        None,
+    )
+    if leading_dimension is None:
+        return result
+    return result.mark_layout_dynamic(leading_dim=leading_dimension)
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] not in {10, 12},
@@ -184,8 +235,7 @@ def test_sm100_paired_matvec_fuses_gelu_and_rebinds(dtype, input_rank, monkeypat
         )
 
 
-@pytest.mark.parametrize("scheduler", ["phase", "region-events"])
-def test_blackwell_complete_mlp_one_kernel_and_private_isolated_state(tmp_path, scheduler):
+def test_blackwell_complete_mlp_one_kernel_and_private_isolated_state(tmp_path):
     from megabake import make_backend
     from tests.fixtures import _graph_ordered_inputs, _MegaBakeKernel, kernel_trace, mlp
 
@@ -196,7 +246,7 @@ def test_blackwell_complete_mlp_one_kernel_and_private_isolated_state(tmp_path, 
         torch.randn(33, 17, device="cuda", dtype=torch.bfloat16) / 4,
         torch.randn(17, 33, device="cuda", dtype=torch.bfloat16) / 6,
     )
-    backend = make_backend(compile_kernel=True, scheduler=scheduler, dump_dir=tmp_path)
+    backend = make_backend(compile_kernel=True, scheduler="phase", dump_dir=tmp_path)
     bound = torch.compile(mlp, backend=backend, fullgraph=True)
     with torch.no_grad():
         result = bound(*args)

@@ -769,11 +769,8 @@ DECODE_STAGED_MAX = int(os.environ.get("MEGABAKE_ATTENTION_STAGES", "12"))
 # many visible keys stage them.
 DECODE_STAGED_MIN_KEYS = 256
 
-# Diagnostics, off unless set (tools/attention_stages.py): stamp each stage
-# of the decode body, or force the chunks in use for split-cost sweeps.
-DECODE_STAMPS = os.environ.get("MEGABAKE_ATTENTION_STAMPS") == "1"
+# Diagnostics: force the chunks in use for split-cost sweeps.
 _FORCE_CHUNKS = int(os.environ.get("MEGABAKE_ATTENTION_FORCE_CHUNKS", "0"))
-DECODE_STAMP_STRIDE = 16
 # Split cost model (X2a, 2026-11-07). An item costs a fixed time plus its
 # key work, which is at least one load round; a split row also pays one
 # statistics exchange and a value merge that grow with chunks, heads and
@@ -836,9 +833,6 @@ def default_decode_rates() -> DecodeRates:
 def decode_rates_of(config: BodyConfig) -> DecodeRates:
     """The rates a decode body was configured with."""
     return config.evidence.measurements.get("decode_rates") or default_decode_rates()
-
-
-_LAST_STAMP_BASE = 0
 
 
 def emit_attention_body(
@@ -2257,8 +2251,6 @@ def decode_item_units(
     items of the shortest-context variant still fill three quarters of the
     units of every CTA. Units only pay when there are more items than CTAs;
     with fewer, units would put several items on one SM while others idle."""
-    if DECODE_STAMPS:
-        return 1
     packed = decode_packed_heads(group_size, head_dim)
     first = decode_packed_from(batch, kv_heads, group_size, head_dim, workers, kv_length, rates)
     rows = batch * kv_heads * group_size // (packed if first <= 1 else 1)
@@ -2371,7 +2363,6 @@ def _split_decode_attention_body(
     kv_group_unit_bytes = -(-_DecodeScratch(1, 1, head_dim).bytes(visible_limit) // 16) * 16
     kv_group_units = (
         units == 1
-        and not DECODE_STAMPS
         and visible_limit < DECODE_STAGED_MIN_KEYS
         and batch * kv_heads < workers
         and group_size > 1
@@ -2386,7 +2377,6 @@ def _split_decode_attention_body(
     single_warp_cta = (
         units == 1
         and not kv_group_units
-        and not DECODE_STAMPS
         and threads > 32
         and visible_limit < DECODE_STAGED_MIN_KEYS
         and batch * kv_heads < workers
@@ -2396,28 +2386,24 @@ def _split_decode_attention_body(
         unit_threads = 32
     from .runtime_ops import attention_staged_enabled
 
-    def make_variants(stamp_base: int | None) -> list[_DecodeVariant]:
-        return [
-            _decode_variant(
-                program, loads, batch, kv_heads, group_size, head_dim, kv_length, scale,
-                unit_threads, unit_workers, unit_scratch, prologues or {}, heads, stamp_base,
-                window, attention, rates, publish_heads,
-                # One item per CTA: a unit's slice of the staging memory and
-                # its smaller thread count are not modeled.
-                allow_staging
-                and attention_staged_enabled()
-                and units == 1
-                and not kv_group_units
-                and not single_warp_cta
-                and stamp_base is None,
-                round_scores=round_scores,
-                round_probabilities=round_probabilities,
-                kv_write=kv_write is not None,
-            )
-            for heads in dict.fromkeys(reached)
-        ]
-
-    variants = make_variants(None)
+    variants = [
+        _decode_variant(
+            program, loads, batch, kv_heads, group_size, head_dim, kv_length, scale,
+            unit_threads, unit_workers, unit_scratch, prologues or {}, heads,
+            window, attention, rates, publish_heads,
+            # One item per CTA: a unit's slice of the staging memory and
+            # its smaller thread count are not modeled.
+            allow_staging
+            and attention_staged_enabled()
+            and units == 1
+            and not kv_group_units
+            and not single_warp_cta,
+            round_scores=round_scores,
+            round_probabilities=round_probabilities,
+            kv_write=kv_write is not None,
+        )
+        for heads in dict.fromkeys(reached)
+    ]
     staged = any(variant.staged for variant in variants)
     if units > 1:
         variants = [replace(variant, block=_unit_block(variant.block, unit_threads)) for variant in variants]
@@ -2443,13 +2429,6 @@ def _split_decode_attention_body(
             )
             for variant in variants
         ]
-    stamp_floats = 0
-    if DECODE_STAMPS:
-        global _LAST_STAMP_BASE
-        stamp_base = max(variant.phase_floats for variant in variants)
-        _LAST_STAMP_BASE = stamp_base
-        variants = make_variants(stamp_base)
-        stamp_floats = workers * DECODE_STAMP_STRIDE
     window_lines = (
         f"    if keys > cutlass.Int32({window}):\n        first = keys - cutlass.Int32({window})\n"
         if window
@@ -2525,7 +2504,7 @@ def run(
         threads_per_cta=threads,
         tile_count=max(variant.tile_count for variant in variants),
         work_iterator_encoding="one (row, key chunk) item per CTA tile",
-        phase_floats=max(variant.phase_floats for variant in variants) + stamp_floats,
+        phase_floats=max(variant.phase_floats for variant in variants),
         phase_counters=max(variant.phase_counters for variant in variants),
         staging=staged,
     )
@@ -2616,7 +2595,6 @@ def _decode_variant(
     scratch_bytes: int,
     prologues: Mapping[str, Prologue],
     heads_per_item: int,
-    stamp_base: int | None = None,
     window: int = 0,
     attention: Attention | None = None,
     rates: DecodeRates | None = None,
@@ -3437,16 +3415,6 @@ def _decode_variant(
         for g in range(groups)
     )
 
-    def stamp(index: int, indent: str = "            ") -> str:
-        # X2a: thread 0 records ns since the item started, after a CTA sync.
-        if stamp_base is None:
-            return ""
-        return (
-            f"{indent}if thread == 0:\n"
-            f"{indent}    cute.arch.store(floats.iterator + float_base + {stamp_base} + block * {DECODE_STAMP_STRIDE} + {index}, "
-            "(cute.arch.globaltimer_lo() - stamp_t0).to(cutlass.Float32), cop=\"cg\")\n"
-        )
-
     cached_scores = (
         vector_scores("            ")
         if vector_keys
@@ -3586,7 +3554,7 @@ def _decode_variant(
         + "\n            cute.arch.sync_warp()\n"
         if warps == 1
         else (
-            f"{warp_statistics('maximum', 'max')}{value_prefetch}{stamp(2)}            if thread < {groups}:\n"
+            f"{warp_statistics('maximum', 'max')}{value_prefetch}            if thread < {groups}:\n"
             f"                chunk_maximum = scratch[{layout.values} + thread]\n"
             f"                for other in cutlass.range_constexpr(1, {warps}):\n"
             f"                    chunk_maximum = cute.arch.fmax(chunk_maximum, scratch[{layout.values} + other * {groups} + thread], nan=True)\n"
@@ -3609,7 +3577,7 @@ def _decode_variant(
         )
         if warps == 1
         else (
-            f"{warp_statistics('total', 'sum')}{stamp(4)}            if thread < {groups}:\n"
+            f"{warp_statistics('total', 'sum')}            if thread < {groups}:\n"
             f"                chunk_total = scratch[{layout.values} + thread]\n"
             f"                for other in cutlass.range_constexpr(1, {warps}):\n"
             f"                    chunk_total = chunk_total + scratch[{layout.values} + other * {groups} + thread]\n"
@@ -3662,15 +3630,6 @@ def _decode_variant(
         if chunks > 1
         else ""
     )
-    stamp_init = (
-        ""
-        if stamp_base is None
-        else f"""            stamp_t0 = cute.arch.globaltimer_lo()
-            if thread == 0:
-                cute.arch.store(floats.iterator + float_base + {stamp_base} + block * {DECODE_STAMP_STRIDE} + 10, (stamp_t0 & cutlass.Int32(0xFFFF)).to(cutlass.Float32), cop="cg")
-                cute.arch.store(floats.iterator + float_base + {stamp_base} + block * {DECODE_STAMP_STRIDE} + 11, ((stamp_t0 >> cutlass.Int32(16)) & cutlass.Int32(0xFFFF)).to(cutlass.Float32), cop="cg")
-"""
-    )
     block = f'''{choose_in_use}    chunk_keys = (visible + in_use - cutlass.Int32(1)) // in_use
 {write_pass}{next_ready_init}    # Only the chunks in use are items, row-major so a row's items are
     # consecutive (see the deadlock note above).
@@ -3678,7 +3637,7 @@ def _decode_variant(
         row = item // in_use
         chunk = item % in_use
         if True:
-{stamp_init}            b = row // {kv_heads * tiles}
+            b = row // {kv_heads * tiles}
             kv_head = row // {tiles} % {kv_heads}
             head_base = kv_head * {group_size} + row % {tiles} * {groups}
             start = first + chunk * chunk_keys
@@ -3694,23 +3653,23 @@ def _decode_variant(
             stats = float_base + {stats_base} + row * {chunks * groups * 2}
             partials = float_base + {partial_base} + row * {chunks * groups * head_dim}
 {staging}            cute.arch.sync_threads()
-{stamp(1)}            # Scores: one key per thread, whole rows per load, every head of
+            # Scores: one key per thread, whole rows per load, every head of
             # the group per row.
 {per_head("maximum_{g} = cutlass.Float32(-1.0e30)", "            ")}
-{cached_scores}{max_reduce_block}{stamp(3)}            # Exponentials against the chunk maximum and their sums.
+{cached_scores}{max_reduce_block}            # Exponentials against the chunk maximum and their sums.
 {per_head("total_{g} = cutlass.Float32(0.0)", "            ")}
             for key in cutlass.range(start + thread, stop, {threads}):
 {exponentials}
-{sum_reduce_block}{stamp(5)}            # Normalized BF16 probabilities replace the scores.
+{sum_reduce_block}            # Normalized BF16 probabilities replace the scores.
             for key in cutlass.range(start + thread, stop, {threads}):
 {probabilities}
             cute.arch.sync_threads()
-{stamp(6)}            # Value sum: warps take keys, lanes the head dimensions; each
+            # Value sum: warps take keys, lanes the head dimensions; each
             # iteration issues the loads of several keys before accumulating
             # them in key order. Keys past the cached range read the last
             # cached key with probability 0. Each head's warp partials are
             # summed in warp order through shared scratch.
-{value_passes}{stamp(7)}{merge_block}{stamp(8)}{publish}            cute.arch.sync_threads()
+{value_passes}{merge_block}{publish}            cute.arch.sync_threads()
 
-{stamp(9)}'''
+'''
     return _DecodeVariant(block, rows * chunks, floats, rows, staged)

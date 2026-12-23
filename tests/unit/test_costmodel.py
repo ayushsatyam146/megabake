@@ -22,11 +22,32 @@ from megabake.costmodel import (
     plan_bounds,
     split_fixup_seconds,
 )
-from megabake.device import load_spec
+from megabake.device import Edge, Mechanism, load_spec
 
 TREE = load_spec("h200-mig-3g71gb")
 WORKERS = 60
 KIB = 1024
+
+
+def _slow_leaf_tree():
+    """Synthetic wide-fanout tree where each leaf pulls little of a fast edge."""
+    return replace(
+        TREE,
+        name="synthetic-wide",
+        levels=(
+            TREE.levels[0],
+            replace(TREE.levels[-1], fanout=304),
+        ),
+        edges=(
+            Edge(
+                source=TREE.levels[0].name,
+                target=TREE.levels[-1].name,
+                read_bytes_per_s={1.0: 30.0e9, 304.0: 5.3e12},
+                write_bytes_per_s={1.0: 30.0e9, 304.0: 5.3e12},
+                mechanisms={"thread_load": Mechanism(latency_s=0.14e-6, occupies_compute=True)},
+            ),
+        ),
+    )
 
 
 def _total(intervals, tree=TREE, form="full") -> float:
@@ -204,7 +225,7 @@ def test_split_pays_only_where_the_edge_is_far_from_saturated():
     assert gemm_seconds(TREE, 2048, 8192, 2) > gemm_seconds(TREE, 2048, 8192, 1)
     # Nine such tiles on 304 leaves that each pull little of a fast edge:
     # splitting K puts four times the leaves on it.
-    slow_leaves = replace(load_spec("mi300x"), bodies=TREE.bodies, sync=TREE.sync)
+    slow_leaves = _slow_leaf_tree()
     assert gemm_seconds(slow_leaves, 576, 8192, 4) < 0.7 * gemm_seconds(slow_leaves, 576, 8192, 1)
 
 
@@ -247,3 +268,35 @@ def test_serial_split_fixup_and_flash_stage_rates_enter_the_model():
         item_extra_s=stage_depth_seconds(tree, 2),
     )
     assert deep.item_fixed_s - shallow.item_fixed_s == pytest.approx(2 * 3e-6)
+
+
+def test_einsum_view_reports_ranks_flops_and_bytes():
+    import torch
+
+    from megabake.einsum import einsum_view
+    from megabake.frontend import prepare_fx_graph
+    from megabake.graph import import_fx
+    from megabake.lowering import canonicalize_semantics
+    from megabake.regions import form_regions
+
+    class Model(torch.nn.Module):
+        def forward(self, source, weight):
+            return source @ weight.T
+
+    inputs = (
+        torch.randn(4, 128, dtype=torch.bfloat16),
+        torch.randn(256, 128, dtype=torch.bfloat16),
+    )
+    prepared = prepare_fx_graph(torch.export.export(Model(), inputs).graph_module, inputs)
+    graph = form_regions(canonicalize_semantics(import_fx(prepared.graph, prepared.context)))
+    program = next(
+        region.tensor_programs[0]
+        for region in graph.regions
+        if region.tensor_programs and region.tensor_programs[0].family == "contraction"
+    )
+    view = einsum_view(program)
+    assert sorted(view.ranks.values()) == [4, 128, 256]
+    assert view.points == 4 * 128 * 256
+    assert view.flops == 2 * 4 * 128 * 256
+    assert view.bytes_read() == (4 * 128 + 128 * 256) * 2
+    assert view.bytes_written() == 4 * 256 * 2

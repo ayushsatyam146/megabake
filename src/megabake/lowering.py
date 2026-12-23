@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import copy
 import math
 import operator
 from collections.abc import Callable, Mapping, Sequence
@@ -1977,153 +1976,6 @@ def _convolution_program(node: torch.fx.Node, op: Op, graph: ComputeGraph) -> Te
     )
 
 
-def _conv2d_program(node: torch.fx.Node, op: Op, graph: ComputeGraph) -> TensorProgram:
-    if not 3 <= len(node.args) <= 8:
-        raise UnsupportedLowering("conv2d must have three to eight arguments")
-    args = list(node.args)
-    args.extend([None] * (8 - len(args)))
-    input_node, weight_node, bias_node, stride, padding, dilation, _, groups = args
-    convolution_node = copy.copy(node)
-    convolution_node.target = torch.ops.aten.convolution.default
-    convolution_node.args = (
-        input_node,
-        weight_node,
-        bias_node,
-        stride or (1, 1),
-        padding or (0, 0),
-        dilation or (1, 1),
-        False,
-        (0, 0),
-        groups or 1,
-    )
-    return _convolution_program(convolution_node, op, graph)
-
-
-def _avg_pool2d_program(node: torch.fx.Node, op: Op, graph: ComputeGraph) -> TensorProgram:
-    if not 2 <= len(node.args) <= 7:
-        raise UnsupportedLowering("avg_pool2d must have two to seven arguments")
-    args = list(node.args)
-    args.extend([None] * (7 - len(args)))
-    _, kernel_size, stride, padding, ceil_mode, count_include_pad, divisor_override = args[:7]
-    ceil_mode = bool(ceil_mode)
-    count_include_pad = True if count_include_pad is None else bool(count_include_pad)
-    if ceil_mode or not count_include_pad or divisor_override is not None:
-        raise UnsupportedLowering(
-            "only count_include_pad avg_pool2d without ceil mode is supported"
-        )
-    kernel = _int_tuple(kernel_size, "avg_pool2d kernel", 2)
-    pool_stride = _int_tuple(stride or kernel_size, "avg_pool2d stride", 2)
-    pool_padding = _int_tuple(padding or (0, 0), "avg_pool2d padding", 2)
-    source = _node_value(node.args[0], graph)
-    result = _result_value(op, graph)
-    if source.shape is None or len(source.shape) != 4:
-        raise UnsupportedLowering("avg_pool2d requires a static 4-D input")
-    batch, channels, input_height, input_width = source.shape
-    output_shape = (
-        batch,
-        channels,
-        (input_height + 2 * pool_padding[0] - kernel[0]) // pool_stride[0] + 1,
-        (input_width + 2 * pool_padding[1] - kernel[1]) // pool_stride[1] + 1,
-    )
-    if result.shape != output_shape:
-        raise UnsupportedLowering("avg_pool2d result shape does not match its input")
-
-    kernel_extent = kernel[0] * kernel[1]
-    load = _load(
-        source,
-        (
-            "o0",
-            "o1",
-            _affine(
-                AxisTerm("o2", scale=pool_stride[0]),
-                AxisTerm("r0", divisor=kernel[1], modulus=kernel[0]),
-                offset=-pool_padding[0],
-            ),
-            _affine(
-                AxisTerm("o3", scale=pool_stride[1]),
-                AxisTerm("r0", modulus=kernel[1]),
-                offset=-pool_padding[1],
-            ),
-        ),
-        0,
-    )
-    accumulator_dtype = _accumulator_dtype(result.dtype or "", [source.dtype or ""])
-    combine = Binary(
-        "add",
-        Accumulator(accumulator_dtype),
-        _cast_load(Load(load.id, load.dtype), accumulator_dtype),
-        accumulator_dtype,
-    )
-    post = Cast(
-        Binary(
-            "div",
-            Accumulator(accumulator_dtype),
-            _constant(kernel_extent),
-            accumulator_dtype,
-        ),
-        result.dtype or "",
-        _cast_rounding(accumulator_dtype, result.dtype or ""),
-    )
-    output_domains = _domains("o", result.shape)
-    reduction_domains = (IterationDomain("r0", kernel_extent),)
-    return TensorProgram(
-        family="reduction",
-        source_target=str(node.target),
-        decomposition="indexed window sum divided by the window extent",
-        iteration_domains=(*output_domains, *reduction_domains),
-        reduction_axes=("r0",),
-        loads=(load,),
-        init=_zero(accumulator_dtype),
-        combine=combine,
-        post=post,
-        accumulator_dtype=accumulator_dtype,
-        store=TensorStore(result.id, result.shape, result.dtype or "", result.strides, True),
-        predicates=_predicates((*output_domains, *reduction_domains)),
-    )
-
-
-def _gather_program(node: torch.fx.Node, op: Op, graph: ComputeGraph) -> TensorProgram:
-    if len(node.args) != 3:
-        raise UnsupportedLowering("gather must have three arguments")
-    source = _node_value(node.args[0], graph)
-    dimension = _normalized_dimension(node.args[1], len(source.shape or ()))
-    index = _node_value(node.args[2], graph)
-    result = _result_value(op, graph)
-    if source.shape is None or index.shape is None or result.shape is None:
-        raise UnsupportedLowering("gather operands need static shapes")
-    if index.shape != result.shape or source.shape != result.shape:
-        raise UnsupportedLowering("gather operands and result must have the same shape")
-    if index.id not in graph.inputs:
-        raise UnsupportedLowering("data-dependent gather requires a runtime index input")
-    if index.dtype not in {
-        "torch.int32",
-        "torch.int64",
-    }:
-        raise UnsupportedLowering("gather indices must be int32 or int64")
-
-    output_axes = tuple(f"o{dimension_index}" for dimension_index in range(len(result.shape)))
-    index_load = _load(index, output_axes, 0)
-    source_axes = tuple(
-        DataIndex(index_load.id) if dimension_index == dimension else axis
-        for dimension_index, axis in enumerate(output_axes)
-    )
-    source_load = _load(source, source_axes, 1)
-    return TensorProgram(
-        family="elementwise",
-        source_target=str(node.target),
-        decomposition="data-indexed gather with a validated runtime index domain",
-        iteration_domains=_domains("o", result.shape),
-        reduction_axes=(),
-        loads=(index_load, source_load),
-        init=None,
-        combine=Load(source_load.id, source_load.dtype),
-        post=None,
-        accumulator_dtype=None,
-        store=TensorStore(result.id, result.shape, result.dtype or "", result.strides, True),
-        predicates=_predicates(_domains("o", result.shape)),
-    )
-
-
 LOWERERS: dict[Any, LoweringRule] = {
     torch.ops.aten.add.Tensor: lambda node, op, graph: _binary_program(node, op, graph, "add"),
     torch.ops.aten.add.Scalar: lambda node, op, graph: _binary_program(node, op, graph, "add"),
@@ -2242,9 +2094,6 @@ LOWERERS: dict[Any, LoweringRule] = {
     torch.ops.aten.addmm.default: _addmm_program,
     torch.ops.aten.linear.default: _linear_program,
     torch.ops.aten.convolution.default: _convolution_program,
-    torch.ops.aten.conv2d.default: _conv2d_program,
-    torch.ops.aten.avg_pool2d.default: _avg_pool2d_program,
-    torch.ops.aten.gather.default: _gather_program,
     torch.ops.aten.sum.dim_IntList: lambda node, op, graph: _reduction_program(
         node, op, graph, False
     ),
@@ -2535,82 +2384,16 @@ def lower_semantics(graph: ComputeGraph) -> ComputeGraph:
     return lowered
 
 
-CANONICAL_TARGETS = frozenset(
-    {
-        operator.getitem,
-        torch.ops.aten.bitwise_and.Tensor,
-        torch.ops.aten.bmm.default,
-        torch.ops.aten.cat.default,
-        torch.ops.aten.clone.default,
-        torch.ops.aten.cos.default,
-        torch.ops.aten.exp.default,
-        torch.ops.aten.expand.default,
-        torch.ops.aten.full.default,
-        torch.ops.prims.iota.default,
-        torch.ops.aten.pow.Tensor_Scalar,
-        "prims.prepare_softmax_online.default",
-        torch.ops.aten.rsqrt.default,
-        torch.ops.aten.scalar_tensor.default,
-        torch.ops.aten.sin.default,
-        torch.ops.aten.slice.Tensor,
-        torch.ops.aten.unsqueeze.default,
-    }
-)
-
-
-def canonicalize_semantics(graph: ComputeGraph) -> ComputeGraph:
-    lowered = lower_semantics(graph)
-    canonical_ops: dict[str, Op] = {}
-    for op_id, operation in lowered.ops.items():
-        target = lowered.source_nodes[operation.source_fx_ids[0]].target
-        program = operation.tensor_program
-        canonical = program is not None and (
-            target in CANONICAL_TARGETS
-            or str(target) in CANONICAL_TARGETS
-            or isinstance(program, CanonicalProgram)
-        )
-        result_roles = (
-            program.result_roles
-            if isinstance(program, CanonicalProgram)
-            else ("result",)
-            if program is not None
-            else ()
-        )
-        numerical_rules = {
-            **operation.numerical_rules,
-            "canonical": canonical,
-            "result_roles": result_roles,
-        }
-        canonical_ops[op_id] = replace(operation, numerical_rules=numerical_rules)
-    canonicalized = replace(lowered, ops=canonical_ops)
-    from .graph import verify_compute_graph
-
-    verify_compute_graph(canonicalized)
-    return canonicalized
-
-
-def semantic_coverage(graph: ComputeGraph) -> dict[str, int]:
-    canonical = sum(
-        bool(operation.numerical_rules.get("canonical")) for operation in graph.ops.values()
-    )
-    known = sum(operation.tensor_program is not None for operation in graph.ops.values())
-    return {
-        "canonical": canonical,
-        "generic": known - canonical,
-        "unresolved": len(graph.ops) - known,
-    }
+canonicalize_semantics = lower_semantics
 
 
 def dump_lowering_graph(graph: ComputeGraph, path: str | Path) -> Path:
-    coverage = semantic_coverage(graph)
-    known = coverage["canonical"] + coverage["generic"]
+    known = sum(op.tensor_program is not None for op in graph.ops.values())
     lines = [
         "# LoweringGraph",
         (
             f"values={len(graph.values)} operations={len(graph.ops)} "
             f"known={known} unknown={len(graph.ops) - known} "
-            f"canonical={coverage['canonical']} generic={coverage['generic']} "
-            f"unresolved={coverage['unresolved']} "
             f"inputs={len(graph.inputs)} outputs={len(graph.outputs)}"
         ),
         "",
@@ -2625,7 +2408,6 @@ def dump_lowering_graph(graph: ComputeGraph, path: str | Path) -> Path:
             f"results={list(operation.results)} "
             f"family={program.family if program is not None else None} "
             f"known={program is not None} "
-            f"canonical={bool(operation.numerical_rules.get('canonical'))} "
             f"reason={operation.numerical_rules.get('reason', '')!r}"
         )
 

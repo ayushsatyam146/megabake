@@ -21,8 +21,157 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 import cutlass.utils.blackwell_helpers as sm100_utils
 
 from .cutlass_upstream import dense_gemm_persistent as upstream
-from .tcgen_gemm import Sm100TmaGemm, _finish_value, ab_stages, acc_dtype, io_dtype
-from .persistent_gemm import PersistentStorage, PersistentStorageWide
+from .descriptors import table_descriptor
+
+io_dtype = cutlass.BFloat16
+acc_dtype = cutlass.Float32
+ab_stages = 4
+
+
+@cute.jit
+def _finish_value(accumulator, output_coord, epilogues, epilogue_state):
+    value = accumulator.to(io_dtype)
+    if cutlass.const_expr(len(epilogues) > 0):
+        kind, tensors = epilogue_state()
+        for index in cutlass.range_constexpr(len(epilogues)):
+            if kind == index + 1:
+                value = epilogues[index](
+                    accumulator,
+                    cutlass.Float32(0.0),
+                    output_coord[1],
+                    output_coord[0],
+                    tensors[index],
+                )
+    return value
+
+
+@cute.struct
+class SharedStorage:
+    ab_mbar_ptr: cute.struct.MemRange[cutlass.Int64, ab_stages * 2]
+    acc_mbar_ptr: cute.struct.MemRange[cutlass.Int64, 2]
+    tmem_holding_buf: cutlass.Int32
+    split_arrival: cutlass.Int32
+    sA: cute.struct.Align[cute.struct.MemRange[io_dtype, 128 * 64 * ab_stages], 128]
+    sB: cute.struct.Align[cute.struct.MemRange[io_dtype, 8 * 64 * ab_stages], 128]
+
+
+@cute.struct
+class SharedStorageWide:
+    ab_mbar_ptr: cute.struct.MemRange[cutlass.Int64, ab_stages * 2]
+    acc_mbar_ptr: cute.struct.MemRange[cutlass.Int64, 2]
+    tmem_holding_buf: cutlass.Int32
+    split_arrival: cutlass.Int32
+    sA: cute.struct.Align[cute.struct.MemRange[io_dtype, 128 * 64 * ab_stages], 128]
+    sB: cute.struct.Align[cute.struct.MemRange[io_dtype, 32 * 64 * ab_stages], 128]
+
+
+@cute.struct
+class PersistentStorage:
+    ab_mbar_ptr: cute.struct.MemRange[cutlass.Int64, ab_stages * 2]
+    acc_mbar_ptr: cute.struct.MemRange[cutlass.Int64, 4]
+    tmem_holding_buf: cutlass.Int32
+    split_arrival: cutlass.Int32
+    sA: cute.struct.Align[cute.struct.MemRange[io_dtype, 128 * 64 * ab_stages], 128]
+    sB: cute.struct.Align[cute.struct.MemRange[io_dtype, 8 * 64 * ab_stages], 128]
+
+
+@cute.struct
+class PersistentStorageWide:
+    ab_mbar_ptr: cute.struct.MemRange[cutlass.Int64, ab_stages * 2]
+    acc_mbar_ptr: cute.struct.MemRange[cutlass.Int64, 4]
+    tmem_holding_buf: cutlass.Int32
+    split_arrival: cutlass.Int32
+    sA: cute.struct.Align[cute.struct.MemRange[io_dtype, 128 * 64 * ab_stages], 128]
+    sB: cute.struct.Align[cute.struct.MemRange[io_dtype, 32 * 64 * ab_stages], 128]
+
+
+@cute.jit
+def build_sm100_table_descriptors(
+    prepared,
+    descriptors: cute.Tensor,
+    gemm: cutlass.Int32,
+    a_address: cutlass.Int64,
+    b_address: cutlass.Int64,
+    c_address: cutlass.Int64,
+    mnk: cutlass.Constexpr,
+    c_m_major: cutlass.Constexpr = False,
+    splits: cutlass.Constexpr = 1,
+):
+    """Create per-phase TMA maps for the weight and activation operands."""
+    m, n, k = mnk
+    tensor_bindings, _, _ = prepared
+    atoms = (tensor_bindings[0], tensor_bindings[2])
+    a = cute.make_tensor(
+        cute.make_ptr(io_dtype, a_address, cute.AddressSpace.gmem, assumed_align=16),
+        cute.make_layout((m, k), stride=(k, 1)),
+    )
+    b = cute.make_tensor(
+        cute.make_ptr(io_dtype, b_address, cute.AddressSpace.gmem, assumed_align=16),
+        cute.make_layout((n, k), stride=(k, 1)),
+    )
+    tensors = (a, b)
+    for operand in cutlass.range_constexpr(2):
+        pointer = table_descriptor(descriptors, gemm, operand, cute.AddressSpace.gmem)
+        with cute.arch.elect_one():
+            cpasync.copy_tensormap(atoms[operand], pointer)
+        cute.arch.sync_warp()
+        cpasync.update_tma_descriptor(atoms[operand], tensors[operand], pointer)
+        cute.arch.sync_warp()
+
+
+class Sm100TmaGemm:
+    """Base setup for SM100 BF16 TMA/tcgen05 table bodies."""
+
+    shared_storage = SharedStorage
+
+    def __init__(self, feature_tile: int = 128, splits: int = 1, token_tile: int = 8, epilogues=()):
+        if feature_tile not in (64, 128):
+            raise ValueError("SM100 tcgen feature tile must be 64 or 128")
+        if token_tile not in (8, 16, 32):
+            raise ValueError("SM100 tcgen token tile must be 8, 16 or 32")
+        self.feature_tile = feature_tile
+        self.splits = splits
+        self.token_tile = token_tile
+        self.shared_storage = SharedStorage if token_tile == 8 else SharedStorageWide
+        self.epilogues = epilogues
+
+    @cute.jit
+    def prepare(self, a: cute.Tensor, b: cute.Tensor, c: cute.Tensor, max_active_clusters):
+        a2 = a[None, None, 0]
+        b2 = b[None, None, 0]
+        c2 = c[None, None, 0]
+        mma_inst_shape_mnk = (self.feature_tile, self.token_tile, 16)
+        mma_tiler_mnk = (self.feature_tile, self.token_tile, 64)
+        op = tcgen05.MmaF16BF16Op(
+            io_dtype,
+            acc_dtype,
+            mma_inst_shape_mnk,
+            tcgen05.CtaGroup.ONE,
+            tcgen05.OperandSource.SMEM,
+            tcgen05.OperandMajorMode.K,
+            tcgen05.OperandMajorMode.K,
+        )
+        tiled_mma = cute.make_tiled_mma(op)
+        a_layout = sm100_utils.make_smem_layout_a(
+            tiled_mma, mma_tiler_mnk, a2.element_type, ab_stages
+        )
+        b_layout = sm100_utils.make_smem_layout_b(
+            tiled_mma, mma_tiler_mnk, b2.element_type, ab_stages
+        )
+        a_stage = cute.select(a_layout, mode=[0, 1, 2])
+        b_stage = cute.select(b_layout, mode=[0, 1, 2])
+        copy_op = cpasync.CopyBulkTensorTileG2SOp(tcgen05.CtaGroup.ONE)
+        a_atom, a_tensor = cute.nvgpu.make_tiled_tma_atom_A(
+            copy_op, a2, a_stage, mma_tiler_mnk, tiled_mma
+        )
+        b_atom, b_tensor = cute.nvgpu.make_tiled_tma_atom_B(
+            copy_op, b2, b_stage, mma_tiler_mnk, tiled_mma
+        )
+        return (
+            (a_atom, a_tensor, b_atom, b_tensor, tiled_mma, None, a_layout, b_layout),
+            (None, c2, None),
+            None,
+        )
 
 
 class PersistentDenseGemmKernel(upstream.PersistentDenseGemmKernel):

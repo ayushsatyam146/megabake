@@ -1,12 +1,10 @@
-"""CUDA graphs of compiled callables (``TargetBackend.wrap_cudagraphs`` and
-``TargetBackend.graphed``).
+"""CUDA graphs of compiled callables (``TargetBackend.wrap_cudagraphs``).
 
 ``cudagraph_tree_runner`` wraps a boxed callable (``fn(list_of_inputs)``) in
 PyTorch's ``cudagraphify_impl`` (``cudagraph_trees``), the replay path
 Inductor uses for ``mode="max-autotune"``. MegaBake's backend wraps its
 megakernel with it (``wrap_cudagraph_trees``), so a MegaBake call replays
 through the same code as an Inductor call compiled with its own CUDA graphs.
-``GraphedCall`` captures one call in a plain ``torch.cuda.CUDAGraph``.
 """
 
 from __future__ import annotations
@@ -17,27 +15,6 @@ from typing import Any
 import torch
 import torch.utils._pytree as pytree
 
-from ...diagnostics import CompilerDiagnostic, CompilerError
-
-
-def mutated_placeholder_positions(graph: torch.fx.GraphModule) -> tuple[int, ...]:
-    """Positions of the placeholders an op of ``graph`` writes in place
-    (``copy_`` of a mutated input, an ``index_put_`` the reinplacing pass
-    made, any op whose schema writes the argument)."""
-    placeholders = [node for node in graph.graph.nodes if node.op == "placeholder"]
-    written: set[torch.fx.Node] = set()
-    for node in graph.graph.nodes:
-        schema = getattr(node.target, "_schema", None)
-        if node.op != "call_function" or schema is None or not schema.is_mutable:
-            continue
-        for argument, declared in zip(node.args, schema.arguments):
-            if (
-                isinstance(argument, torch.fx.Node)
-                and declared.alias_info is not None
-                and declared.alias_info.is_write
-            ):
-                written.add(argument)
-    return tuple(index for index, node in enumerate(placeholders) if node in written)
 
 
 def output_stack_traces(graph: torch.fx.GraphModule) -> list[str | None]:
@@ -185,62 +162,3 @@ def wrap_cudagraph_trees(
         if hasattr(forward, attr):
             setattr(wrapped, attr, getattr(forward, attr))
     return wrapped
-
-
-class GraphedCall:
-    """One MegaBake call captured in a CUDA graph; made by ``graphed``."""
-
-    def __init__(self, function: Callable[..., Any], args: tuple[Any, ...], warmup: int):
-        from ...runtime import recording_graph_launches
-
-        # The graph retains kernel handles, so their compiled owner must stay alive.
-        self._function = function
-        self._inputs, self._spec = pytree.tree_flatten(args)
-        saved = [leaf.clone() if isinstance(leaf, torch.Tensor) else None for leaf in self._inputs]
-        side = torch.cuda.Stream()
-        side.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(side):
-            for _ in range(warmup):
-                function(*args)
-            # Warm-up calls advance stateful arguments (KV caches); undo them.
-            for leaf, original in zip(self._inputs, saved, strict=True):
-                if original is not None:
-                    leaf.copy_(original)
-        torch.cuda.current_stream().wait_stream(side)
-        torch.cuda.synchronize()
-        del saved
-        self._graph = torch.cuda.CUDAGraph()
-        with recording_graph_launches() as launched:
-            with torch.cuda.graph(self._graph):
-                self.output = function(*args)
-            self._states = tuple(dict.fromkeys(launched))
-        if not self._states:
-            raise CompilerError(
-                CompilerDiagnostic(
-                    "callable-binding",
-                    "the captured call launched no MegaBake kernel",
-                    requirement="a MegaBake-compiled function",
-                )
-            )
-
-    def __call__(self, *args: Any) -> Any:
-        leaves, spec = pytree.tree_flatten(args)
-        if spec != self._spec:
-            raise ValueError("a graphed call takes the argument structure it was captured with")
-        for given, captured in zip(leaves, self._inputs, strict=True):
-            if given is captured:
-                continue
-            if not isinstance(captured, torch.Tensor):
-                if given != captured:
-                    raise ValueError(f"graphed call captured {captured!r}, got {given!r}")
-            elif given.shape != captured.shape or given.dtype != captured.dtype:
-                raise ValueError(
-                    f"graphed call captured a {captured.dtype} {tuple(captured.shape)} tensor, "
-                    f"got {given.dtype} {tuple(given.shape)}"
-                )
-            else:
-                captured.copy_(given)
-        for state in self._states:
-            state.graph_replayed()
-        self._graph.replay()
-        return self.output

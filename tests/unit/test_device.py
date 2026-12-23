@@ -31,7 +31,7 @@ def _target(sms: int = 60, architecture: str = "sm90a") -> TargetFacts:
 
 
 def test_every_spec_file_loads_and_round_trips():
-    assert {"h100", "b200", "mi300x", "tpu-v7", "h200-mig-3g71gb"} <= set(spec_names())
+    assert {"h100", "b200", "a100", "l40s", "h200-mig-3g71gb"} <= set(spec_names())
     for name in spec_names():
         tree = load_spec(name)
         assert tree.workers >= 1
@@ -41,14 +41,11 @@ def test_every_spec_file_loads_and_round_trips():
         assert again == tree and hash(again) == hash(tree)
 
 
-def test_one_schema_covers_three_mechanism_families():
-    workers = {name: load_spec(name).workers for name in ("h100", "mi300x", "tpu-v7")}
-    assert workers == {"h100": 132, "mi300x": 8 * 38, "tpu-v7": 2}
-    families = {load_spec(name).family for name in ("h100", "mi300x", "tpu-v7")}
-    assert families == {"hopper", "cdna3", "tpu"}
-    # AMD has no bulk copy engine; a TPU needs no barrier.
-    assert list(load_spec("mi300x").edge().mechanisms) == ["thread_load"]
-    assert load_spec("tpu-v7").barrier_s() == 0.0
+def test_one_schema_covers_supported_cuda_families():
+    workers = {name: load_spec(name).workers for name in ("h100", "b200", "a100", "l40s")}
+    assert workers["h100"] == 132
+    families = {load_spec(name).family for name in ("h100", "b200", "a100")}
+    assert families == {"hopper", "blackwell", "ampere"}
 
 
 def test_shared_edge_saturates_before_all_leaves_are_active():
@@ -71,9 +68,6 @@ def test_staging_depth_counts_only_free_capacity_of_all_instances():
     leaf_bytes = tree.leaf.capacity_bytes * 132
     assert tree.staging_depth_s() == pytest.approx(leaf_bytes / tree.read_bandwidth())
     assert tree.staging_depth_s(reserved_bytes=tree.leaf.capacity_bytes) == 0.0
-    # The Infinity Cache is one instance; the L2 below it has eight.
-    amd = load_spec("mi300x")
-    assert amd.staging_depth_s("xcd_l2") == pytest.approx(8 * 4e6 / amd.read_bandwidth())
 
 
 def test_tree_for_target_takes_the_targets_leaf_count_and_family():

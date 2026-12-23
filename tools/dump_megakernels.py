@@ -107,7 +107,7 @@ def _write_phases(path: Path, compiled: Any) -> None:
             f"[{phase.index:4d}] {phase.region_id}  "
             f"body={phase.body.provider}/{phase.body.name}"
             + (f" variant={emission.body_variant_id}" if emission else "")
-            + f" work_items={len(phase.work_items)}"
+            + f" work_items={phase.work_item_count}"
             + f" barrier={'yes' if phase.barrier else 'no'}"
         )
         lines.append(f"        fx: {', '.join(fx_nodes) or '-'}")

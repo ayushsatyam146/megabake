@@ -35,14 +35,6 @@ STEPS = 3
 SHAPES = {"registers": (40, 20), "staged": (320, 264)}
 
 
-@pytest.fixture(autouse=True)
-def table_launch(monkeypatch):
-    from megabake import compiler
-
-    # The absorbed attention runs the table launch's split-context body.
-    monkeypatch.setattr(compiler, "_TABLE_LAUNCH_OPS", 0)
-
-
 def _model(attention: str, capacity: int) -> torch.nn.Module:
     from transformers import LlamaConfig, LlamaForCausalLM
 

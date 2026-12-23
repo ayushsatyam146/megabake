@@ -63,7 +63,7 @@ class SelectionPolicy:
     # Large graphs use a table-driven launch: tensors come from a device
     # address table and TMA GEMM descriptors are written per phase in the
     # kernel prologue, so bodies must share one GEMM shared-memory layout.
-    table_launch: bool = False
+    table_launch: bool = True
     # Launch-wide choices of the target generation's providers, made once
     # per graph (``Generation.launch_options``); each generation defines its
     # own type, and None means its defaults.
@@ -73,19 +73,12 @@ class SelectionPolicy:
     # The launch's ``device.DeviceTree``: the rates and capacities providers
     # and the planner decide with. None plans as before the tree existed.
     device: Any = None
-    event_schedule: bool = False
     # Active decode KV valid length (power-of-two bucket when inferred from
     # live inputs); None falls back to each cache's static capacity.
     kv_valid_length: int | None = None
     # Pre-ranked target_options from the generation's autotuner; search_plans
     # compiles and times them in order after ``target_options``.
     autotuned_variants: tuple[Any, ...] = ()
-
-
-@dataclass(frozen=True)
-class WorkItem:
-    output_tile: tuple[int, ...]
-    reduction_range: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -226,26 +219,11 @@ class StagingContract:
     blocks_producer_ring: bool = False
     # The body preloads its operands across the barrier in front of its
     # interval, so no counted hand-off may drop that barrier.
-    preloads_across_barrier: bool = False
     ring_group: Any = None
     page_bytes: int = 0
     staged_bytes_per_page: int = 0
     max_body_threads: int = 0
     body_thread_multiple: int = 1
-
-
-@dataclass(frozen=True)
-class NormFoldContract:
-    """Whether a contraction folds an adjacent RMSNorm into its epilogue
-    (schedule._fold_norms): ``can_produce`` stores the normed output and
-    its row statistics, ``can_consume`` scales its accumulator rows by them.
-    Both need at most ``max_rows`` rows. The producer stores one row
-    statistic per token for every ``feature_tile`` output features."""
-
-    can_produce: bool = False
-    can_consume: bool = False
-    max_rows: int = 0
-    feature_tile: int = 64
 
 
 @dataclass(frozen=True)
@@ -315,7 +293,6 @@ class BodyConfig:
     sync: SyncContract = SyncContract()
     memory: MemoryContract = MemoryContract()
     staging: StagingContract = StagingContract()
-    norm_fold: NormFoldContract = NormFoldContract()
     recompute: RecomputeContract = RecomputeContract()
     # Providers may prioritize a compatible implementation over the default
     # cost ordering. Zero retains the generic planner's normal ordering.
@@ -394,9 +371,6 @@ class Generation:
     # target_options tuples for measured plan search:
     # (graph, target, policy, example_inputs) -> tuple[options, ...].
     autotune_options: Callable[..., tuple[Any, ...]] | None = None
-    # Whether the generation's GEMMs absorb an RMSNorm's row scale into
-    # their epilogue cheaply (prepare.absorb_rms_norms).
-    norm_absorption: Callable[[], bool] | None = None
 
 
 def widened_participants(config: BodyConfig, threads: int) -> ParticipantContract:

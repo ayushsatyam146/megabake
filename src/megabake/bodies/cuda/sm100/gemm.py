@@ -23,7 +23,6 @@ from ...interface import (
     widened_participants,
 )
 from ..generic import GeneratedContractionBody, generic_config
-from .config import persistent_gemm_settings
 
 BLACKWELL_ARCHITECTURES = frozenset({"sm100", "sm103", "sm120", "sm121"})
 
@@ -111,7 +110,6 @@ def _sm100_tma_candidate(program, base, target, policy, paired, fused=False):
             and not policy.target_options.tma_gemm
         )
         or not policy.table_launch
-        or policy.event_schedule
         or not mode_enabled
         or program.store.dtype != "torch.bfloat16"
     ):
@@ -125,11 +123,6 @@ def _sm100_tma_candidate(program, base, target, policy, paired, fused=False):
     feature_tile = (
         64 if tile_setting == "64" or (tile_setting == "auto" and columns % 128 != 0) else 128
     )
-    from .tuning import choice_for_shape
-
-    measured = choice_for_shape(target, rows, columns, reduction)
-    if measured is not None:
-        feature_tile = measured[0]
     token_setting = os.environ.get("MEGABAKE_SM100_TOKEN_TILE", "8")
     token_tile = int(token_setting) if token_setting in {"8", "16", "32"} else 8
     # Token rows the tcgen05 body takes: past 32, so a 128-token prefill's
@@ -158,15 +151,7 @@ def _sm100_tma_candidate(program, base, target, policy, paired, fused=False):
             and output_tiles * count <= target.multiprocessor_count
         ):
             splits = count
-    if measured is not None:
-        splits = measured[1]
-    settings = persistent_gemm_settings()
-    persistent, persistent_width, acc_stages, cutlass_fork = (
-        settings.enabled,
-        settings.width,
-        settings.stages,
-        settings.cutlass_fork,
-    )
+    acc_stages = 2 if os.environ.get("MEGABAKE_SM100_PERSISTENT_STAGES") == "2" else 1
     from ..generic import _layouts
 
     return replace(
@@ -174,10 +159,7 @@ def _sm100_tma_candidate(program, base, target, policy, paired, fused=False):
         provider="sm100_tma",
         selection_priority=-2,
         name=(
-            f"sm100_tma_swapab_{token_tile}x{feature_tile}"
-            + (f"_persistent{acc_stages}" if persistent else "")
-            + ("_w128" if persistent and persistent_width == 128 else "")
-            + ("_fork" if cutlass_fork else "")
+            f"sm100_tma_swapab_{token_tile}x{feature_tile}_persistent{acc_stages}_fork"
             + (f"_k{splits}" if splits > 1 else "")
             + ("_epilogue" if fused else "")
         ),
@@ -191,17 +173,9 @@ def _sm100_tma_candidate(program, base, target, policy, paired, fused=False):
             reduction_splits=splits,
         ),
         participants=ParticipantContract(
-            participating_threads=persistent_width if persistent else 128,
-            waiting_threads=persistent_width if persistent else 128,
-            warp_roles=(
-                ("epilogue",) * 4
-                + (("mma", "tma") if cutlass_fork else ("tma", "mma"))
-                + ("idle", "idle")
-                if persistent and persistent_width == 256
-                else ("tma_epilogue", "mma_epilogue", "epilogue", "epilogue")
-                if persistent
-                else ("tma_mma", "epilogue", "epilogue", "epilogue")
-            ),
+            participating_threads=256,
+            waiting_threads=256,
+            warp_roles=("epilogue",) * 4 + ("mma", "tma", "idle", "idle"),
             registers_per_thread=128,
         ),
         pipeline=replace(
@@ -226,12 +200,10 @@ def _sm100_tma_candidate(program, base, target, policy, paired, fused=False):
         ),
         evidence=ResourceEvidence(
             measured=False,
-            source="experimental SM100 persistent pipeline"
-            if persistent
-            else "experimental SM100 TMA/tcgen05 pipeline",
-            revision="cutlass-4.8.0-persistent" if persistent else "cutlass-4.8.0-tutorial",
+            source="experimental SM100 persistent pipeline",
+            revision="cutlass-4.8.0-persistent",
             resources={
-                "threads": persistent_width if persistent else 128,
+                "threads": 256,
                 "shared_bytes": 73_728 if token_tile == 8 else 86_016,
             },
             measurements={},
@@ -325,8 +297,8 @@ class BlackwellGemmProvider:
             return reject("provider requires a single tensor program")
         program = region.tensor_programs[0]
         paired = isinstance(region.semantics, GemmEpilogue) and region.semantics.paired
-        if paired and os.environ.get("MEGABAKE_SM100_PAIRED_MATVEC") != "1":
-            return reject("experimental paired matvec is disabled")
+        if paired:
+            return reject("paired GEMM is not supported by BlackwellGemmProvider")
         if (
             program.family != "contraction"
             or (len(program.loads) != 3 if paired else len(program.loads) < 2)
@@ -435,76 +407,12 @@ class BlackwellGemmProvider:
                 if tma is not None
                 else reject("SM100 fused epilogues require the compatible TMA body")
             )
-        # Warp reduction changes BF16 accumulation order and can change greedy
-        # tokens. Keep it an explicit experiment until wider model validation.
-        if not paired and os.environ.get("MEGABAKE_SM100_MATVEC") != "1":
-            return CandidateSet((tma, mma) if tma is not None else (mma,), ())
-        contiguous_k = right.strides[right.axes.index("r0")] == 1
-        rows = program.store.shape[0]
-        if (
-            target.architecture == "sm100"
-            and 1 <= rows <= 4
-            and (not paired or rows == 1)
-            and program.store.shape[1] >= 128
-            and contiguous_k
-        ):
-            name = (
-                "blackwell_matvec_pair_1x16"
-                if paired
-                else "blackwell_matvec_1x16"
-                if rows == 1
-                else f"blackwell_smallrows_{rows}x16"
-            )
-            matvec = replace(
-                base,
-                provider=self.provider_name,
-                selection_priority=-1,
-                name=name,
-                tiles=TileContract(
-                    cta_shape=(rows, 16),
-                    cluster_shape=(1, 1),
-                    work_partition="four warps, each reducing four output columns over K",
-                    mma_family=None,
-                    reduction_tile=(32,),
-                ),
-                participants=ParticipantContract(
-                    participating_threads=128,
-                    waiting_threads=128,
-                    warp_roles=("matvec",) * 4,
-                    registers_per_thread=64,
-                ),
-                completion=replace(
-                    base.completion,
-                    register_fragments="warp-reduced FP32 accumulators are cast and stored before return",
-                ),
-                evidence=ResourceEvidence(
-                    measured=False,
-                    source="SM100 warp-parallel small-row contraction",
-                    revision="sm100-matvec-v1",
-                    resources={"threads": 128, "shared_bytes": 0},
-                    measurements={},
-                ),
-            )
-            if tma is not None:
-                return CandidateSet((tma, matvec, mma), ())
-            return CandidateSet((matvec,) if paired else (matvec, mma), ())
-        if tma is not None:
-            return CandidateSet((tma, mma), ())
-        if paired:
-            return reject("paired GEMM is supported only by SM100 single-row matvec")
-        return CandidateSet((mma,), ())
+        return CandidateSet((tma, mma) if tma is not None else (mma,), ())
 
 
 def emit_blackwell_gemm(program: TensorProgram, config: BodyConfig) -> GeneratedContractionBody:
     """Emit a synchronous 16x32 CTA tile with predicated M/N/K tails."""
     validate_body_config(config)
-    if config.provider == "blackwell_mma" and config.name.startswith("blackwell_smallrows_"):
-        return _emit_blackwell_smallrows(program, config)
-    if config.provider == "blackwell_mma" and config.name in {
-        "blackwell_matvec_1x16",
-        "blackwell_matvec_pair_1x16",
-    }:
-        return _emit_blackwell_matvec(program, config)
     if config.provider != "blackwell_mma" or config.tiles.cta_shape != (16, 32):
         raise ValueError("Blackwell GEMM requires the 16x32 warp MMA body contract")
     rows, columns = program.store.shape
@@ -569,171 +477,3 @@ def run(
         phases=("output_tile", "warp_mma", "epilogue"),
     )
 
-
-def _emit_blackwell_matvec(program: TensorProgram, config: BodyConfig) -> GeneratedContractionBody:
-    """One warp reduces K for four columns, with FP32 accumulation."""
-    rows, columns = program.store.shape
-    if rows != 1 or config.tiles.cta_shape != (1, 16):
-        raise ValueError("Blackwell matvec requires one row and a 1x16 tile")
-    reduction = next(d.size for d in program.iteration_domains if d.axis == "r0")
-    dtype = "cutlass.BFloat16" if program.store.dtype == "torch.bfloat16" else "cutlass.Float16"
-    paired = config.name == "blackwell_matvec_pair_1x16"
-    transposed = program.loads[1].axes == ("r0", "o1")
-    bindings = 4 if paired else 3
-    output_view = (
-        f"    output_row = cute.make_tensor(tensor_bindings[{bindings - 1}].iterator, "
-        f"cute.make_layout({columns}))\n"
-        if paired
-        else ""
-    )
-    cols = "\n".join(f"        col{i} = tile_id * 16 + warp * 4 + {i}" for i in range(4))
-    init = "\n".join(
-        f"        acc{i} = cutlass.Float32(0.0)"
-        + (f"\n        other{i} = cutlass.Float32(0.0)" if paired else "")
-        for i in range(4)
-    )
-    accum = "\n".join(
-        f"            if kk < {reduction} and col{i} < {columns}:\n"
-        f"                acc{i} = acc{i} + x * tensor_bindings[1]["
-        f"{'kk, col' + str(i) if transposed else 'col' + str(i) + ', kk'}].to(cutlass.Float32)"
-        + (
-            f"\n                other{i} = other{i} + x * tensor_bindings[2]["
-            f"{'kk, col' + str(i) if transposed else 'col' + str(i) + ', kk'}].to(cutlass.Float32)"
-            if paired
-            else ""
-        )
-        for i in range(4)
-    )
-    stores = []
-    for i in range(4):
-        stores.append(f"        sum{i} = cute.arch.warp_reduction_sum(acc{i})")
-        if paired:
-            from ..generic import _cast_expression, _emit_expression
-
-            stores.append(f"        other_sum{i} = cute.arch.warp_reduction_sum(other{i})")
-            result = (
-                _cast_expression(
-                    _emit_expression(program.post, {}, {"o0": "0", "o1": f"col{i}"}, ()),
-                    program.store.dtype,
-                )
-                .code.replace("accumulator_1", f"other_sum{i}")
-                .replace("accumulator", f"sum{i}")
-            )
-        else:
-            result = f"{dtype}(sum{i})"
-        stores.append(f"        if lane == 0 and col{i} < {columns}:")
-        target = "output_row" if paired else f"tensor_bindings[{bindings - 1}]"
-        coordinates = f"col{i}" if paired else f"0, col{i}"
-        stores.append(f"            {target}[{coordinates}] = {result}")
-    stores = "\n".join(stores)
-    source = f"""import cutlass
-import cutlass.cute as cute
-
-@cute.kernel
-def run(
-    work_iterator: cute.Tensor,
-    tensor_bindings: tuple[{", ".join(["cute.Tensor"] * bindings)}],
-    scratch,
-    epilogue,
-):
-    block, _, _ = cute.arch.block_idx()
-    thread, _, _ = cute.arch.thread_idx()
-    workers, _, _ = cute.arch.grid_dim()
-    lane = thread % 32
-    warp = thread // 32
-{output_view}    for tile in cutlass.range(block, cute.size(work_iterator), workers):
-        tile_id = cutlass.Int32(work_iterator[tile])
-{cols}
-{init}
-        for kk_base in cutlass.range(0, {reduction}, 32):
-            kk = kk_base + lane
-            x = cutlass.Float32(0.0)
-            if kk < {reduction}:
-                x = tensor_bindings[0][0, kk].to(cutlass.Float32)
-{accum}
-{stores}
-"""
-    return GeneratedContractionBody(
-        source=source,
-        threads_per_cta=128,
-        output_tile_elements=16,
-        reduction_chunk=32,
-        tile_count=(columns + 15) // 16,
-        work_iterator_encoding="one row-major 1x16 output tile ordinal per CTA",
-        phases=("output_tile", "warp_reduce", "epilogue"),
-    )
-
-
-def _emit_blackwell_smallrows(
-    program: TensorProgram, config: BodyConfig
-) -> GeneratedContractionBody:
-    """Reuse each weight across two to four rows while warps reduce K."""
-    rows, columns = program.store.shape
-    if rows not in {2, 3, 4} or config.tiles.cta_shape != (rows, 16):
-        raise ValueError("Blackwell small-row body requires two to four rows")
-    reduction = next(d.size for d in program.iteration_domains if d.axis == "r0")
-    dtype = "cutlass.BFloat16" if program.store.dtype == "torch.bfloat16" else "cutlass.Float16"
-    transposed = program.loads[1].axes == ("r0", "o1")
-    cols = "\n".join(f"        col{i} = tile_id * 16 + warp * 4 + {i}" for i in range(4))
-    init = "\n".join(
-        f"        acc{row}_{col} = cutlass.Float32(0.0)" for row in range(rows) for col in range(4)
-    )
-    inputs = "\n".join(
-        f"                x{row} = tensor_bindings[0][{row}, kk].to(cutlass.Float32)"
-        for row in range(rows)
-    )
-    weights = "\n".join(
-        f"                w{col} = cutlass.Float32(0.0)\n"
-        f"                if col{col} < {columns}:\n"
-        f"                    w{col} = tensor_bindings[1]["
-        f"{'kk, col' + str(col) if transposed else 'col' + str(col) + ', kk'}].to(cutlass.Float32)"
-        for col in range(4)
-    )
-    products = "\n".join(
-        f"                acc{row}_{col} = acc{row}_{col} + x{row} * w{col}"
-        for row in range(rows)
-        for col in range(4)
-    )
-    stores = "\n".join(
-        f"        sum{row}_{col} = cute.arch.warp_reduction_sum(acc{row}_{col})\n"
-        f"        if lane == 0 and col{col} < {columns}:\n"
-        f"            tensor_bindings[2][{row}, col{col}] = {dtype}(sum{row}_{col})"
-        for row in range(rows)
-        for col in range(4)
-    )
-    source = f"""import cutlass
-import cutlass.cute as cute
-
-@cute.kernel
-def run(
-    work_iterator: cute.Tensor,
-    tensor_bindings: tuple[cute.Tensor, cute.Tensor, cute.Tensor],
-    scratch,
-    epilogue,
-):
-    block, _, _ = cute.arch.block_idx()
-    thread, _, _ = cute.arch.thread_idx()
-    workers, _, _ = cute.arch.grid_dim()
-    lane = thread % 32
-    warp = thread // 32
-    for tile in cutlass.range(block, cute.size(work_iterator), workers):
-        tile_id = cutlass.Int32(work_iterator[tile])
-{cols}
-{init}
-        for kk_base in cutlass.range(0, {reduction}, 32):
-            kk = kk_base + lane
-            if kk < {reduction}:
-{inputs}
-{weights}
-{products}
-{stores}
-"""
-    return GeneratedContractionBody(
-        source=source,
-        threads_per_cta=128,
-        output_tile_elements=rows * 16,
-        reduction_chunk=32,
-        tile_count=(columns + 15) // 16,
-        work_iterator_encoding=f"one row-major {rows}x16 output tile ordinal per CTA",
-        phases=("output_tile", "warp_reduce", "epilogue"),
-    )

@@ -125,8 +125,6 @@ def tuner_for_device():
     if not torch.cuda.is_available():
         raise RuntimeError("tuning requires a CUDA device")
     major, minor = torch.cuda.get_device_capability()
-    if (major, minor) == (10, 0):
-        return sm100.tuning
     if (major, minor) == (9, 0):
         from .cuda.sm90 import autotune as sm90_autotune
 
@@ -180,16 +178,6 @@ def option_variants(
     if found is None or found.option_variants is None:
         return ()
     return found.option_variants(options, graph, workers)
-
-
-def supports_norm_absorption(target: TargetFacts | None = None) -> bool:
-    """Whether ``target``'s GEMM bodies (any target's, when None) absorb an
-    RMSNorm's row scale into their epilogues (prepare.absorb_rms_norms)."""
-    generations = GENERATIONS if target is None else tuple(filter(None, (generation(target),)))
-    return any(
-        found.norm_absorption is not None and found.norm_absorption()
-        for found in generations
-    )
 
 
 def describe_work(program: Any, config: BodyConfig, ctx: Any) -> Any:

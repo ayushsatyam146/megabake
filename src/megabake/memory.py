@@ -9,11 +9,10 @@ from .graph import DTYPE_BYTES, ComputeGraph
 from .ir import Accumulator, Binary, Cast, Load
 from .plan import (
     BodySelectionPlan,
-    TensorBufferLayout,
     KernelPlan,
-    TileMap,
+    TensorBufferLayout,
 )
-from .planner import make_tile_maps
+from .planner import region_layouts
 from .schedule import PhaseSchedule, ScheduledPhase
 
 
@@ -144,7 +143,9 @@ def assign_storage(plan: PhaseSchedule, *, reuse_workspace: bool = True) -> Kern
     if plan.dependency_plan is None:
         raise InvalidStorage("phase schedule is missing its dependency plan")
 
-    tile_maps = {tile_map.region_id: tile_map for tile_map in _tile_maps(selection)}
+    layouts = {
+        selected.region_id: region_layouts(selected) for selected in selection.selections
+    }
     min_alignment = selection.target.min_buffer_alignment_bytes
     workspace_requests: list[_WorkspaceRequest] = []
     bindings: list[TensorBinding] = []
@@ -181,7 +182,7 @@ def assign_storage(plan: PhaseSchedule, *, reuse_workspace: bool = True) -> Kern
                         storage_id=alias_roots[value_id],
                         kind="workspace",
                         layout=_value_shaped(
-                            tile_maps[selected.region_id].output_layout,
+                            layouts[selected.region_id][0],
                             selection.graph.values[value_id],
                         ),
                         region_ids=(selected.region_id, *consumers.get(value_id, ())),
@@ -197,7 +198,7 @@ def assign_storage(plan: PhaseSchedule, *, reuse_workspace: bool = True) -> Kern
                         storage_id=value_id,
                         kind="output",
                         layout=_value_shaped(
-                            tile_maps[selected.region_id].output_layout,
+                            layouts[selected.region_id][0],
                             selection.graph.values[value_id],
                         ),
                         region_ids=(selected.region_id, *consumers.get(value_id, ())),
@@ -206,23 +207,14 @@ def assign_storage(plan: PhaseSchedule, *, reuse_workspace: bool = True) -> Kern
                 continue
 
             source_layout = _value_shaped(
-                tile_maps[selected.region_id].output_layout,
+                layouts[selected.region_id][0],
                 selection.graph.values[value_id],
             )
-            conversions = tuple(
-                conversion
-                for conversion in selection.conversions
-                if conversion.value_id == value_id
-            )
-            consumer_layouts = (
-                ()
-                if conversions
-                else tuple(
-                    layout
-                    for region_id in consumers.get(value_id, ())
-                    for candidate_id, layout in tile_maps[region_id].input_layouts
-                    if candidate_id == value_id
-                )
+            consumer_layouts = tuple(
+                layout
+                for region_id in consumers.get(value_id, ())
+                for candidate_id, layout in layouts[region_id][1]
+                if candidate_id == value_id
             )
             readers = (*consumers.get(value_id, ()), *alias_readers.get(value_id, ()))
             workspace_requests.append(
@@ -236,43 +228,17 @@ def assign_storage(plan: PhaseSchedule, *, reuse_workspace: bool = True) -> Kern
                     min_alignment,
                 )
             )
-            region_ids = (selected.region_id, *consumers.get(value_id, ()))
-            if conversions:
-                region_ids = (selected.region_id,)
             bindings.append(
                 TensorBinding(
                     value_id=value_id,
                     storage_id=value_id,
                     kind="workspace",
                     layout=source_layout,
-                    region_ids=region_ids,
+                    region_ids=(selected.region_id, *consumers.get(value_id, ())),
                 )
             )
 
-            for conversion in conversions:
-                converted_id = f"{value_id}:converted:{conversion.target_region_id}"
-                workspace_requests.append(
-                    _make_workspace_request(
-                        converted_id,
-                        value_id,
-                        conversion.source_region_id,
-                        (conversion.target_layout,),
-                        (conversion.target_region_id,),
-                        plan.phases,
-                        min_alignment,
-                    )
-                )
-                bindings.append(
-                    TensorBinding(
-                        value_id=value_id,
-                        storage_id=converted_id,
-                        kind="conversion",
-                        layout=conversion.target_layout,
-                        region_ids=(conversion.target_region_id,),
-                    )
-                )
-
-    bindings.extend(_boundary_bindings(selection, tile_maps))
+    bindings.extend(_boundary_bindings(selection, layouts))
     bindings = _deduplicate_bindings(bindings)
     worker_scratch = _worker_scratch(plan)
     offsets, _workspace_bytes = (
@@ -300,7 +266,6 @@ def assign_storage(plan: PhaseSchedule, *, reuse_workspace: bool = True) -> Kern
         selection=selection,
         dependencies=plan.dependency_plan,
         phases=plan.phases,
-        tile_maps=tuple(tile_maps.values()),
         storage=storage,
         launch=launch,
     )
@@ -335,8 +300,6 @@ def verify_plan(plan: KernelPlan) -> None:
     selected_regions = tuple(selected.region_id for selected in plan.selection.selections)
     if phase_regions != selected_regions:
         raise InvalidStorage("scheduled phases do not cover the selected bodies")
-    if tuple(tile_map.region_id for tile_map in plan.tile_maps) != selected_regions:
-        raise InvalidStorage("tile maps do not cover the selected bodies")
     if plan.dependencies is None:
         raise InvalidStorage("kernel plan is missing its dependency plan")
 
@@ -414,10 +377,6 @@ def verify_plan(plan: KernelPlan) -> None:
     _verify_launch(plan)
     _verify_collective_participation(plan)
     _verify_state_bindings(plan)
-
-
-def _tile_maps(selection: BodySelectionPlan) -> tuple[TileMap, ...]:
-    return make_tile_maps(selection)
 
 
 def _consumers(selection: BodySelectionPlan) -> dict[str, tuple[str, ...]]:
@@ -682,7 +641,8 @@ def _allocate_workspace(
 
 
 def _boundary_bindings(
-    selection: BodySelectionPlan, tile_maps: Mapping[str, TileMap]
+    selection: BodySelectionPlan,
+    layouts: Mapping[str, tuple[TensorBufferLayout, tuple[tuple[str, TensorBufferLayout], ...]]],
 ) -> list[TensorBinding]:
     graph = selection.graph
     parameter_names = set(getattr(graph.runtime_context, "parameter_names", None) or ())
@@ -694,17 +654,17 @@ def _boundary_bindings(
             _make_boundary_binding(
                 value_id,
                 selection,
-                tile_maps,
+                layouts,
                 "state" if value_id in state_value_ids else "input",
             )
         )
 
     for value_id, value in graph.values.items():
         if value.binding_name in parameter_names:
-            bindings.append(_make_boundary_binding(value_id, selection, tile_maps, "parameter"))
+            bindings.append(_make_boundary_binding(value_id, selection, layouts, "parameter"))
 
     for value_id in graph.outputs:
-        bindings.append(_make_boundary_binding(value_id, selection, tile_maps, "output"))
+        bindings.append(_make_boundary_binding(value_id, selection, layouts, "output"))
 
     selected_outputs = {
         value_id for selected in selection.selections for value_id in selected.outputs
@@ -718,7 +678,7 @@ def _boundary_bindings(
                     _make_boundary_binding(
                         value_id,
                         selection,
-                        tile_maps,
+                        layouts,
                         "state" if value_id in state_value_ids else "alias",
                     )
                 )
@@ -729,7 +689,7 @@ def _boundary_bindings(
     for selected in selection.selections:
         for value_id in selected.outputs:
             if value_id not in bound and _aliases_boundary(value_id, graph, direct_boundary_ids):
-                bindings.append(_make_boundary_binding(value_id, selection, tile_maps, "alias"))
+                bindings.append(_make_boundary_binding(value_id, selection, layouts, "alias"))
                 bound.add(value_id)
     return bindings
 
@@ -762,7 +722,7 @@ def _verify_state_bindings(plan: KernelPlan) -> None:
 def _make_boundary_binding(
     value_id: str,
     selection: BodySelectionPlan,
-    tile_maps: Mapping[str, TileMap],
+    layouts: Mapping[str, tuple[TensorBufferLayout, tuple[tuple[str, TensorBufferLayout], ...]]],
     kind: str,
 ) -> TensorBinding:
     graph = selection.graph
@@ -771,7 +731,7 @@ def _make_boundary_binding(
     for selected in selection.selections:
         if value_id not in selected.inputs:
             continue
-        for candidate_id, candidate_layout in tile_maps[selected.region_id].input_layouts:
+        for candidate_id, candidate_layout in layouts[selected.region_id][1]:
             if candidate_id == value_id:
                 layout = candidate_layout
                 break
@@ -837,10 +797,7 @@ def _worker_scratch(schedule: PhaseSchedule) -> tuple[WorkerScratch, ...]:
     phase_layouts = tuple(_scratch_phase(phase) for phase in schedule.phases)
     size = max((phase.size_bytes for phase in phase_layouts), default=0)
     alignment = max((phase.alignment_bytes for phase in phase_layouts), default=1)
-    return tuple(
-        WorkerScratch(worker_id, 0, size, alignment, phase_layouts)
-        for worker_id in range(schedule.worker_count)
-    )
+    return (WorkerScratch(0, 0, size, alignment, phase_layouts),)
 
 
 def _scratch_phase(phase: ScheduledPhase) -> WorkerScratchPhase:
@@ -910,41 +867,38 @@ def _launch_requirements(
 
 def _verify_worker_scratch(plan: KernelPlan) -> None:
     target = plan.selection.target
-    scratch_by_worker = {scratch.worker_id: scratch for scratch in plan.storage.worker_scratch}
-    if tuple(sorted(scratch_by_worker)) != tuple(range(plan.launch.grid_size)):
-        raise InvalidStorage("worker scratch assignments do not cover every worker")
-    for worker in plan.storage.worker_scratch:
-        if worker.offset_bytes != 0:
-            raise InvalidStorage(f"worker {worker.worker_id} scratch is not CTA-local")
-        if len(worker.phases) != len(plan.phases):
-            raise InvalidStorage(f"worker {worker.worker_id} lacks a phase scratch layout")
-        for phase_layout, phase in zip(worker.phases, plan.phases, strict=True):
-            if phase_layout.region_id != phase.region_id:
-                raise InvalidStorage(f"worker {worker.worker_id} scratch phase order is invalid")
-            if worker.size_bytes < phase_layout.size_bytes:
-                raise InvalidStorage(f"worker {worker.worker_id} scratch is undersized")
-            if worker.alignment_bytes % phase_layout.alignment_bytes:
-                raise InvalidStorage(f"worker {worker.worker_id} scratch alignment is incompatible")
-            if tuple(phase_layout.barrier_offsets) != phase.body.pipeline.barriers:
-                raise InvalidStorage(
-                    f"{phase.region_id} scratch barrier assignment is incompatible"
-                )
-            if tuple(phase_layout.descriptor_offsets) != tuple(phase.body.pipeline.descriptors):
-                raise InvalidStorage(
-                    f"{phase.region_id} scratch descriptor assignment is incompatible"
-                )
-            lifetime = phase_layout.lifetime
-            if (
-                lifetime.start_phase != phase.index
-                or lifetime.end_phase != phase.index + 1
-                or lifetime.reader_region_ids
-                or lifetime.release_kind not in {"phase_barrier", "body_completion"}
-            ):
-                raise InvalidStorage(f"{phase.region_id} scratch lifetime is invalid")
-        if target is not None and worker.size_bytes > target.max_shared_memory_per_cta:
+    if not plan.storage.worker_scratch:
+        raise InvalidStorage("worker scratch assignment is missing")
+    worker = plan.storage.worker_scratch[0]
+    if worker.offset_bytes != 0:
+        raise InvalidStorage("worker scratch is not CTA-local")
+    if len(worker.phases) != len(plan.phases):
+        raise InvalidStorage("worker scratch lacks a phase scratch layout")
+    for phase_layout, phase in zip(worker.phases, plan.phases, strict=True):
+        if phase_layout.region_id != phase.region_id:
+            raise InvalidStorage("worker scratch phase order is invalid")
+        if worker.size_bytes < phase_layout.size_bytes:
+            raise InvalidStorage("worker scratch is undersized")
+        if worker.alignment_bytes % phase_layout.alignment_bytes:
+            raise InvalidStorage("worker scratch alignment is incompatible")
+        if tuple(phase_layout.barrier_offsets) != phase.body.pipeline.barriers:
             raise InvalidStorage(
-                f"worker {worker.worker_id} scratch exceeds shared-memory capacity"
+                f"{phase.region_id} scratch barrier assignment is incompatible"
             )
+        if tuple(phase_layout.descriptor_offsets) != tuple(phase.body.pipeline.descriptors):
+            raise InvalidStorage(
+                f"{phase.region_id} scratch descriptor assignment is incompatible"
+            )
+        lifetime = phase_layout.lifetime
+        if (
+            lifetime.start_phase != phase.index
+            or lifetime.end_phase != phase.index + 1
+            or lifetime.reader_region_ids
+            or lifetime.release_kind not in {"phase_barrier", "body_completion"}
+        ):
+            raise InvalidStorage(f"{phase.region_id} scratch lifetime is invalid")
+    if target is not None and worker.size_bytes > target.max_shared_memory_per_cta:
+        raise InvalidStorage("worker scratch exceeds shared-memory capacity")
 
 
 def _verify_launch(plan: KernelPlan) -> None:
@@ -954,8 +908,8 @@ def _verify_launch(plan: KernelPlan) -> None:
         return
     if launch.architecture != target.architecture or not launch.cooperative:
         raise InvalidStorage("launch requirements do not match the target")
-    if launch.grid_size != len(plan.storage.worker_scratch):
-        raise InvalidStorage("launch grid does not match worker scratch")
+    if not plan.storage.worker_scratch:
+        raise InvalidStorage("launch is missing worker scratch")
     if launch.threads_per_block > target.max_threads_per_cta:
         raise InvalidStorage("launch requires too many threads per CTA")
     if launch.registers_per_thread > target.max_registers_per_thread:
@@ -973,18 +927,7 @@ def _verify_launch(plan: KernelPlan) -> None:
 def _verify_collective_participation(plan: KernelPlan) -> None:
     all_workers = tuple(range(plan.launch.grid_size))
     for phase in plan.phases:
-        worker_ids = tuple(worker.worker_id for worker in phase.workers)
-        if len(set(worker_ids)) != len(worker_ids) or any(
-            worker_id not in all_workers for worker_id in worker_ids
-        ):
-            raise InvalidStorage(f"{phase.region_id} has invalid worker participation")
-        participating_ids = tuple(
-            worker.worker_id for worker in phase.workers if worker.participates_in_barrier
-        )
-        if phase.barrier is None:
-            if participating_ids not in ((), all_workers):
-                raise InvalidStorage(f"{phase.region_id} has invalid terminal barrier membership")
-        elif phase.barrier.participating_workers != all_workers or participating_ids != all_workers:
+        if phase.barrier is not None and phase.barrier.participating_workers != all_workers:
             raise InvalidStorage(f"{phase.region_id} barrier does not include every worker")
         if (
             phase.participants.waiting_threads < 0

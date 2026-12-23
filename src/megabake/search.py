@@ -95,40 +95,8 @@ def join(
 ) -> Joined | None:
     """The fastest kernel that takes one candidate per class and keeps every
     shared reservation within ``capacity``. None if no combination fits."""
-    capacity = capacity or {}
-    partial: list[Joined] = [Joined(0.0, {}, {})]
-    for shape in classes:
-        options = pareto(_with_margin(shape, margin))
-        grown: list[Joined] = []
-        for state in partial:
-            for candidate in options:
-                reservations = {
-                    key: max(state.reservations.get(key, 0.0), candidate.reservations.get(key, 0.0))
-                    for key in set(state.reservations) | set(candidate.reservations)
-                }
-                if any(reservations.get(key, 0.0) > limit for key, limit in capacity.items()):
-                    continue
-                grown.append(
-                    Joined(
-                        state.time_s + shape.count * candidate.time_s,
-                        reservations,
-                        {**state.choices, shape.key: candidate.choice},
-                    )
-                )
-        # Keep the partial kernels nothing else beats on time and reservations.
-        partial = [
-            state
-            for index, state in enumerate(grown)
-            if not any(
-                _dominates(other.time_s, other.reservations, state.time_s, state.reservations)
-                and (other_index < index or other.time_s < state.time_s)
-                for other_index, other in enumerate(grown)
-                if other_index != index
-            )
-        ]
-        if not partial:
-            return None
-    return min(partial, key=lambda state: state.time_s)
+    results = top_k_joins(classes, capacity, k=1, margin=margin)
+    return results[0] if results else None
 
 
 def top_k_joins(
@@ -139,9 +107,7 @@ def top_k_joins(
     margin: float = 0.0,
 ) -> tuple[Joined, ...]:
     """Up to ``k`` Pareto-optimal complete joins across ``classes``, sorted by
-    total time ascending. Keeps trade-offs between latency and shared leaf
-    reservations (e.g. registers vs SMEM) when empirically measured candidates
-    are joined with ``margin=0.0``."""
+    total time ascending."""
     if k < 1:
         raise ValueError("k must be positive")
     capacity = capacity or {}
