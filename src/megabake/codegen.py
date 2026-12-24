@@ -102,6 +102,10 @@ class LaunchMetadata:
     # Shared per-phase (desc_K, desc_V) pairs appended to tma_descriptors for
     # prologue-hoisted FlashDecodeSm90 phases (2 tensormaps per phase).
     flash_descriptor_count: int = 0
+    # Optional phase_counters slot marking whether cached TMA descriptors in
+    # tma_descriptors are valid (0: rebuild on next launch; host clears it when
+    # the static address table is re-uploaded).
+    tma_valid_counter_slot: int | None = None
     # Recomputed norm regions folded directly into consumer warp-row bodies
     # (their global output buffer is never written).
     folded_regions: tuple[str, ...] = ()

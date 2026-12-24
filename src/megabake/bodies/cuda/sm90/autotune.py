@@ -41,7 +41,7 @@ from .gemm import (
 )
 from .quack_table import shared_capacity
 
-AUTOTUNE_CACHE_SCHEMA = 2
+AUTOTUNE_CACHE_SCHEMA = 3
 MEASURED_MARGIN = 0.01
 
 
@@ -800,8 +800,13 @@ def _representative_candidates(
 
 
 def _stack_count(layer_bytes: int, l2_bytes: int) -> int:
-    target_bytes = max(2 * max(l2_bytes, 16 << 20), 64 << 20)
-    return max(2, min(12, ceil(target_bytes / max(1, layer_bytes))))
+    # Target 3× L2 so stacked layers truly evict L2 and measure cold-HBM
+    # weight traffic (e.g. 150 MB on H200's 50 MB L2); single-layer large
+    # projections (like lm_head) already exceed L2 and need only 1 copy.
+    target_bytes = max(3 * max(l2_bytes, 16 << 20), 96 << 20)
+    if layer_bytes >= target_bytes:
+        return 1
+    return max(2, min(24, ceil(target_bytes / max(1, layer_bytes))))
 
 
 def _measure_probe(

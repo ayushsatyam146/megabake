@@ -372,6 +372,54 @@ def checked_grid_wait(
 
 
 @cute.jit
+def checked_counter_barrier(
+    counters: cute.Tensor,
+    bar_slot: cutlass.Constexpr,
+    target: cutlass.Int32,
+    stall_base: cutlass.Int64,
+    call: cutlass.Int32,
+    timeout_ns: cutlass.Constexpr,
+):
+    """Grid barrier on a dedicated Int32 arrival counter inside ``counters``,
+    independent of ``ready``'s dense barrier ordinals (for conditional barriers
+    such as one-time/dirty TMA descriptor builds)."""
+    thread, _, _ = cute.arch.thread_idx()
+    cute.arch.sync_threads()
+    if thread == 0:
+        cute.arch.red(
+            counters.iterator + bar_slot,
+            cutlass.Int32(1),
+            op="add",
+            dtype="s32",
+            sem="release",
+            scope="gpu",
+        )
+    warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+    if cutlass.const_expr(timeout_ns > 0):
+        if warp == 0:
+            poll_at_least(
+                counters.iterator + bar_slot,
+                target,
+                stall_base,
+                call,
+                STALL_GRID_BARRIER,
+                cutlass.Int32(-1),
+                cutlass.Int64(-1),
+                timeout_ns,
+            )
+    else:
+        if thread == 0:
+            seen = cute.arch.load(
+                counters.iterator + bar_slot, cutlass.Int32, sem="acquire", scope="gpu"
+            )
+            while seen < target:
+                seen = cute.arch.load(
+                    counters.iterator + bar_slot, cutlass.Int32, sem="acquire", scope="gpu"
+                )
+    cute.arch.sync_threads()
+
+
+@cute.jit
 def prefetch_l1(pointer):
     """Prefetch the line holding a global ``pointer`` into L1."""
     cute.arch.prefetch(pointer.llvm_ptr, cache_level="L1")

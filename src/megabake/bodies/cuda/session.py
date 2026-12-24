@@ -594,6 +594,11 @@ class _RuntimeState:
                 self._address_table.copy_(table)
             self._address_mirror = static_addresses
             self.address_table_uploads += 1
+            if (
+                self._phase_scratch is not None
+                and launch.tma_valid_counter_slot is not None
+            ):
+                self._phase_scratch[1][0][launch.tma_valid_counter_slot] = 0
         self._pending_dynamic_addresses = addresses[dynamic_slots]
         if self._phase_table is None:
             phase_table = torch.tensor(launch.phase_table, dtype=torch.int32, device=device)
