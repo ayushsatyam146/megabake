@@ -238,15 +238,14 @@ def enumerate_flash_decode_choices(
     if w2 < FLASH_MIN_TILE_N:
         return tuple(choices) or (FlashDecodeChoice(use_flash=False),)
 
-    # Unsplit DP (mode 0): widest legal tile for each stage depth, plus 64/128 options.
+    # Unsplit DP (mode 0): widest legal tile plus 128/64 options at each legal stage depth.
     for stages in FLASH_STAGE_COUNTS:
         wt = widest(stages)
         if wt >= FLASH_MIN_TILE_N:
             add(FlashDecodeChoice(True, wt, stages, 0, 1, 1, 0, 0))
-    if w2 >= 128:
-        add(FlashDecodeChoice(True, 128, 2, 0, 1, 1, 0, 0))
-    if w2 >= 64:
-        add(FlashDecodeChoice(True, 64, 2, 0, 1, 1, 0, 0))
+        for tile_n in (128, 64):
+            if wt >= tile_n:
+                add(FlashDecodeChoice(True, tile_n, stages, 0, 1, 1, 0, 0))
 
     if items < workers and items >= 1:
         for tile_n in (128, 64):
@@ -782,10 +781,12 @@ class FlashDecodeSm90(FlashAttentionForwardSm90):
         descriptors_ready: cutlass.Constexpr = False,
     ):
         """One phase of decode attention on the 256 body threads: warpgroup 0
-        loads, warpgroup 1 computes. ``q_address``/``o_address`` hold Q and O
-        as (batch, 1, query_heads, head_dim) BF16; every batch row sees its first
-        ``keys`` cached keys; ``descriptor_address`` is this CTA's 128-aligned
-        DESCRIPTOR_BYTES of global scratch."""
+        computes (MMA + softmax + epilogue, matching QuackGemmSm90's role
+        contract), warpgroup 1 loads (TMA K/V + cp.async Q). ``q_address``/
+        ``o_address`` hold Q and O as (batch, 1, query_heads, head_dim) BF16;
+        every batch row sees its first ``keys`` cached keys;
+        ``descriptor_address`` is this CTA's 128-aligned DESCRIPTOR_BYTES of
+        global scratch."""
         tma_atom_K, tma_tensor_K, tma_atom_V, tma_tensor_V = prepared
         self._configure()
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
@@ -798,7 +799,7 @@ class FlashDecodeSm90(FlashAttentionForwardSm90):
         # Descriptor writes take global pointers; TMA copies take generic ones.
         desc_K = _TENSORMAPS.get_tensormap_ptr(desc_ptrs, cute.AddressSpace.generic)
         desc_V = _TENSORMAPS.get_tensormap_ptr(desc_ptrs + 16, cute.AddressSpace.generic)
-        if warp_idx == 0 and not descriptors_ready:
+        if warp_idx == 4 and not descriptors_ready:
             _write_descriptor(
                 tma_atom_K,
                 self._kv(k_address),
@@ -907,8 +908,8 @@ class FlashDecodeSm90(FlashAttentionForwardSm90):
             Float32(self.softmax_scale), None
         )
 
-        if warp_idx < 4:
-            if warp_idx == 0:
+        if warp_idx >= 4:
+            if warp_idx == 4:
                 cpasync.fence_tma_desc_acquire(desc_K)
                 cpasync.fence_tma_desc_acquire(desc_V)
             self.load(
@@ -947,7 +948,7 @@ class FlashDecodeSm90(FlashAttentionForwardSm90):
                 pipeline_q,
                 self.gmem_tiled_copy_O,
                 None,
-                tidx - self.num_threads_per_warp_group,
+                tidx,
                 softmax_scale_log2,
                 softmax_scale,
                 block_info,
@@ -979,10 +980,11 @@ class FlashDecodeSm90(FlashAttentionForwardSm90):
     ):
         """Upstream ``FlashAttentionForwardSm90.load`` for non-paged TMA K/V
         with intra-warpgroup overlap and a cp.async PackGQA Q, the K/V copies
-        naming this layer's descriptors. All four producer warps load Q;
-        warp 0 alone issues K/V."""
+        naming this layer's descriptors. Runs on warpgroup 1 (warps 4-7); all
+        four producer warps load Q, warp 4 alone issues K/V."""
         warp_idx_in_wg = cute.arch.make_warp_uniform(cute.arch.warp_idx()) % 4
         tidx, _, _ = cute.arch.thread_idx()
+        wg_tidx = tidx - self.num_threads_per_warp_group
         is_kv_load_warp = warp_idx_in_wg == 0
         q_producer_phase = Int32(1)
         kv_producer_state = pipeline.make_pipeline_state(
@@ -1017,7 +1019,7 @@ class FlashDecodeSm90(FlashAttentionForwardSm90):
                 load_K(src_idx=n_block, producer_state=kv_producer_state)
                 pipeline_k.producer_commit(kv_producer_state)
             pipeline_q.producer_acquire_w_index_phase(0, q_producer_phase)
-            pack_gqa.load_Q(mQ_cur, sQ, self.gmem_tiled_copy_Q, tidx, m_block, seqlen.seqlen_q)
+            pack_gqa.load_Q(mQ_cur, sQ, self.gmem_tiled_copy_Q, wg_tidx, m_block, seqlen.seqlen_q)
             cute.arch.cp_async_commit_group()
             pipeline_q.producer_commit_w_index(0)
             q_producer_phase ^= 1
@@ -1186,8 +1188,8 @@ class FlashDecodeSm90(FlashAttentionForwardSm90):
             Float32(self.softmax_scale), None
         )
 
-        if warp_idx < 4:
-            if warp_idx == 0:
+        if warp_idx >= 4:
+            if warp_idx == 4:
                 cpasync.fence_tma_desc_acquire(desc_K)
                 cpasync.fence_tma_desc_acquire(desc_V)
             self._load_split(
@@ -1236,7 +1238,7 @@ class FlashDecodeSm90(FlashAttentionForwardSm90):
                 pipeline_k,
                 pipeline_v,
                 pipeline_q,
-                tidx - self.num_threads_per_warp_group,
+                tidx,
                 softmax_scale_log2,
                 softmax_scale,
                 keys,
@@ -1289,6 +1291,7 @@ class FlashDecodeSm90(FlashAttentionForwardSm90):
     ):
         warp_idx_in_wg = cute.arch.make_warp_uniform(cute.arch.warp_idx()) % 4
         tidx, _, _ = cute.arch.thread_idx()
+        wg_tidx = tidx - self.num_threads_per_warp_group
         is_kv_load_warp = warp_idx_in_wg == 0
         q_producer_phase = Int32(1)
         kv_producer_state = pipeline.make_pipeline_state(
@@ -1314,7 +1317,7 @@ class FlashDecodeSm90(FlashAttentionForwardSm90):
             if n_min < n_max:
                 if const_expr(need_permit):
                     if is_split != Int32(0):
-                        if tidx == Int32(0):
+                        if wg_tidx == Int32(0):
                             p_ptr = permit_counters.iterator + permit_base + merge_idx
                             while (
                                 cute.arch.load(p_ptr, Int32, sem="acquire", scope="gpu") <= Int32(0)
@@ -1347,7 +1350,7 @@ class FlashDecodeSm90(FlashAttentionForwardSm90):
                     load_K(src_idx=n_block, producer_state=kv_producer_state)
                     pipeline_k.producer_commit(kv_producer_state)
                 pipeline_q.producer_acquire_w_index_phase(0, q_producer_phase)
-                pack_gqa.load_Q(mQ_cur, sQ, self.gmem_tiled_copy_Q, tidx, Int32(0), Int32(1))
+                pack_gqa.load_Q(mQ_cur, sQ, self.gmem_tiled_copy_Q, wg_tidx, Int32(0), Int32(1))
                 cute.arch.cp_async_commit_group()
                 pipeline_q.producer_commit_w_index(0)
                 q_producer_phase ^= Int32(1)

@@ -477,7 +477,7 @@ class G0RangeBodyProvider:
                     if options.split_k and not fused
                     else 1
                 )
-                if options.splits:
+                if options.splits or options.program_splits:
                     # The planner's split applies to fused-epilogue GEMMs too
                     # (the fixed-owner split-K sums partials before the
                     # epilogue): Llama-3.2-1B's o_proj and down (32 tiles on
@@ -1037,7 +1037,8 @@ def legal_quack_choices(
     ):
         slices = -(-workers // out_tiles) + 1
         choices.append(QuackShapeChoice("stream_k", slices, strided_ctas=False))
-    if not residual_add and out_tiles < workers:
+    # Split-K is also legal for residual-add GEMMs (Quack loads C on the final split).
+    if out_tiles < workers:
         for s in (2, 4, 8):
             if (
                 k_tiles % s == 0

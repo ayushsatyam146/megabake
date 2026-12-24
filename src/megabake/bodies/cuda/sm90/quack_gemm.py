@@ -712,6 +712,44 @@ class QuackGemmSm90(GemmDefaultSm90):
         return seg, local_m
 
     @cute.jit
+    def _preload_a_then_norm_wait(
+        self,
+        ab_pipeline,
+        ab_producer_state,
+        copy_A,
+        copy_A2,
+        copy_B,
+        desc_b,
+        k_tile_cnt: Int32,
+        k_tile_start: Int32,
+        norm_wait,
+    ):
+        """Hide RMSNorm turnstile latency behind cold-HBM weight loads:
+        issue up to ``ab_stage - 1`` stages of A (and A2 if paired) *before*
+        waiting on the norm turnstile, then acquire desc_b + fence_proxy and
+        issue matching B copies onto the exact same stage mbarriers. Returns
+        ``(updated_producer_state, preloaded_count)``."""
+        preload = cutlass.min(Int32(max(1, self.ab_stage - 1)), k_tile_cnt)
+        b_state = ab_producer_state.clone()
+        for pk in cutlass.range(0, preload, unroll=1):
+            ab_pipeline.producer_acquire(ab_producer_state)
+            tma_bar_ptr = ab_pipeline.producer_get_barrier(ab_producer_state)
+            smem_idx = ab_producer_state.index
+            copy_A(k_tile_start + pk, smem_idx, tma_bar_ptr=tma_bar_ptr)
+            if const_expr(copy_A2 is not None):
+                copy_A2(k_tile_start + pk, smem_idx, tma_bar_ptr=tma_bar_ptr)
+            ab_pipeline.producer_commit(ab_producer_state)
+            ab_producer_state.advance()
+        _wait_norm_epoch_warp(norm_wait[0], norm_wait[1], norm_wait[2])
+        cpasync.fence_tma_desc_acquire(desc_b)
+        cute.arch.fence_proxy("async.global")
+        for pk in cutlass.range(0, preload, unroll=1):
+            tma_bar_ptr = ab_pipeline.producer_get_barrier(b_state)
+            copy_B(k_tile_start + pk, b_state.index, tma_bar_ptr=tma_bar_ptr)
+            b_state.advance()
+        return ab_producer_state, preload
+
+    @cute.jit
     def run_table(
         self,
         prepared,
@@ -814,15 +852,17 @@ class QuackGemmSm90(GemmDefaultSm90):
         if warp_idx >= self.ab_load_warp_id:
             if warp_idx == self.ab_load_warp_id:
                 cpasync.fence_tma_desc_acquire(desc_a)
-                cpasync.fence_tma_desc_acquire(desc_b)
                 if const_expr(self.paired):
                     cpasync.fence_tma_desc_acquire(desc_a2)
+                need_norm_wait = Int32(0)
                 if const_expr(norm_wait is not None):
                     if norm_wait[2] > Int32(0):
-                        _wait_norm_epoch_warp(norm_wait[0], norm_wait[1], norm_wait[2])
-                # Earlier phases wrote the activation with generic stores
-                # before the grid barrier; order them before TMA reads.
-                cute.arch.fence_proxy("async.global")
+                        need_norm_wait = Int32(1)
+                if need_norm_wait == Int32(0):
+                    cpasync.fence_tma_desc_acquire(desc_b)
+                    # Earlier phases wrote the activation with generic stores
+                    # before the grid barrier; order them before TMA reads.
+                    cute.arch.fence_proxy("async.global")
                 ab_producer_state = make_pipeline_state(pipeline.PipelineUserType.Producer, self.ab_stage)
                 if const_expr(
                     self.stream_k
@@ -831,6 +871,11 @@ class QuackGemmSm90(GemmDefaultSm90):
                     and self.split_k == 1
                     and not self.paired
                 ):
+                    if const_expr(norm_wait is not None):
+                        if need_norm_wait != Int32(0):
+                            _wait_norm_epoch_warp(norm_wait[0], norm_wait[1], norm_wait[2])
+                            cpasync.fence_tma_desc_acquire(desc_b)
+                            cute.arch.fence_proxy("async.global")
                     total_tiles = tiles_m * tiles_n
                     total_units = total_tiles * k_tile_total
                     w0 = rotated_block * total_units // workers
@@ -949,13 +994,37 @@ class QuackGemmSm90(GemmDefaultSm90):
                         def cA2_dp(src_idx, dst_idx, **kwargs):
                             copy_up(src_idx, 2 * dst_idx + 1, **kwargs)
 
-                        ab_producer_state = self.load_tma(
-                            ab_pipeline,
-                            ab_producer_state,
-                            [cA_dp, cA2_dp, copy_B],
-                            k_tile_total,
-                            k_tile_start=Int32(0),
-                        )
+                        k_load_start = Int32(0)
+                        k_load_cnt = k_tile_total
+                        if const_expr(norm_wait is not None):
+                            if need_norm_wait != Int32(0):
+                                ab_producer_state, preloaded = self._preload_a_then_norm_wait(
+                                    ab_pipeline,
+                                    ab_producer_state,
+                                    cA_dp,
+                                    cA2_dp,
+                                    copy_B,
+                                    desc_b,
+                                    k_tile_total,
+                                    Int32(0),
+                                    norm_wait,
+                                )
+                                need_norm_wait = Int32(0)
+                                k_load_start = preloaded
+                                k_load_cnt = k_tile_total - preloaded
+                        if k_load_cnt > Int32(0):
+                            ab_producer_state = self.load_tma(
+                                ab_pipeline,
+                                ab_producer_state,
+                                [cA_dp, cA2_dp, copy_B],
+                                k_load_cnt,
+                                k_tile_start=k_load_start,
+                            )
+                    if const_expr(norm_wait is not None and dp_waves == 0):
+                        if need_norm_wait != Int32(0):
+                            _wait_norm_epoch_warp(norm_wait[0], norm_wait[1], norm_wait[2])
+                            cpasync.fence_tma_desc_acquire(desc_b)
+                            cute.arch.fence_proxy("async.global")
                     if rotated_block < Int32(tail_tiles * tail_splits):
                         tail_idx = rotated_block // Int32(tail_splits)
                         s_idx = rotated_block - tail_idx * Int32(tail_splits)
@@ -1021,13 +1090,32 @@ class QuackGemmSm90(GemmDefaultSm90):
                         k_start, k_count = tile_scheduler.get_split_k_tile_range(
                             k_tile_total, tile_coord_mnkl[2]
                         )
-                        ab_producer_state = self.load_tma(
-                            ab_pipeline,
-                            ab_producer_state,
-                            [copy_A, copy_A2, copy_B],
-                            k_count,
-                            k_tile_start=k_start,
-                        )
+                        k_load_start = k_start
+                        k_load_cnt = k_count
+                        if const_expr(norm_wait is not None):
+                            if need_norm_wait != Int32(0):
+                                ab_producer_state, preloaded = self._preload_a_then_norm_wait(
+                                    ab_pipeline,
+                                    ab_producer_state,
+                                    copy_A,
+                                    copy_A2,
+                                    copy_B,
+                                    desc_b,
+                                    k_count,
+                                    k_start,
+                                    norm_wait,
+                                )
+                                need_norm_wait = Int32(0)
+                                k_load_start = k_start + preloaded
+                                k_load_cnt = k_count - preloaded
+                        if k_load_cnt > Int32(0):
+                            ab_producer_state = self.load_tma(
+                                ab_pipeline,
+                                ab_producer_state,
+                                [copy_A, copy_A2, copy_B],
+                                k_load_cnt,
+                                k_tile_start=k_load_start,
+                            )
                         tile_scheduler.advance_to_next_work()
                         work_tile = tile_scheduler.get_current_work()
                 ab_pipeline.producer_tail(ab_producer_state)
@@ -1511,15 +1599,17 @@ class QuackGemmSm90(GemmDefaultSm90):
 
         if warp_idx >= self.ab_load_warp_id:
             if warp_idx == self.ab_load_warp_id:
-                cpasync.fence_tma_desc_acquire(desc_b)
                 for s in cutlass.range_constexpr(len(self.segment_tiles)):
                     cpasync.fence_tma_desc_acquire(
                         table_descriptor(descriptors_table, base_gemm + Int32(s), 0)
                     )
+                need_norm_wait = Int32(0)
                 if const_expr(norm_wait is not None):
                     if norm_wait[2] > Int32(0):
-                        _wait_norm_epoch_warp(norm_wait[0], norm_wait[1], norm_wait[2])
-                cute.arch.fence_proxy("async.global")
+                        need_norm_wait = Int32(1)
+                if need_norm_wait == Int32(0):
+                    cpasync.fence_tma_desc_acquire(desc_b)
+                    cute.arch.fence_proxy("async.global")
                 ab_producer_state = make_pipeline_state(
                     pipeline.PipelineUserType.Producer, self.ab_stage
                 )
@@ -1543,13 +1633,32 @@ class QuackGemmSm90(GemmDefaultSm90):
                     copy_B = copy_utils.tma_get_block_copy_fn(
                         tma_atom_b, src_tensor=gB_nk, dst_tensor=sB, tma_desc_ptr=desc_b
                     )
-                    ab_producer_state = self.load_tma(
-                        ab_pipeline,
-                        ab_producer_state,
-                        [copy_A, None, copy_B],
-                        k_tile_total,
-                        k_tile_start=Int32(0),
-                    )
+                    k_load_start = Int32(0)
+                    k_load_cnt = k_tile_total
+                    if const_expr(norm_wait is not None):
+                        if need_norm_wait != Int32(0):
+                            ab_producer_state, preloaded = self._preload_a_then_norm_wait(
+                                ab_pipeline,
+                                ab_producer_state,
+                                copy_A,
+                                None,
+                                copy_B,
+                                desc_b,
+                                k_tile_total,
+                                Int32(0),
+                                norm_wait,
+                            )
+                            need_norm_wait = Int32(0)
+                            k_load_start = preloaded
+                            k_load_cnt = k_tile_total - preloaded
+                    if k_load_cnt > Int32(0):
+                        ab_producer_state = self.load_tma(
+                            ab_pipeline,
+                            ab_producer_state,
+                            [copy_A, None, copy_B],
+                            k_load_cnt,
+                            k_tile_start=k_load_start,
+                        )
                     idx += workers
                 ab_pipeline.producer_tail(ab_producer_state)
 

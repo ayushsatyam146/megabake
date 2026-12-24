@@ -188,6 +188,7 @@ def extract_interval_classes(
     token_rows: int,
     *,
     kv_valid_length: int | None = None,
+    sibling_value_ids_out: dict[str, list[str]] | None = None,
 ) -> tuple[IntervalClassSpec, ...]:
     """Deduplicate a post-fusion, post-selection decode graph into its unique
     tunable Hopper interval shape classes."""
@@ -272,8 +273,9 @@ def extract_interval_classes(
     attn_pair_regions: set[str] = set()
 
     if use_quack:
-        # Exclude horizontal sibling groups (e.g. [Q, K, V]) sharing one
-        # activation so they stay unsplit and grouped in run_grouped_table.
+        # Detect horizontal sibling groups (e.g. [Q, K, V]) sharing one
+        # activation in a barrier interval so the autotuner chooses between
+        # single-phase run_grouped_table and split-K rather than hardcoding.
         sibling_regions: set[str] = set()
         for interval in intervals:
             groups: dict[tuple[str, int], list[Any]] = {}
@@ -285,18 +287,47 @@ def extract_interval_classes(
                 if (
                     prog.family != "contraction"
                     or len(prog.store.shape) != 2
+                    or prog.store.shape[0] <= 1
                     or paired_contraction(prog)
                     or (add_residual_enabled() and residual_add_input(prog) is not None)
-                    or phase.body.tiles.reduction_splits != 1
                 ):
                     continue
                 k_val = _reduction_size(prog)
                 if prog.store.shape[1] % 64 or k_val % 64:
                     continue
                 groups.setdefault((storage_of(prog.loads[0].value_id), k_val), []).append(phase)
-            for grp in groups.values():
-                if len(grp) >= 2:
-                    sibling_regions.update(p.region_id for p in grp)
+            for (_, k_val), grp in groups.items():
+                if len(grp) < 2:
+                    continue
+                sibling_regions.update(p.region_id for p in grp)
+                progs = [selected[p.region_id].program for p in grp]
+                rows = progs[0].store.shape[0]
+                if any(pr.store.shape[0] != rows for pr in progs):
+                    continue
+                cols_tuple = tuple(int(pr.store.shape[1]) for pr in progs)
+                tiles_n = -(-rows // token_rows)
+                total_out_tiles = sum(c // 64 for c in cols_tuple) * tiles_n
+                k_tiles = k_val // 64
+                key = (total_out_tiles, k_tiles, False, False, True)
+                spec = IntervalClassSpec(
+                    "quack_sibling",
+                    key,
+                    1,
+                    (
+                        ("m_tokens", rows),
+                        ("cols", cols_tuple),
+                        ("k", k_val),
+                        ("tile_n", token_rows),
+                        ("out_tiles", total_out_tiles),
+                        ("k_tiles", k_tiles),
+                        ("tiles_n", tiles_n),
+                    ),
+                )
+                add_spec(spec)
+                if sibling_value_ids_out is not None:
+                    sibling_value_ids_out.setdefault(spec.signature, []).extend(
+                        pr.store.value_id for pr in progs
+                    )
 
         for phase in schedule.phases:
             if phase.recompute or phase.body.provider != "quack_sm90":
@@ -550,6 +581,26 @@ def _representative_candidates(
                 picked.append(max_fill)
         return tuple(picked[:max_probes])
 
+    if spec.kind == "quack_sibling":
+        out_t = spec.param("out_tiles")
+        k_t = spec.param("k_tiles")
+        t_n = spec.param("tile_n")
+        choices = legal_quack_choices(out_t, k_t, workers, is_sibling_group=True)
+        scored = [
+            (
+                f"{c.mode}:{c.splits}",
+                c,
+                quack_interval_seconds(c, out_t, k_t, t_n, tree, paired=False, residual_add=False),
+            )
+            for c in choices
+        ]
+        by_regime: dict[str, tuple[str, Any, float]] = {}
+        for item in sorted(scored, key=lambda x: x[2]):
+            by_regime.setdefault(item[1].mode, item)
+        grouped = [by_regime.pop("grouped")] if "grouped" in by_regime else []
+        others = sorted(by_regime.values(), key=lambda x: x[2])
+        return tuple((grouped + others)[:max_probes])
+
     if spec.kind == "flash_attn":
         batch = spec.param("batch")
         qh = spec.param("query_heads")
@@ -591,7 +642,38 @@ def _representative_candidates(
                 picked.append(full_fill)
             else:
                 picked.append(split_cands[0])
-        return tuple(picked[: min(max_probes, 2)])
+        # Always include distinct lower-register (smaller tile_n) unsplit options
+        # spread across the legal [min_tn, max_tn] range up to max_probes so the
+        # join sees real (time, regs, smem) trade-offs on any SM count.
+        seen_tn = {p[1].tile_n for p in picked if p[1].split_mode == 0}
+        by_tn: dict[int, tuple[str, Any, float]] = {}
+        for item in mode0:
+            tn = item[1].tile_n
+            if tn not in seen_tn and tn not in by_tn:
+                by_tn[tn] = item
+        rem_slots = max_probes - len(picked)
+        if rem_slots > 0 and by_tn:
+            tns = sorted(by_tn)
+            if len(tns) <= rem_slots:
+                chosen_tns = list(reversed(tns))
+            else:
+                tn_lo = tns[0]
+                tn_hi = max(seen_tn) if seen_tn else tns[-1]
+                chosen_tns = []
+                if rem_slots >= 2:
+                    mid_target = (tn_lo + tn_hi) // 2
+                    mid_tn = min(tns, key=lambda x: (abs(x - mid_target), -x))
+                    chosen_tns.append(mid_tn)
+                if tn_lo not in chosen_tns:
+                    chosen_tns.append(tn_lo)
+                for tn in reversed(tns):
+                    if len(chosen_tns) >= rem_slots:
+                        break
+                    if tn not in chosen_tns:
+                        chosen_tns.append(tn)
+            for tn in chosen_tns[:rem_slots]:
+                picked.append(by_tn[tn])
+        return tuple(picked[:max_probes])
 
     if spec.kind == "wr_attn_pair":
         from ..contraction import warp_row_free_cta_max_rows
@@ -738,9 +820,7 @@ def _measure_probe(
     from .... import compiler, make_backend
     from ....plan import SearchBudget
 
-    prev_limit = compiler._TABLE_LAUNCH_OPS
     prev_auto = os.environ.get("MEGABAKE_AUTOTUNE")
-    compiler._TABLE_LAUNCH_OPS = 0
     os.environ["MEGABAKE_AUTOTUNE"] = "0"
     try:
         reset = None
@@ -763,12 +843,63 @@ def _measure_probe(
                 acc = seed_in + seed_in
                 for w in weights:
                     acc = acc + torch.nn.functional.linear(x_in, w)
-                return acc
+                # Keep the final residual add internal (not a graph output) so
+                # all r_stack layers alias their residual buffer identically.
+                return acc + seed_in
 
             opts = HopperLaunchOptions(
                 swap_ab=True,
                 swap_ab_rows=int(spec.param("tile_n")),
                 quack_choices=((spec.key, choice_obj),),
+            )
+            policy = SelectionPolicy(mode="decode", table_launch=True, target_options=opts, device=tree)
+            divisor = r_stack
+
+        elif spec.kind == "quack_sibling":
+            m_tok = int(spec.param("m_tokens"))
+            cols_tuple = tuple(int(c) for c in spec.param("cols"))
+            k = int(spec.param("k"))
+            layer_bytes = sum(cols_tuple) * k * 2
+            r_stack = _stack_count(layer_bytes, l2_bytes)
+            x = torch.randn(m_tok, 1, k, device="cuda", dtype=torch.bfloat16)
+            ws_per_layer = [
+                tuple(
+                    torch.randn(c, k, device="cuda", dtype=torch.bfloat16) * 0.02
+                    for c in cols_tuple
+                )
+                for _ in range(r_stack)
+            ]
+            flat_ws = [w for grp in ws_per_layer for w in grp]
+            example_args = (x, *flat_ws)
+            n_sibs = len(cols_tuple)
+            chain_idx = next((idx for idx, c in enumerate(cols_tuple) if c == k), None)
+
+            def probe_fn(x_in, *weights):
+                cur = x_in
+                outs = []
+                for layer in range(r_stack):
+                    base = layer * n_sibs
+                    sibs = [
+                        torch.nn.functional.linear(cur, weights[base + s])
+                        for s in range(n_sibs)
+                    ]
+                    if chain_idx is not None and layer + 1 < r_stack:
+                        cur = sibs[chain_idx]
+                        outs.extend(sibs[s] for s in range(n_sibs) if s != chain_idx)
+                    else:
+                        outs.extend(sibs)
+                return tuple(outs)
+
+            if choice_obj.mode == "split_k" and choice_obj.splits > 1:
+                splits_cfg = tuple(
+                    sorted({(c // 64, k // 64): int(choice_obj.splits) for c in cols_tuple}.items())
+                )
+            else:
+                splits_cfg = ()
+            opts = HopperLaunchOptions(
+                swap_ab=True,
+                swap_ab_rows=int(spec.param("tile_n")),
+                splits=splits_cfg,
             )
             policy = SelectionPolicy(mode="decode", table_launch=True, target_options=opts, device=tree)
             divisor = r_stack
@@ -1027,6 +1158,10 @@ def _measure_probe(
         compiled = compiled_fn.megabake_compiled
         if compiled is None:
             return None
+        # Verify the compiled probe actually materialized the requested choice
+        # so a miscompiled fallback never pollutes the disk autotune cache.
+        if not _probe_matches_choice(spec, choice_obj, compiled):
+            return None
         res = compiled.resources
         if res.local_memory_bytes_per_thread > 64:
             return None
@@ -1048,7 +1183,6 @@ def _measure_probe(
     except Exception:  # noqa: BLE001
         return None
     finally:
-        compiler._TABLE_LAUNCH_OPS = prev_limit
         if prev_auto is None:
             os.environ.pop("MEGABAKE_AUTOTUNE", None)
         else:
@@ -1057,6 +1191,46 @@ def _measure_probe(
             torch.cuda.empty_cache()
         except Exception:  # noqa: BLE001
             pass
+
+
+def _probe_matches_choice(spec: IntervalClassSpec, choice_obj: Any, compiled: Any) -> bool:
+    """Confirm the compiled probe actually emitted the realization it is
+    measuring (guards against silent fallback to an unsplit or wrong body)."""
+    src_path = getattr(getattr(compiled, "generated", None), "source_path", None)
+    if src_path is None:
+        return True
+    try:
+        src = Path(src_path).read_text(encoding="utf-8")
+    except OSError:
+        return True
+    if spec.kind == "quack_single":
+        if choice_obj.mode == "stream_k":
+            return "stream_k=True" in src and "add_to_output=True" in src
+        if choice_obj.mode == "split_k":
+            return f"split_k={int(choice_obj.splits)}," in src
+        if choice_obj.mode == "unsplit":
+            return "stream_k=True" not in src and "add_to_output=True" in src
+    elif spec.kind == "quack_paired":
+        if choice_obj.mode == "hybrid_tail":
+            return "hybrid_tail=" in src
+        if choice_obj.mode == "unsplit":
+            return "hybrid_tail=" not in src
+    elif spec.kind == "quack_sibling":
+        if choice_obj.mode == "grouped":
+            return "run_grouped_table(" in src
+        if choice_obj.mode == "split_k":
+            return f"split_k={int(choice_obj.splits)}," in src
+    elif spec.kind == "flash_attn":
+        if choice_obj.use_flash:
+            if choice_obj.split_mode > 0 and "phase_split(" not in src:
+                return False
+            if choice_obj.split_mode == 0 and "phase_split(" in src:
+                return False
+            if choice_obj.tile_n and f"'tile_n': {int(choice_obj.tile_n)}" not in src and f"tile_n={int(choice_obj.tile_n)}" not in src:
+                return False
+            if choice_obj.num_stages and f"'num_stages': {int(choice_obj.num_stages)}" not in src and f"num_stages={int(choice_obj.num_stages)}" not in src:
+                return False
+    return True
 
 
 def _choice_to_json(choice: Any) -> dict[str, Any]:
@@ -1069,16 +1243,24 @@ def _join_to_options(
     base_options: HopperLaunchOptions,
     specs: tuple[IntervalClassSpec, ...],
     chosen: dict[Any, Any],
+    sibling_value_ids: dict[str, list[str]] | None = None,
 ) -> HopperLaunchOptions:
     quack_map = dict(base_options.quack_choices)
     flash_map = dict(base_options.flash_choices)
     wr_map = dict(base_options.warp_row_choices)
+    prog_splits = dict(base_options.program_splits)
     for spec in specs:
         pick = chosen.get(spec.signature)
         if pick is None:
             continue
         if spec.kind in {"quack_single", "quack_paired"}:
             quack_map[spec.key] = pick
+        elif spec.kind == "quack_sibling":
+            quack_map[spec.key] = pick
+            if sibling_value_ids and spec.signature in sibling_value_ids:
+                split_val = int(pick.splits) if pick.mode == "split_k" else 1
+                for vid in sibling_value_ids[spec.signature]:
+                    prog_splits[vid] = split_val
         elif spec.kind == "flash_attn":
             flash_map[spec.key] = pick
         elif spec.kind == "wr_attn_pair":
@@ -1096,6 +1278,7 @@ def _join_to_options(
             wr_map[spec.key] = pick
     return replace(
         base_options,
+        program_splits=tuple(sorted(prog_splits.items())),
         quack_choices=tuple(sorted(quack_map.items())),
         flash_choices=tuple(sorted(flash_map.items())),
         warp_row_choices=tuple(sorted(wr_map.items())),
@@ -1125,8 +1308,14 @@ def autotune_hopper_options(
     base_options = policy.target_options
     if not isinstance(base_options, HopperLaunchOptions):
         return ()
+    sibling_value_ids: dict[str, list[str]] = {}
     specs = extract_interval_classes(
-        graph, target, policy, base_options.swap_ab_rows, kv_valid_length=policy.kv_valid_length
+        graph,
+        target,
+        policy,
+        base_options.swap_ab_rows,
+        kv_valid_length=policy.kv_valid_length,
+        sibling_value_ids_out=sibling_value_ids,
     )
     if not specs:
         return (base_options,)
@@ -1138,6 +1327,8 @@ def autotune_hopper_options(
     disk_cache = load_cache(device_key, impl_sha)
     cache_dirty = False
     run_probe = _measure_probe if probe_runner is None else probe_runner
+    reg_cap = float(target.max_registers_per_thread)
+    spill_guard = min(216.0, reg_cap - 39.0) if reg_cap > 64.0 else reg_cap
 
     shape_classes: list[ShapeClass] = []
     for spec in specs:
@@ -1152,6 +1343,7 @@ def autotune_hopper_options(
             if cached is None and len(reps) > 1 and spec.kind in {
                 "quack_single",
                 "quack_paired",
+                "quack_sibling",
                 "flash_attn",
                 "wr_counted_pair",
                 "wr_attn_pair",
@@ -1176,18 +1368,21 @@ def autotune_hopper_options(
         # Never mix measured micro-probe times with analytical estimates in the
         # same class (different fixed-overhead baselines). When multiple
         # candidates are measured, require MEASURED_MARGIN (1%) over default
-        # unless the challenger also lowers register pressure within noise.
+        # unless the challenger lowers register pressure (wider tolerance when
+        # the default itself exceeds the spill guard so whole-kernel compile
+        # can evaluate the register/spill trade-off end to end).
         if measured_cands:
             if len(measured_cands) >= 2:
                 default_cand = measured_cands[0]
                 default_regs = default_cand.reservations.get("regs", 0.0)
+                reg_tol = 0.10 if default_regs > spill_guard else MEASURED_MARGIN
                 cands = [default_cand] + [
                     cand
                     for cand in measured_cands[1:]
                     if cand.time_s < default_cand.time_s * (1.0 - MEASURED_MARGIN)
                     or (
                         cand.reservations.get("regs", 0.0) < default_regs
-                        and cand.time_s <= default_cand.time_s * (1.0 + MEASURED_MARGIN)
+                        and cand.time_s <= default_cand.time_s * (1.0 + reg_tol)
                     )
                 ]
             else:
@@ -1204,7 +1399,7 @@ def autotune_hopper_options(
 
     joins = top_k_joins(
         shape_classes,
-        capacity={"smem": float(target.max_shared_memory_per_cta), "regs": 255.0},
+        capacity={"smem": float(target.max_shared_memory_per_cta), "regs": reg_cap},
         k=3,
         margin=0.0,
     )
@@ -1212,14 +1407,18 @@ def autotune_hopper_options(
         return (base_options,)
 
     options_list: list[HopperLaunchOptions] = [
-        _join_to_options(base_options, specs, dict(joins[0].choices))
+        _join_to_options(base_options, specs, dict(joins[0].choices), sibling_value_ids)
     ]
-    # Keep a second lower-register Pareto alternative when the top join is near
-    # Hopper's 216-reg body ceiling to guard against whole-kernel register spills.
-    if joins[0].reservations.get("regs", 0.0) > 216.0:
-        alt = next((j for j in joins[1:] if j.reservations.get("regs", 0.0) <= 216.0), None)
+    # Keep a second lower-register Pareto alternative when the top join exceeds
+    # the register spill guard so whole-kernel timing decides the spill trade-off.
+    top_regs = joins[0].reservations.get("regs", 0.0)
+    if top_regs > spill_guard and len(joins) > 1:
+        alt = next((j for j in joins[1:] if j.reservations.get("regs", 0.0) <= spill_guard), None)
+        if alt is None:
+            lower = [j for j in joins[1:] if j.reservations.get("regs", 0.0) < top_regs]
+            alt = min(lower, key=lambda j: j.reservations.get("regs", 0.0)) if lower else None
         if alt is not None:
-            alt_opt = _join_to_options(base_options, specs, dict(alt.choices))
+            alt_opt = _join_to_options(base_options, specs, dict(alt.choices), sibling_value_ids)
             if alt_opt != options_list[0]:
                 options_list.append(alt_opt)
     return tuple(options_list)

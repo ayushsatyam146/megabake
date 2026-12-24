@@ -6,6 +6,7 @@ import inspect
 import json
 import math
 import os
+import re
 import tempfile
 import textwrap
 from collections.abc import Mapping, Sequence
@@ -297,6 +298,8 @@ def _emit_table_module(
     )
     gemm_variants: dict[tuple[Any, ...], int] = {}
     grouped_template_variant: dict[int, int] = {}
+    grouped_sibling_alias: dict[int, int] = {}
+    gemm_row_mnk: list[tuple[int, int, int, bool]] = []
     epilogue_definitions: list[str] = []
     gemm_definitions: list[str] = []
     # Variants that are paired GEMMs, and each GEMM row's trailing columns:
@@ -700,6 +703,11 @@ def _emit_table_module(
                             tail_rem,
                             t_splits,
                         )
+            row_shape = (
+                (columns, rows, reduction, True)
+                if swap_ab
+                else (rows, columns, reduction, False)
+            )
             gemm_key = (
                 tile,
                 phase.body.scratch.size_bytes,
@@ -723,11 +731,7 @@ def _emit_table_module(
                 if paired:
                     paired_variants.add(gemm_variant)
                 # CUTLASS problem shape; swapAB computes the transposed product.
-                gemm_shapes.append(
-                    (columns, rows, reduction, True)
-                    if swap_ab
-                    else (rows, columns, reduction, False)
-                )
+                gemm_shapes.append(row_shape)
                 gemm_splits.append(splits)
                 gemm_template_phases.append(phase.index)
                 symbol = f"_gemm_{gemm_variant}"
@@ -742,7 +746,7 @@ def _emit_table_module(
                     "paired": paired,
                     "c_operand": c_operand,
                     "add_to_output": add_to_output,
-                    "mnk": gemm_shapes[gemm_variant][:3],
+                    "mnk": row_shape[:3],
                     "stream_k": stream_k,
                     "stream_k_slices": stream_k_slices,
                     "hybrid_tail": hybrid_tail,
@@ -791,6 +795,7 @@ def _emit_table_module(
             gemm_index = len(gemm_rows)
             gemm_of_phase[phase.index] = gemm_index
             gemm_rows.append((gemm_variant, *gemm_slots, bias_slot))
+            gemm_row_mnk.append(row_shape)
             gemm_extra_columns.append((second_a_slot, epilogue_kind, *fused_slots))
             if stream_k:
                 # Non-Final-First, Final-In-Register-Second Stream-K keeps
@@ -849,7 +854,7 @@ def _emit_table_module(
                 )
             )
             phase_tiles.append(phase.work_item_count * splits)
-            gemm_shape = gemm_shapes[gemm_variant]
+            gemm_shape = row_shape
             phase_units[phase.index] = (
                 plan.launch.grid_size
                 if (stream_k or hybrid_tail is not None)
@@ -1391,7 +1396,7 @@ def _emit_table_module(
                 or epilogue_kind != 0
             ):
                 return None
-            m_val, n_val, k_val = spec["mnk"]
+            m_val, n_val, k_val, _ = gemm_row_mnk[g_idx]
             tile_m, tile_n = gemm_kernel_tiles[variant]
             if m_val % tile_m != 0:
                 return None
@@ -1446,6 +1451,8 @@ def _emit_table_module(
                     }
                     runner_variants[("g0_range", grouped_variant)] = (len(runner_variants), 0, [])
                 grouped_variant = gemm_variants[grouped_key]
+                for _, info in group:
+                    grouped_sibling_alias.setdefault(info[1], grouped_variant)
                 grouped_runner_id = runner_variants[("g0_range", grouped_variant)][0]
                 old_row = phase_rows[first_pos]
                 phase_rows[first_pos] = (grouped_runner_id, *old_row[1:])
@@ -1902,7 +1909,7 @@ def _emit_table_module(
         plan,
         gemm_of_phase,
         gemm_rows,
-        gemm_shapes,
+        gemm_row_mnk,
         row_bytes=int(os.environ.get("MEGABAKE_QUACK_PREFETCH_ROW_BYTES", "512")),
     )
     width = max(len(row) for row in phase_rows)
@@ -1969,7 +1976,7 @@ def _emit_table_module(
                     g_row = gemm_rows[gemm_of_phase[phase.index]]
                     g_spec = gemm_variant_specs[g_row[0]]
                     if not g_spec.get("segment_tiles"):
-                        m_v, n_v, k_v = g_spec["mnk"]
+                        m_v, n_v, k_v, _ = gemm_row_mnk[gemm_of_phase[phase.index]]
                         t_m, t_n = gemm_kernel_tiles[g_row[0]]
                         out_t = -(-m_v // t_m) * -(-n_v // t_n)
                         k_t = k_v // 64
@@ -2206,6 +2213,22 @@ def _emit_table_module(
         if has_gemm
         else ""
     )
+    live_gemm_variants = sorted(
+        {
+            key[1]
+            for key, entry in runner_variants.items()
+            if len(key) == 2 and key[0] == "g0_range" and entry[0] in used_runner_ids
+        }
+    )
+    if has_gemm and not live_gemm_variants:
+        live_gemm_variants = list(range(len(gemm_shapes)))
+    live_gemm_set = set(live_gemm_variants)
+    first_live_gemm_symbol = f"_gemm_{live_gemm_variants[0]}" if live_gemm_variants else "_gemm_0"
+    gemm_definitions = [
+        defn
+        for variant, defn in zip(gemm_variant_specs.keys(), gemm_definitions, strict=True)
+        if variant in live_gemm_set
+    ]
     gemm_prepare = (
         "    gemm_values = (\n"
         + "".join(
@@ -2215,12 +2238,14 @@ def _emit_table_module(
             f"            gemm_tensors[{grouped_template_variant.get(variant, variant)}][2],\n"
             "            max_active_clusters,\n"
             "        ),\n"
-            for variant in range(len(gemm_shapes))
+            for variant in live_gemm_variants
         )
         + "    )\n"
         if has_gemm
         else ""
     )
+    live_gemm_value_index = {v: i for i, v in enumerate(live_gemm_variants)}
+    dispatch = _remap_gemm_value_indices(dispatch, live_gemm_value_index)
     flash_kernel_arguments = "    flash_values,\n" if flash_specs else ""
     flash_kernel_call = "        flash_values,\n" if flash_specs else ""
     flash_prepare = (
@@ -2325,7 +2350,7 @@ def _emit_table_module(
         shared_source = (
             shared_source.replace(
                 "class _WorkerScratch:\n",
-                "class _WorkerScratch:\n    _gemm_union: _gemm_0.shared_storage\n",
+                f"class _WorkerScratch:\n    _gemm_union: {first_live_gemm_symbol}.shared_storage\n",
                 1,
             )
         )
@@ -2343,7 +2368,7 @@ def _emit_table_module(
                 "    )\n"
                 if (paired_variants or ring_pages) and quack_capacity is None
                 # quack variants of one launch share one storage struct.
-                else "    _gemm_scratch = cutlass.utils.SmemAllocator().allocate(_gemm_0.shared_storage)\n"
+                else f"    _gemm_scratch = cutlass.utils.SmemAllocator().allocate({first_live_gemm_symbol}.shared_storage)\n"
             )
             if has_gemm
             else ""
@@ -2351,7 +2376,7 @@ def _emit_table_module(
     gemm_builds = "\n".join(
         f"            if gemm_variant == {variant}:\n"
         f"                build_table_descriptors(\n"
-        f"                    gemm_values[{variant}],\n"
+        f"                    gemm_values[{live_gemm_value_index[variant if variant in live_gemm_set else grouped_sibling_alias[variant]]}],\n"
         "                    tma_descriptors,\n"
         "                    gemm,\n"
         "                    addresses[gemm_table[gemm, 1]],\n"
@@ -2375,6 +2400,7 @@ def _emit_table_module(
         + "                )"
         for variant, shape in enumerate(gemm_shapes)
         if not gemm_variant_specs[variant].get("segment_tiles")
+        and (variant in live_gemm_set or variant in grouped_sibling_alias)
     )
     flash_prologue = ""
     if has_gemm and hoisted_flash:
@@ -2471,6 +2497,20 @@ def _emit_table_module(
     if gemm_impl is not None:
         gemm_import = gemm_impl.table_import()
         gemm_splits = list(gemm_impl.descriptor_splits(gemm_splits))
+    unified_wg_setmaxnreg = (
+        "    _wg_role = cute.arch.make_warp_uniform(cute.arch.warp_idx())\n"
+        "    if _wg_role < 4:\n"
+        "        cute.arch.setmaxregister_increase(232)\n"
+        "    else:\n"
+        "        cute.arch.setmaxregister_decrease(64)\n"
+        if (
+            quack_capacity is not None
+            and not role_split
+            and plan.launch.threads_per_block == 256
+            and os.environ.get("MEGABAKE_WG_SETMAXNREG", "0") == "1"
+        )
+        else ""
+    )
     source = f"""import cutlass
 import cutlass.cute as cute
 from cuda.bindings import driver as cuda
@@ -2558,6 +2598,7 @@ def megabake_kernel(
 {gemm_kernel_arguments}{flash_kernel_arguments}):
     _, _, _block = cute.arch.block_idx()
     _thread, _, _ = cute.arch.thread_idx()
+{unified_wg_setmaxnreg}
     # Every CTA reads the call counter before the first barrier; block 0
     # advances it after that barrier, for the next launch on this stream.
     _call = ready[workers + {call_counter_offset()}]
@@ -2600,7 +2641,7 @@ def megabake_kernel(
             _workers = cutlass.Int32(1)
         if _rotated < _units:
 {norm_wait_setup}{dispatch}
-{norm_signal_code}{_recompute_proxy_fence(plan)}{_descriptor_prefetch(runner_variants, paired_variants, len(plan.phases))}{_cta_timer_stamp("1 + 2 * phase", "        ", synchronize=True)}        if phase_table[phase, 1] != 0:
+{norm_signal_code}{_recompute_proxy_fence(plan)}{_descriptor_prefetch(runner_variants, paired_variants, len(plan.phases), used_runner_ids)}{_cta_timer_stamp("1 + 2 * phase", "        ", synchronize=True)}        if phase_table[phase, 1] != 0:
 {phase_barrier}{_phase_timer_stamp("phase", "            ")}{_interval_sync()}
 {_cta_timer_stamp("2 + 2 * phase", "        ", ordered=True)}
 
@@ -2752,7 +2793,7 @@ def _next_table_gemm_prefetch(
         if next_gemm < len(gemm_phases):
             gemm = gemm_of_phase[gemm_phases[next_gemm]]
             row = gemm_rows[gemm]
-            shape = gemm_shapes[row[0]]
+            shape = gemm_shapes[gemm]
             stride = shape[2] * 2
             width = min(row_bytes, stride) // 128 * 128
             info = (row[1], shape[0], stride, width)
@@ -2878,7 +2919,18 @@ def _grid_barrier(
     return f"checked_grid_barrier({common}{arrive})"
 
 
-def _descriptor_prefetch(runner_variants, paired_variants, phases: int) -> str:
+def _remap_gemm_value_indices(dispatch: str, mapping: Mapping[int, int]) -> str:
+    """Remap ``gemm_values[old]`` references to dense live indices."""
+    return re.sub(
+        r"gemm_values\[(\d+)\]",
+        lambda m: f"gemm_values[{mapping[int(m.group(1))]}]",
+        dispatch,
+    )
+
+
+def _descriptor_prefetch(
+    runner_variants, paired_variants, phases: int, used_runner_ids=None
+) -> str:
     """Before this phase's barrier, thread 0 prefetches the next phase's TMA
     weight and activation descriptors when it is a table GEMM, so its first
     TMA load does not fetch them from global memory after the barrier."""
@@ -2886,6 +2938,7 @@ def _descriptor_prefetch(runner_variants, paired_variants, phases: int) -> str:
         runner_id: variant in paired_variants
         for key, (runner_id, _, _) in runner_variants.items()
         if key[0] == "g0_range"
+        and (used_runner_ids is None or runner_id in used_runner_ids)
         for variant in (key[1],)
     }
     if not gemm_runners:

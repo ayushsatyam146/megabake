@@ -391,8 +391,8 @@ class FlashDecodeBodyProvider(AttentionProviderBase):
                     participants=ParticipantContract(
                         participating_threads=FLASH_THREADS,
                         waiting_threads=0,
-                        warp_roles=("FlashAttention producer warpgroup: Q cp.async, K/V TMA",) * 4
-                        + ("FlashAttention MMA warpgroup: WGMMA, online softmax, O store",) * 4,
+                        warp_roles=("FlashAttention MMA warpgroup: WGMMA, online softmax, O store",) * 4
+                        + ("FlashAttention producer warpgroup: Q cp.async, K/V TMA",) * 4,
                         registers_per_thread=config.participants.registers_per_thread,
                     ),
                     scratch=ScratchContract(owner="cta", size_bytes=scratch_bytes, alignment_bytes=16),
@@ -461,6 +461,226 @@ def _flat_value(prologue: Any, program: Any, name: str, head: str, indent: str) 
     coordinates = emitter.operand("b", head, "d", lines, indent)
     value = emitter.evaluate(last, stage.combine, coordinates, None, lines, indent, stage.store.dtype)
     return "".join(lines), value
+
+
+def _extract_rope_bindings(prologue: Any, program: Any, head_dim: int):
+    """Match a 1-stage BF16 ``rotate_half`` RoPE prologue and return
+    ``(x_idx, cos_idx, sin_idx, x_strides, cos_batch_stride)`` or ``None``."""
+    from ....ir import AxisAffine, Binary, Load, Where
+
+    if len(prologue.stages) != 1:
+        return None
+    stage = prologue.stages[0].program
+    if (
+        stage.source_target != "rope"
+        or stage.reduction_axes
+        or head_dim < 16
+        or head_dim % 16 != 0
+        or stage.store.dtype != "torch.bfloat16"
+    ):
+        return None
+    half = head_dim // 2
+    by_id = {ld.id: ld for ld in stage.loads}
+    # Walk top-level add(x * cos, where(i < half, -x_hi, x_lo) * sin)
+    root = stage.combine
+    if not isinstance(root, Binary) or root.operator != "add":
+        return None
+
+    def _find_load_ids(expr):
+        if isinstance(expr, Load):
+            return {expr.load_id}
+        if isinstance(expr, Binary):
+            return _find_load_ids(expr.lhs) | _find_load_ids(expr.rhs)
+        if isinstance(expr, Where):
+            return _find_load_ids(expr.condition) | _find_load_ids(expr.true_value) | _find_load_ids(expr.false_value)
+        if hasattr(expr, "operand"):
+            return _find_load_ids(expr.operand)
+        return set()
+
+    def _has_where(expr):
+        if isinstance(expr, Where):
+            return True
+        if isinstance(expr, Binary):
+            return _has_where(expr.lhs) or _has_where(expr.rhs)
+        if hasattr(expr, "operand"):
+            return _has_where(expr.operand)
+        return False
+
+    if _has_where(root.lhs) == _has_where(root.rhs):
+        return None
+    rot_branch, main_branch = (root.lhs, root.rhs) if _has_where(root.lhs) else (root.rhs, root.lhs)
+    main_loads = [by_id[i] for i in _find_load_ids(main_branch) if i in by_id]
+    rot_loads = [by_id[i] for i in _find_load_ids(rot_branch) if i in by_id]
+    if len(main_loads) != 2 or len(rot_loads) < 2:
+        return None
+    x_candidates = [ld for ld in main_loads if not isinstance(ld.axes[-1], AxisAffine) and ld.source_shape and len(ld.source_shape) == 4]
+    rot_affine_values = {ld.value_id for ld in rot_loads if isinstance(ld.axes[-1], AxisAffine) and abs(ld.axes[-1].offset) == half}
+    x_matches = [ld for ld in x_candidates if ld.value_id in rot_affine_values]
+    if len(x_matches) != 1:
+        return None
+    x_load = x_matches[0]
+    cos_matches = [ld for ld in main_loads if ld.value_id != x_load.value_id]
+    sin_matches = [ld for ld in rot_loads if ld.value_id != x_load.value_id]
+    if len(cos_matches) != 1 or len(sin_matches) != 1:
+        return None
+    cos_load, sin_load = cos_matches[0], sin_matches[0]
+    if (
+        x_load.dtype != "torch.bfloat16"
+        or cos_load.dtype != "torch.bfloat16"
+        or sin_load.dtype != "torch.bfloat16"
+        or not x_load.strides or x_load.strides[-1] != 1
+        or not cos_load.strides or cos_load.strides[-1] != 1
+        or not sin_load.strides or sin_load.strides[-1] != 1
+        or cos_load.source_shape is None or len(cos_load.source_shape) != 4
+        or sin_load.source_shape is None or len(sin_load.source_shape) != 4
+        or cos_load.source_shape[1:3] != (1, 1)
+        or sin_load.source_shape[1:3] != (1, 1)
+        or cos_load.source_shape[-1] != head_dim
+        or sin_load.source_shape[-1] != head_dim
+    ):
+        return None
+    indices, _ = _bindings(program)
+    bindings = {ld.value_id: indices[ld.id] for ld in program.loads if ld.id in indices}
+    if any(v not in bindings for v in (x_load.value_id, cos_load.value_id, sin_load.value_id)):
+        return None
+    dom_axes = tuple(d.axis for d in stage.iteration_domains)
+    if len(dom_axes) != 4:
+        return None
+    b_ax, h_ax, _s_ax, d_ax = dom_axes
+    if (
+        x_load.source_shape[2] != 1
+        or x_load.axes[0] != b_ax
+        or x_load.axes[1] != h_ax
+        or x_load.axes[3] != d_ax
+        or cos_load.axes[-1] != d_ax
+        or sin_load.axes[-1] != d_ax
+    ):
+        return None
+    cos_bs = cos_load.strides[0] if cos_load.source_shape[0] > 1 else 0
+    sin_bs = sin_load.strides[0] if sin_load.source_shape[0] > 1 else 0
+    # Only handle broadcast-across-batch or per-batch cos/sin cleanly
+    if cos_bs != sin_bs or (cos_bs != 0 and (cos_load.axes[0] != b_ax or sin_load.axes[0] != b_ax)):
+        return None
+    return (
+        bindings[x_load.value_id],
+        bindings[cos_load.value_id],
+        bindings[sin_load.value_id],
+        tuple(x_load.strides),
+        int(cos_bs),
+    )
+
+
+def _try_emit_vectorized_rope_prepass(
+    prologues: Any,
+    program: Any,
+    batch: int,
+    query_heads: int,
+    kv_heads: int,
+    group: int,
+    head_dim: int,
+    items: int,
+    k_index: int,
+    v_index: int,
+    new_v_index: int | None,
+    scatters: Any,
+    scalar_prepass: str,
+) -> str:
+    """Wrap ``scalar_prepass`` with a 128-bit vectorized BF16 ``rotate_half``
+    RoPE fast path when Q (and K if scattered) match standard HF layout."""
+    if "attention:q" not in prologues:
+        return scalar_prepass
+    q_info = _extract_rope_bindings(prologues["attention:q"], program, head_dim)
+    if q_info is None:
+        return scalar_prepass
+    k_info = None
+    if scatters:
+        if "attention:new_k" not in prologues or new_v_index is None:
+            return scalar_prepass
+        k_info = _extract_rope_bindings(prologues["attention:new_k"], program, head_dim)
+        if k_info is None:
+            return scalar_prepass
+    qx_i, qc_i, qs_i, qx_st, q_cbs = q_info
+    # Expect x layout (b, h, 1, D) where axes[1] is head
+    half = head_dim // 2
+    vecs_per_half = half // 8
+    local = f"((cutlass.Int32({items}) - block + workers - 1) // workers)"
+    align_slots = [qx_i, qc_i, qs_i]
+    if k_info is not None:
+        kx_i, kc_i, ks_i, kx_st, k_cbs = k_info
+        align_slots.extend([kx_i, kc_i, ks_i, k_index, v_index, new_v_index])
+    align_expr = " | ".join(f"tensor_bindings[{idx}].iterator.toint()" for idx in dict.fromkeys(align_slots))
+    fast = [
+        f"    _rope_misaligned = cute.arch.make_warp_uniform(({align_expr}) & cutlass.Int64(15))",
+        "    if _rope_misaligned == cutlass.Int64(0):",
+        f"        for _vp in cutlass.range(thread, {local} * {group * vecs_per_half}, {FLASH_THREADS}, unroll=1):",
+        f"            _item = block + _vp // {group * vecs_per_half} * workers",
+        f"            _b = _item // {kv_heads}",
+        f"            _head = (_item % {kv_heads}) * {group} + (_vp // {vecs_per_half}) % {group}",
+        f"            _d_lo = (_vp % {vecs_per_half}) * 8",
+        f"            _d_hi = _d_lo + {half}",
+        f"            _qx_off = cutlass.Int64(_b) * {qx_st[0]} + cutlass.Int64(_head) * {qx_st[1]}",
+        f"            _qcs_off = cutlass.Int64(_b) * {q_cbs}" if q_cbs else "            _qcs_off = cutlass.Int64(0)",
+        f"            _q_lo = cute.make_tensor(cute.make_ptr(cutlass.BFloat16, (tensor_bindings[{qx_i}].iterator + _qx_off + _d_lo).toint(), cute.AddressSpace.gmem, assumed_align=16), cute.make_layout(8)).load()",
+        f"            _q_hi = cute.make_tensor(cute.make_ptr(cutlass.BFloat16, (tensor_bindings[{qx_i}].iterator + _qx_off + _d_hi).toint(), cute.AddressSpace.gmem, assumed_align=16), cute.make_layout(8)).load()",
+        f"            _qc_lo = cute.make_tensor(cute.make_ptr(cutlass.BFloat16, (tensor_bindings[{qc_i}].iterator + _qcs_off + _d_lo).toint(), cute.AddressSpace.gmem, assumed_align=16), cute.make_layout(8)).load()",
+        f"            _qc_hi = cute.make_tensor(cute.make_ptr(cutlass.BFloat16, (tensor_bindings[{qc_i}].iterator + _qcs_off + _d_hi).toint(), cute.AddressSpace.gmem, assumed_align=16), cute.make_layout(8)).load()",
+        f"            _qs_lo = cute.make_tensor(cute.make_ptr(cutlass.BFloat16, (tensor_bindings[{qs_i}].iterator + _qcs_off + _d_lo).toint(), cute.AddressSpace.gmem, assumed_align=16), cute.make_layout(8)).load()",
+        f"            _qs_hi = cute.make_tensor(cute.make_ptr(cutlass.BFloat16, (tensor_bindings[{qs_i}].iterator + _qcs_off + _d_hi).toint(), cute.AddressSpace.gmem, assumed_align=16), cute.make_layout(8)).load()",
+        "            _qo_lo = cute.make_rmem_tensor(cute.make_layout(8), cutlass.BFloat16)",
+        "            _qo_hi = cute.make_rmem_tensor(cute.make_layout(8), cutlass.BFloat16)",
+        "            for _j in cutlass.range_constexpr(8):",
+        "                _ql = _q_lo[_j].to(cutlass.Float32)",
+        "                _qh = _q_hi[_j].to(cutlass.Float32)",
+        "                _qo_lo[_j] = ((_ql * _qc_lo[_j].to(cutlass.Float32)).to(cutlass.BFloat16).to(cutlass.Float32) + ((-_q_hi[_j]).to(cutlass.Float32) * _qs_lo[_j].to(cutlass.Float32)).to(cutlass.BFloat16).to(cutlass.Float32)).to(cutlass.BFloat16)",
+        "                _qo_hi[_j] = ((_qh * _qc_hi[_j].to(cutlass.Float32)).to(cutlass.BFloat16).to(cutlass.Float32) + (_ql * _qs_hi[_j].to(cutlass.Float32)).to(cutlass.BFloat16).to(cutlass.Float32)).to(cutlass.BFloat16)",
+        f"            _qr_off = cutlass.Int64(_b) * {query_heads * head_dim} + cutlass.Int64(_head) * {head_dim}",
+        "            cute.make_tensor(cute.make_ptr(cutlass.BFloat16, (query_rows.iterator + _qr_off + _d_lo).toint(), cute.AddressSpace.gmem, assumed_align=16), cute.make_layout(8)).store(_qo_lo.load())",
+        "            cute.make_tensor(cute.make_ptr(cutlass.BFloat16, (query_rows.iterator + _qr_off + _d_hi).toint(), cute.AddressSpace.gmem, assumed_align=16), cute.make_layout(8)).store(_qo_hi.load())",
+    ]
+    if k_info is not None:
+        k_load = next(ld for ld in program.loads if ld.id == "attention:k")
+        k_st = tuple(k_load.strides)
+        v_load = next(ld for ld in program.loads if ld.id == "attention:v")
+        v_st = tuple(v_load.strides)
+        nv_load = next(ld for ld in program.loads if ld.id == "attention:new_v")
+        nv_st = tuple(nv_load.strides)
+        if k_st[-1] != 1 or v_st[-1] != 1 or nv_st[-1] != 1:
+            return scalar_prepass
+        fast.extend([
+            f"        for _vp in cutlass.range(thread, {local} * {vecs_per_half}, {FLASH_THREADS}, unroll=1):",
+            f"            _item = block + _vp // {vecs_per_half} * workers",
+            f"            _b = _item // {kv_heads}",
+            f"            _kh = _item % {kv_heads}",
+            f"            _d_lo = (_vp % {vecs_per_half}) * 8",
+            f"            _d_hi = _d_lo + {half}",
+            f"            _kx_off = cutlass.Int64(_b) * {kx_st[0]} + cutlass.Int64(_kh) * {kx_st[1]}",
+            f"            _kcs_off = cutlass.Int64(_b) * {k_cbs}" if k_cbs else "            _kcs_off = cutlass.Int64(0)",
+            f"            _k_lo = cute.make_tensor(cute.make_ptr(cutlass.BFloat16, (tensor_bindings[{kx_i}].iterator + _kx_off + _d_lo).toint(), cute.AddressSpace.gmem, assumed_align=16), cute.make_layout(8)).load()",
+            f"            _k_hi = cute.make_tensor(cute.make_ptr(cutlass.BFloat16, (tensor_bindings[{kx_i}].iterator + _kx_off + _d_hi).toint(), cute.AddressSpace.gmem, assumed_align=16), cute.make_layout(8)).load()",
+            f"            _kc_lo = cute.make_tensor(cute.make_ptr(cutlass.BFloat16, (tensor_bindings[{kc_i}].iterator + _kcs_off + _d_lo).toint(), cute.AddressSpace.gmem, assumed_align=16), cute.make_layout(8)).load()",
+            f"            _kc_hi = cute.make_tensor(cute.make_ptr(cutlass.BFloat16, (tensor_bindings[{kc_i}].iterator + _kcs_off + _d_hi).toint(), cute.AddressSpace.gmem, assumed_align=16), cute.make_layout(8)).load()",
+            f"            _ks_lo = cute.make_tensor(cute.make_ptr(cutlass.BFloat16, (tensor_bindings[{ks_i}].iterator + _kcs_off + _d_lo).toint(), cute.AddressSpace.gmem, assumed_align=16), cute.make_layout(8)).load()",
+            f"            _ks_hi = cute.make_tensor(cute.make_ptr(cutlass.BFloat16, (tensor_bindings[{ks_i}].iterator + _kcs_off + _d_hi).toint(), cute.AddressSpace.gmem, assumed_align=16), cute.make_layout(8)).load()",
+            "            _ko_lo = cute.make_rmem_tensor(cute.make_layout(8), cutlass.BFloat16)",
+            "            _ko_hi = cute.make_rmem_tensor(cute.make_layout(8), cutlass.BFloat16)",
+            "            for _j in cutlass.range_constexpr(8):",
+            "                _kl = _k_lo[_j].to(cutlass.Float32)",
+            "                _khv = _k_hi[_j].to(cutlass.Float32)",
+            "                _ko_lo[_j] = ((_kl * _kc_lo[_j].to(cutlass.Float32)).to(cutlass.BFloat16).to(cutlass.Float32) + ((-_k_hi[_j]).to(cutlass.Float32) * _ks_lo[_j].to(cutlass.Float32)).to(cutlass.BFloat16).to(cutlass.Float32)).to(cutlass.BFloat16)",
+            "                _ko_hi[_j] = ((_khv * _kc_hi[_j].to(cutlass.Float32)).to(cutlass.BFloat16).to(cutlass.Float32) + (_kl * _ks_hi[_j].to(cutlass.Float32)).to(cutlass.BFloat16).to(cutlass.Float32)).to(cutlass.BFloat16)",
+            f"            _kdst = cutlass.Int64(_b) * {k_st[0]} + cutlass.Int64(_kh) * {k_st[1]} + cutlass.Int64(write_pos) * {k_st[2]}",
+            f"            cute.make_tensor(cute.make_ptr(cutlass.BFloat16, (tensor_bindings[{k_index}].iterator + _kdst + _d_lo).toint(), cute.AddressSpace.gmem, assumed_align=16), cute.make_layout(8)).store(_ko_lo.load())",
+            f"            cute.make_tensor(cute.make_ptr(cutlass.BFloat16, (tensor_bindings[{k_index}].iterator + _kdst + _d_hi).toint(), cute.AddressSpace.gmem, assumed_align=16), cute.make_layout(8)).store(_ko_hi.load())",
+            f"            _nv_off = cutlass.Int64(_b) * {nv_st[0]} + cutlass.Int64(_kh) * {nv_st[1]}",
+            f"            _vdst = cutlass.Int64(_b) * {v_st[0]} + cutlass.Int64(_kh) * {v_st[1]} + cutlass.Int64(write_pos) * {v_st[2]}",
+            f"            _vv_lo = cute.make_tensor(cute.make_ptr(cutlass.BFloat16, (tensor_bindings[{new_v_index}].iterator + _nv_off + _d_lo).toint(), cute.AddressSpace.gmem, assumed_align=16), cute.make_layout(8)).load()",
+            f"            _vv_hi = cute.make_tensor(cute.make_ptr(cutlass.BFloat16, (tensor_bindings[{new_v_index}].iterator + _nv_off + _d_hi).toint(), cute.AddressSpace.gmem, assumed_align=16), cute.make_layout(8)).load()",
+            f"            cute.make_tensor(cute.make_ptr(cutlass.BFloat16, (tensor_bindings[{v_index}].iterator + _vdst + _d_lo).toint(), cute.AddressSpace.gmem, assumed_align=16), cute.make_layout(8)).store(_vv_lo)",
+            f"            cute.make_tensor(cute.make_ptr(cutlass.BFloat16, (tensor_bindings[{v_index}].iterator + _vdst + _d_hi).toint(), cute.AddressSpace.gmem, assumed_align=16), cute.make_layout(8)).store(_vv_hi)",
+        ])
+    fast.append("    else:")
+    fast.append(textwrap.indent(scalar_prepass, "    ").rstrip("\n"))
+    return "\n".join(fast) + "\n"
 
 
 def flash_symbol(spec: dict[str, Any]) -> str:
@@ -632,6 +852,22 @@ def emit_flash_decode_body(
     )
     use_split = split_info["mode"] > 0
     zero_permit_uniform = split_info["mode"] == 1
+    if not zero_permit_uniform and flat_q is not None and (not scatters or flat_k is not None):
+        prepass = _try_emit_vectorized_rope_prepass(
+            prologues,
+            program,
+            batch,
+            query_heads,
+            kv_heads,
+            group,
+            head_dim,
+            items,
+            k_index,
+            v_index,
+            new_v_index,
+            scatters,
+            prepass,
+        )
     num_tasks = split_info["num_tasks"]
     dp_items = split_info["dp_items"]
     num_merges = split_info["num_merges"]

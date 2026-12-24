@@ -332,7 +332,71 @@ def test_infer_kv_valid_length_and_post_fusion_extraction_b1_and_b32(monkeypatch
     assert "quack_single" in kinds_b32
     assert "quack_paired" in kinds_b32
     assert "flash_attn" in kinds_b32
-    # [Q, K, V] sibling group (q=4, k=2, v=2) must NOT appear as quack_single.
+    # [Q, K, V] sibling group (q=4, k=2, v=2) must NOT appear as quack_single;
+    # it is extracted as quack_sibling instead.
     q_single_tiles = {s.param("out_tiles") for s in specs_b32 if s.kind == "quack_single"}
     assert 2 not in q_single_tiles
     assert all(s.param("residual_add") for s in specs_b32 if s.kind == "quack_single")
+    assert "quack_sibling" in kinds_b32
+
+
+def test_mig_and_full_h200_candidate_portability():
+    # 60-SM MIG vs 132-SM full H200 with zero SM-hardcoded branches.
+    t60 = _target(60)
+    t132 = _target(132)
+    down_spec = IntervalClassSpec(
+        "quack_single",
+        (32, 128, False, True, False),
+        16,
+        (
+            ("m_tokens", 32), ("k", 8192), ("n", 2048), ("tile_n", 32),
+            ("out_tiles", 32), ("k_tiles", 128), ("tiles_n", 1),
+            ("paired", False), ("residual_add", True),
+        ),
+    )
+    sib_spec = IntervalClassSpec(
+        "quack_sibling",
+        (48, 32, False, False, True),
+        16,
+        (
+            ("m_tokens", 32), ("cols", (2048, 512, 512)), ("k", 2048), ("tile_n", 32),
+            ("out_tiles", 48), ("k_tiles", 32), ("tiles_n", 1),
+        ),
+    )
+    flash_spec = IntervalClassSpec(
+        "flash_attn",
+        (32, 32, 8, 64, 1123),
+        16,
+        (
+            ("batch", 32), ("query_heads", 32), ("kv_heads", 8), ("head_dim", 64),
+            ("capacity", 1123), ("valid_keys", 1024),
+        ),
+    )
+
+    # 60-SM MIG: 32*2 > 60 so split_k isn't legal; sibling 48*2 > 60 so only grouped;
+    # flash keeps both mode=2 tail split and diverse mode=0 tile_n.
+    assert {c.mode for _, c, _ in _representative_candidates(down_spec, t60, H200_60, max_probes=3)} == {
+        "unsplit",
+        "stream_k",
+    }
+    assert [c.mode for _, c, _ in _representative_candidates(sib_spec, t60, H200_60, max_probes=3)] == [
+        "grouped"
+    ]
+    f60 = _representative_candidates(flash_spec, t60, H200_60, max_probes=3)
+    assert any(c.split_mode == 2 for _, c, _ in f60)
+    assert len({c.tile_n for _, c, _ in f60 if c.split_mode == 0}) >= 2
+
+    # 132-SM H200: down_proj offers all 3 regimes; sibling offers grouped vs split_k=2;
+    # flash spreads across distinct tile_n tiers so register pressure is probed.
+    assert {c.mode for _, c, _ in _representative_candidates(down_spec, t132, H100_132, max_probes=3)} == {
+        "unsplit",
+        "split_k",
+        "stream_k",
+    }
+    assert {c.mode for _, c, _ in _representative_candidates(sib_spec, t132, H100_132, max_probes=3)} == {
+        "grouped",
+        "split_k",
+    }
+    f132 = _representative_candidates(flash_spec, t132, H100_132, max_probes=3)
+    assert len(f132) == 3
+    assert len({c.tile_n for _, c, _ in f132}) == 3

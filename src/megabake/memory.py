@@ -470,6 +470,8 @@ def _aliases_boundary(
 def _pure_residual_add(program: Any) -> str | None:
     """The input value of a ``residual + acc`` post expression, else None."""
     post = program.post
+    if isinstance(post, Cast):
+        post = post.operand
     if not isinstance(post, Binary) or post.operator != "add":
         return None
 
@@ -478,10 +480,17 @@ def _pure_residual_add(program: Any) -> str | None:
             isinstance(expr, Cast) and isinstance(expr.operand, Accumulator)
         )
 
-    if accumulator(post.lhs) and isinstance(post.rhs, Load):
-        load_id = post.rhs.load_id
-    elif accumulator(post.rhs) and isinstance(post.lhs, Load):
-        load_id = post.lhs.load_id
+    def load_id_of(expr: Any) -> str | None:
+        if isinstance(expr, Load):
+            return expr.load_id
+        if isinstance(expr, Cast) and isinstance(expr.operand, Load):
+            return expr.operand.load_id
+        return None
+
+    if accumulator(post.lhs) and load_id_of(post.rhs) is not None:
+        load_id = load_id_of(post.rhs)
+    elif accumulator(post.rhs) and load_id_of(post.lhs) is not None:
+        load_id = load_id_of(post.lhs)
     else:
         return None
     for load in program.loads:

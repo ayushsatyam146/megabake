@@ -2021,7 +2021,9 @@ _UNARY_FUNCTIONS = {
 def _unary_function_code(function: str, operand: _TypedExpression) -> str:
     one = f"{_cutlass_type(operand.dtype)}(1.0)"
     if function == "sigmoid":
-        return f"({one} / ({one} + cute.exp(-({operand.code}))))"
+        return f"({one} / ({one} + cute.math.exp2(-({operand.code}) * {_cutlass_type(operand.dtype)}(1.4426950408889634), fastmath=True)))"
+    if function == "cute.exp":
+        return f"cute.math.exp2(({operand.code}) * {_cutlass_type(operand.dtype)}(1.4426950408889634), fastmath=True)"
     if function == "reciprocal":
         return f"({one} / ({operand.code}))"
     return f"{function}({operand.code})"
