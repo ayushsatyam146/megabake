@@ -178,10 +178,12 @@ def table_import():
 def table_definition(spec, tile, epilogues):
     from .quack_gemm import QUACK_TABLE_SHARED_BYTES
 
+    tile_m = 64 if spec["paired"] else tile[0]
     return (
         f"{spec['symbol']} = QuackGemmSm90(\n"
         f"    {tile[1]},\n"
-        f"    paired={bool(spec['paired'])!r},\n"
+        + (f"    tile_m={tile_m},\n" if not spec["paired"] and tile_m != 64 else "")
+        + f"    paired={bool(spec['paired'])!r},\n"
         f"    bias_features={spec['bias_features']},\n"
         + (f"    epilogues=({epilogues}),\n" if epilogues else "")
         + (f"    c_operand={spec['c_operand']},\n" if spec.get("c_operand") is not None else "")
@@ -203,6 +205,16 @@ def table_definition(spec, tile, epilogues):
         + (
             f"    segment_tiles={tuple(spec['segment_tiles'])!r},\n"
             if spec.get("segment_tiles")
+            else ""
+        )
+        + (
+            f"    mbar_offset={spec['mbar_offset']},\n"
+            if spec.get("mbar_offset", -1) >= 0
+            else ""
+        )
+        + (
+            f"    flag_offset={spec['flag_offset']},\n"
+            if spec.get("flag_offset", -1) >= 0
             else ""
         )
         + ")"

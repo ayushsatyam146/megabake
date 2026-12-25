@@ -1870,11 +1870,21 @@ def _emit_expression(
                 # arithmetic could contract a multiply-add and skip one.
                 left = _cast_expression(left, "torch.float32")
                 right = _cast_expression(right, "torch.float32")
+                if expression.operator == "div" and _is_exp_plus_one(expression.rhs):
+                    # Denominator is strictly >= 1.0 (1 + exp(...)), so
+                    # rcp_approx (~22-bit mantissa) is safe and exact before
+                    # rounding back to BF16/FP16.
+                    expr_code = f"({left.code} * cute.arch.rcp_approx({right.code}))"
+                else:
+                    expr_code = f"({left.code} {symbol} {right.code})"
                 return _cast_expression(
-                    _TypedExpression(f"({left.code} {symbol} {right.code})", "torch.float32"),
+                    _TypedExpression(expr_code, "torch.float32"),
                     expression.dtype,
                 )
-            code = f"({left.code} {symbol} {right.code})"
+            if expression.operator == "div" and expression.dtype == "torch.float32" and _is_exp_plus_one(expression.rhs):
+                code = f"({left.code} * cute.arch.rcp_approx({right.code}))"
+            else:
+                code = f"({left.code} {symbol} {right.code})"
         return _TypedExpression(code, expression.dtype)
     if isinstance(expression, Where):
         condition = _emit_expression(expression.condition, load_indices, axis_coordinates, loads)
@@ -2018,10 +2028,35 @@ _UNARY_FUNCTIONS = {
 }
 
 
+def _is_exp_plus_one(expression: Any) -> bool:
+    """True when ``expression`` computes ``1 + exp(...)`` (strictly >= 1.0)."""
+    while isinstance(expression, Cast):
+        expression = expression.operand
+    if not isinstance(expression, Binary) or expression.operator != "add":
+        return False
+
+    def _is_one(node: Any) -> bool:
+        while isinstance(node, Cast):
+            node = node.operand
+        return isinstance(node, Constant) and node.value in (1, 1.0)
+
+    def _is_exp(node: Any) -> bool:
+        while isinstance(node, Cast):
+            node = node.operand
+        return isinstance(node, Unary) and node.operator in {"exp", "exp2"}
+
+    return (_is_one(expression.lhs) and _is_exp(expression.rhs)) or (
+        _is_exp(expression.lhs) and _is_one(expression.rhs)
+    )
+
+
 def _unary_function_code(function: str, operand: _TypedExpression) -> str:
     one = f"{_cutlass_type(operand.dtype)}(1.0)"
     if function == "sigmoid":
-        return f"({one} / ({one} + cute.math.exp2(-({operand.code}) * {_cutlass_type(operand.dtype)}(1.4426950408889634), fastmath=True)))"
+        denom = f"({one} + cute.math.exp2(-({operand.code}) * {_cutlass_type(operand.dtype)}(1.4426950408889634), fastmath=True))"
+        if operand.dtype == "torch.float32":
+            return f"cute.arch.rcp_approx({denom})"
+        return f"({one} / {denom})"
     if function == "cute.exp":
         return f"cute.math.exp2(({operand.code}) * {_cutlass_type(operand.dtype)}(1.4426950408889634), fastmath=True)"
     if function == "reciprocal":

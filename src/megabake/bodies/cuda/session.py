@@ -632,6 +632,13 @@ class _RuntimeState:
             if self._gemm_table is None:
                 gemm_table = torch.tensor(launch.gemm_table, dtype=torch.int32, device=device)
                 self._gemm_table = (gemm_table, _cute_view(gemm_table))
+            gemm_views = tuple(
+                self._cached_gemm_tensors(index, tensors)
+                for index, tensors in enumerate(self.g0_tensors)
+            )
+        else:
+            gemm_views = ()
+        if launch.gemm_table or launch.flash_descriptor_count:
             if self._tma_descriptors is None:
                 descriptors = torch.zeros(
                     (
@@ -646,12 +653,6 @@ class _RuntimeState:
                     descriptors,
                     from_dlpack(descriptors, assumed_align=128),
                 )
-            gemm_views = tuple(
-                self._cached_gemm_tensors(index, tensors)
-                for index, tensors in enumerate(self.g0_tensors)
-            )
-        else:
-            gemm_views = ()
         parts = (
             self._ready_view[1],
             self._cached_view(self._normal_view_cache, "addresses", self._address_table),
@@ -666,7 +667,7 @@ class _RuntimeState:
                     *gemm_views,
                 )
                 if launch.gemm_table
-                else ()
+                else ((self._tma_descriptors[1],) if launch.flash_descriptor_count else ())
             ),
         )
         cached = self._table_argument_cache
@@ -700,6 +701,8 @@ class _RuntimeState:
             )
             if include_constants:
                 arguments.append(self._max_active_clusters)
+        elif launch.flash_descriptor_count:
+            arguments.append(self._tma_descriptors[1])
         arguments.append(stream)
         result = tuple(arguments)
         if not include_constants and ring is None:

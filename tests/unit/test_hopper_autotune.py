@@ -400,3 +400,58 @@ def test_mig_and_full_h200_candidate_portability():
     f132 = _representative_candidates(flash_spec, t132, H100_132, max_probes=3)
     assert len(f132) == 3
     assert len({c.tile_n for _, c, _ in f132}) == 3
+
+
+def test_quack_wide_tile_m128_and_narrow_tile_n16_candidates():
+    t132 = _target(132)
+    # Wide plain GEMM (e.g. LM head: 2004 64-row tiles > 132 workers) offers tile_m=128.
+    wide_spec = IntervalClassSpec(
+        "quack_wide",
+        (2004, 32, False, False, False),
+        1,
+        (
+            ("m_tokens", 32), ("k", 2048), ("n", 128256), ("tile_n", 32),
+            ("out_tiles", 2004), ("k_tiles", 32), ("tiles_n", 1),
+            ("paired", False), ("residual_add", False),
+        ),
+    )
+    wide_reps = _representative_candidates(wide_spec, t132, H100_132, max_probes=4)
+    assert [c.tile_m for _, c, _ in wide_reps] == [64, 128]
+    # Narrow GEMM with m_tokens=32 offers tile_n=16 candidates alongside tile_n=32 when max_probes >= 4.
+    o_spec = IntervalClassSpec(
+        "quack_single",
+        (32, 32, False, True, False),
+        16,
+        (
+            ("m_tokens", 32), ("k", 2048), ("n", 2048), ("tile_n", 32),
+            ("out_tiles", 32), ("k_tiles", 32), ("tiles_n", 1),
+            ("paired", False), ("residual_add", True),
+        ),
+    )
+    o_reps = _representative_candidates(o_spec, t132, H100_132, max_probes=4)
+    assert len(o_reps) == 4
+    assert any(c.tile_n == 16 for _, c, _ in o_reps)
+
+
+def test_flash_swap_qk_candidates_and_partition_cap_guard():
+    from megabake.bodies.cuda.codegen import _partition_source
+
+    t132 = _target(132)
+    flash_spec = IntervalClassSpec(
+        "flash_attn",
+        (32, 32, 8, 64, 1123),
+        16,
+        (
+            ("batch", 32), ("query_heads", 32), ("kv_heads", 8), ("head_dim", 64),
+            ("capacity", 1123), ("valid_keys", 1024),
+        ),
+    )
+    f4 = _representative_candidates(flash_spec, t132, H100_132, max_probes=4)
+    assert len(f4) == 4
+    sq_tns = {c.tile_n for _, c, _ in f4 if c.swap_qk}
+    assert {64, 128} <= sq_tns
+
+    # Guard against out-of-cap CTAs entering partitioned phases.
+    src = _partition_source(10)
+    assert "if _rotated >= _cap:" in src
+    assert "_rotated = _units" in src

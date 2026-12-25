@@ -41,7 +41,7 @@ from .gemm import (
 )
 from .quack_table import shared_capacity
 
-AUTOTUNE_CACHE_SCHEMA = 3
+AUTOTUNE_CACHE_SCHEMA = 4
 MEASURED_MARGIN = 0.01
 
 
@@ -386,6 +386,26 @@ def extract_interval_classes(
                         ),
                     )
                 )
+            elif not paired and not residual and tiles_n == 1 and out_tiles > workers and (out_tiles % 2) == 0:
+                key = (out_tiles, k_tiles, False, False, False)
+                add_spec(
+                    IntervalClassSpec(
+                        "quack_wide",
+                        key,
+                        1,
+                        (
+                            ("m_tokens", rows),
+                            ("k", k),
+                            ("n", cols),
+                            ("tile_n", token_rows),
+                            ("out_tiles", out_tiles),
+                            ("k_tiles", k_tiles),
+                            ("tiles_n", tiles_n),
+                            ("paired", False),
+                            ("residual_add", False),
+                        ),
+                    )
+                )
 
     if has_b1:
         used_regions: set[str] = set()
@@ -536,22 +556,67 @@ def _representative_candidates(
         out_t = spec.param("out_tiles")
         k_t = spec.param("k_tiles")
         t_n = spec.param("tile_n")
-        choices = legal_quack_choices(out_t, k_t, workers, paired=False, residual_add=True)
+        m_tok = spec.param("m_tokens", t_n)
+        tiles_n = spec.param("tiles_n", 1)
+        choices = legal_quack_choices(
+            out_t,
+            k_t,
+            workers,
+            paired=False,
+            residual_add=True,
+            tiles_n=tiles_n,
+            token_rows=m_tok,
+        )
         scored = [
             (
-                f"{c.mode}:{c.splits}:{int(c.strided_ctas)}",
+                f"{c.mode}:{c.splits}:{int(c.strided_ctas)}:tm{c.tile_m}:tn{c.tile_n}",
                 c,
                 quack_interval_seconds(c, out_t, k_t, t_n, tree, paired=False, residual_add=True),
             )
             for c in choices
         ]
-        by_regime: dict[str, tuple[str, Any, float]] = {}
+        by_regime: dict[tuple[str, int], tuple[str, Any, float]] = {}
         for item in sorted(scored, key=lambda x: x[2]):
-            by_regime.setdefault(item[1].mode, item)
-        # Keep unsplit default at index 0 for empirical noise-margin gating.
-        unsplit = [by_regime.pop("unsplit")] if "unsplit" in by_regime else []
+            by_regime.setdefault((item[1].mode, item[1].tile_n), item)
+        # Keep default unsplit (tile_n=0) at index 0 for empirical noise-margin gating.
+        unsplit = [by_regime.pop(("unsplit", 0))] if ("unsplit", 0) in by_regime else []
         others = sorted(by_regime.values(), key=lambda x: x[2])
-        return tuple((unsplit + others)[:max_probes])
+        # When max_probes <= 3, ensure distinct modes (unsplit, split_k, stream_k)
+        # are covered before adding duplicate-mode tile_n variants.
+        picked_q: list[tuple[str, Any, float]] = list(unsplit)
+        seen_modes = {x[1].mode for x in picked_q}
+        for item in others:
+            if len(picked_q) >= max_probes:
+                break
+            if item[1].mode not in seen_modes:
+                picked_q.append(item)
+                seen_modes.add(item[1].mode)
+        for item in others:
+            if len(picked_q) >= max_probes:
+                break
+            if item[0] not in {x[0] for x in picked_q}:
+                picked_q.append(item)
+        return tuple(picked_q[:max_probes])
+
+    if spec.kind == "quack_wide":
+        out_t = spec.param("out_tiles")
+        k_t = spec.param("k_tiles")
+        t_n = spec.param("tile_n")
+        tiles_n = spec.param("tiles_n", 1)
+        choices = legal_quack_choices(
+            out_t, k_t, workers, paired=False, residual_add=False, tiles_n=tiles_n
+        )
+        scored = [
+            (
+                f"{c.mode}:{c.splits}:tm{c.tile_m}:tn{c.tile_n}",
+                c,
+                quack_interval_seconds(c, out_t, k_t, t_n, tree, paired=False, residual_add=False),
+            )
+            for c in choices
+        ]
+        default = [x for x in scored if x[1].tile_m == 64]
+        others = sorted([x for x in scored if x[1].tile_m != 64], key=lambda x: x[2])
+        return tuple((default[:1] + others)[:max_probes])
 
     if spec.kind == "quack_paired":
         out_t = spec.param("out_tiles")
@@ -616,22 +681,25 @@ def _representative_candidates(
         # Typical lent SMEM when sharing with quack on Hopper.
         lent = min(200 * 1024, max(64 * 1024, cta_smem - 48 * 1024))
         choices = enumerate_flash_decode_choices(
-            batch, kvh, hd, cap, lent, workers, valid_keys=valid_k, allow_non_flash=False
+            batch, kvh, hd, cap, lent, workers, valid_keys=valid_k, allow_non_flash=False, query_heads=qh
         )
         scored = [
             (
-                f"f{int(c.use_flash)}:m{c.split_mode}:tn{c.tile_n}:s{c.num_stages}:q{c.q_lo}-{c.q_hi}",
+                f"f{int(c.use_flash)}:m{c.split_mode}:tn{c.tile_n}:s{c.num_stages}:q{c.q_lo}-{c.q_hi}"
+                + (":sq1" if getattr(c, "swap_qk", False) else ""),
                 c,
                 flash_decode_interval_seconds(c, batch, qh, kvh, hd, valid_k, tree),
             )
             for c in choices
         ]
         scored.sort(key=lambda x: x[2])
-        mode0 = [x for x in scored if x[1].use_flash and x[1].split_mode == 0]
+        mode0_base = [x for x in scored if x[1].use_flash and x[1].split_mode == 0 and not getattr(x[1], "swap_qk", False)]
+        mode0_sq = [x for x in scored if x[1].use_flash and x[1].split_mode == 0 and getattr(x[1], "swap_qk", False)]
+        mode0 = mode0_base
         split_cands = [x for x in scored if x[1].use_flash and x[1].split_mode in (1, 2)]
         picked: list[tuple[str, Any, float]] = []
-        if mode0:
-            picked.append(mode0[0])
+        if mode0_base:
+            picked.append(mode0_base[0])
         if split_cands:
             mode2 = [x for x in split_cands if x[1].split_mode == 2]
             if mode2:
@@ -642,15 +710,29 @@ def _representative_candidates(
                 picked.append(full_fill)
             else:
                 picked.append(split_cands[0])
+        # Always include top swap_qk (small-GQA low-register path) when available,
+        # plus a distinct smaller-tile_n swap_qk (e.g. tn=64 vs tn=128) when probe
+        # budget allows, since smaller tile_n reduces post-barrier HBM queue bursts.
+        if mode0_sq and len(picked) < max_probes:
+            picked.append(mode0_sq[0])
+            sq_tn0 = mode0_sq[0][1].tile_n
+            sq_alt = next((x for x in mode0_sq[1:] if x[1].tile_n != sq_tn0), None)
+            if sq_alt is not None and len(picked) < max_probes:
+                picked.append(sq_alt)
         # Always include distinct lower-register (smaller tile_n) unsplit options
-        # spread across the legal [min_tn, max_tn] range up to max_probes so the
-        # join sees real (time, regs, smem) trade-offs on any SM count.
+        # AND deeper pipeline stages (s=3) across the legal range up to max_probes
+        # so the autotuner empirically discovers stage-depth wins (e.g. tn=64, s=3).
         seen_tn = {p[1].tile_n for p in picked if p[1].split_mode == 0}
         by_tn: dict[int, tuple[str, Any, float]] = {}
         for item in mode0:
             tn = item[1].tile_n
             if tn not in seen_tn and tn not in by_tn:
                 by_tn[tn] = item
+        # Prefer 3-stage pipeline for small tile_n=64 where 2 stages under-hide HBM latency.
+        if 64 in by_tn:
+            s3_64 = next((it for it in mode0 if it[1].tile_n == 64 and it[1].num_stages == 3), None)
+            if s3_64 is not None:
+                by_tn[64] = s3_64
         rem_slots = max_probes - len(picked)
         if rem_slots > 0 and by_tn:
             tns = sorted(by_tn)
@@ -673,6 +755,14 @@ def _representative_candidates(
                         chosen_tns.append(tn)
             for tn in chosen_tns[:rem_slots]:
                 picked.append(by_tn[tn])
+        if len(picked) < max_probes:
+            picked_labels = {p[0] for p in picked}
+            for item in mode0:
+                if len(picked) >= max_probes:
+                    break
+                if item[1].num_stages >= 3 and item[0] not in picked_labels:
+                    picked.append(item)
+                    picked_labels.add(item[0])
         return tuple(picked[:max_probes])
 
     if spec.kind == "wr_attn_pair":
@@ -691,8 +781,10 @@ def _representative_candidates(
         lent = min(200 * 1024, max(64 * 1024, cta_smem - 48 * 1024))
         max_r_smem = max(1, (cta_smem - 8192 - 16384 - 4 * 64 * hd * 2) // 16384)
         max_r_free = min(warp_row_free_cta_max_rows(target), max_r_smem)
-        # Sub-tile active context uses non-flash decode rows with 0 probes.
-        if valid_k < FLASH_MIN_TILE_N:
+        # Include nonflash candidate for short/medium context; when cap >= FLASH_MIN_TILE_N
+        # also let FlashDecode (especially swap_qk) compete even if trace-time valid_k < 64,
+        # because decode context grows across subsequent tokens.
+        if cap < FLASH_MIN_TILE_N:
             fc = FlashDecodeChoice(use_flash=False)
             free = max(0, workers - items)
             free_fits = free > 0 and free * 8 * max_r_free >= c_cols
@@ -702,10 +794,37 @@ def _representative_candidates(
                 co_consumer_bytes=cons_bytes, co_consumer_free_fits=free_fits,
             )
             return (("nonflash:" + wc.counted_mode, (fc, wc), t),)
+        # At short B=1 decode contexts (valid_k <= 256, D in {64, 128}), CUDA-core
+        # decode attention runs the pre-turnstile K/V-overlapped fast path on
+        # batch*qh CTAs while free CTAs preload 100% of o_proj weights at 226
+        # registers (avoiding FlashDecode's global 128-reg cap on QKV/MLP).
+        if (
+            os.environ.get("MEGABAKE_ATTN_FAST_SHORT", "1") == "1"
+            and batch == 1
+            and valid_k <= 256
+            and hd in {64, 128}
+        ):
+            free_short = max(0, workers - batch * qh)
+            if free_short > 0 and free_short * 8 * max_r_free >= c_cols:
+                nf = FlashDecodeChoice(use_flash=False)
+                wc_nf = WarpRowChoice(counted_mode="free_cta")
+                t_nf = flash_decode_interval_seconds(
+                    nf, batch, qh, kvh, hd, valid_k, tree,
+                    co_consumer_bytes=cons_bytes, co_consumer_free_fits=True,
+                )
+                return (("nonflash:free_cta", (nf, wc_nf), t_nf),)
         cands: list[tuple[str, tuple[FlashDecodeChoice, WarpRowChoice], float]] = []
+        if valid_k <= 2048:
+            nf = FlashDecodeChoice(use_flash=False)
+            wc_nf = WarpRowChoice(counted_mode="shared")
+            t_nf = flash_decode_interval_seconds(
+                nf, batch, qh, kvh, hd, valid_k, tree,
+                co_consumer_bytes=cons_bytes, co_consumer_free_fits=False,
+            )
+            cands.append(("nonflash:shared", (nf, wc_nf), t_nf))
         if cap >= FLASH_MIN_TILE_N:
             f_choices = enumerate_flash_decode_choices(
-                batch, kvh, hd, cap, lent, workers, valid_keys=valid_k, allow_non_flash=False
+                batch, kvh, hd, cap, lent, workers, valid_keys=valid_k, allow_non_flash=False, query_heads=qh
             )
             for fc in f_choices:
                 if fc.split_mode == 0:
@@ -716,42 +835,49 @@ def _representative_candidates(
                     continue
                 free = max(0, workers - active_a)
                 free_fits = free > 0 and free * 8 * max_r_free >= c_cols
+                sq_tag = ":sq1" if getattr(fc, "swap_qk", False) else ""
                 if free_fits:
                     wc = WarpRowChoice(counted_mode="free_cta")
                     t = flash_decode_interval_seconds(
                         fc, batch, qh, kvh, hd, valid_k, tree,
                         co_consumer_bytes=cons_bytes, co_consumer_free_fits=True,
                     )
-                    cands.append((f"flash:m{fc.split_mode}:tn{fc.tile_n}:s{fc.q_lo}:free", (fc, wc), t))
+                    cands.append((f"flash:m{fc.split_mode}:tn{fc.tile_n}:st{fc.num_stages}:s{fc.q_lo}{sq_tag}:free", (fc, wc), t))
                 else:
                     wc = WarpRowChoice(counted_mode="shared")
                     t = flash_decode_interval_seconds(
                         fc, batch, qh, kvh, hd, valid_k, tree,
                         co_consumer_bytes=cons_bytes, co_consumer_free_fits=False,
                     )
-                    cands.append((f"flash:m{fc.split_mode}:tn{fc.tile_n}:s{fc.q_lo}:shared", (fc, wc), t))
+                    cands.append((f"flash:m{fc.split_mode}:tn{fc.tile_n}:st{fc.num_stages}:s{fc.q_lo}{sq_tag}:shared", (fc, wc), t))
         cands.sort(key=lambda x: x[2])
-        # Default shared candidate at index 0, followed by top 2 free_cta options.
-        free_cands = [x for x in cands if "free" in x[0]]
-        shared_cands = [x for x in cands if "shared" in x[0]]
-        picked = []
-        if shared_cands:
-            picked.append(shared_cands[0])
-        seen_s: set[int] = set()
-        for fc_item in free_cands:
-            q_lo = fc_item[1][0].q_lo
-            if q_lo not in seen_s:
-                seen_s.add(q_lo)
-                picked.append(fc_item)
-            if len(picked) >= min(max_probes, 3):
+        # Probe diverse regimes: swap_qk (free_cta), nonflash (CUDA-core decode),
+        # Split-KV flash (free_cta), and best shared/remaining candidates.
+        limit = min(max_probes, 4)
+        picked: list[tuple[str, tuple[FlashDecodeChoice, WarpRowChoice], float]] = []
+        picked_names: set[str] = set()
+
+        def _take(pool: list[tuple[str, tuple[FlashDecodeChoice, WarpRowChoice], float]]) -> None:
+            if len(picked) >= limit:
+                return
+            for item in pool:
+                if item[0] not in picked_names:
+                    picked.append(item)
+                    picked_names.add(item[0])
+                    return
+
+        _take([x for x in cands if getattr(x[1][0], "swap_qk", False) and x[1][0].tile_n == 64 and "free" in x[0]])
+        _take([x for x in cands if getattr(x[1][0], "swap_qk", False) and x[1][0].tile_n == 128 and "free" in x[0]])
+        _take([x for x in cands if not x[1][0].use_flash])
+        _take([x for x in cands if x[1][0].use_flash and x[1][0].split_mode == 1 and "free" in x[0]])
+        _take([x for x in cands if "shared" in x[0] and x[1][0].use_flash])
+        for item in cands:
+            if len(picked) >= limit:
                 break
-        if len(picked) < min(max_probes, 3):
-            for fc_item in free_cands:
-                if fc_item[0] not in {p[0] for p in picked}:
-                    picked.append(fc_item)
-                if len(picked) >= min(max_probes, 3):
-                    break
-        return tuple(picked[: min(max_probes, 3)])
+            if item[0] not in picked_names:
+                picked.append(item)
+                picked_names.add(item[0])
+        return tuple(picked[:limit])
 
     if spec.kind == "wr_counted_pair":
         p_cols = spec.param("prod_cols")
@@ -860,6 +986,31 @@ def _measure_probe(
             policy = SelectionPolicy(mode="decode", table_launch=True, target_options=opts, device=tree)
             divisor = r_stack
 
+        elif spec.kind == "quack_wide":
+            m_tok = int(spec.param("m_tokens"))
+            k = int(spec.param("k"))
+            n = int(spec.param("n"))
+            layer_bytes = n * k * 2
+            r_stack = _stack_count(layer_bytes, l2_bytes)
+            x = torch.randn(m_tok, k, device="cuda", dtype=torch.bfloat16)
+            ws = [
+                torch.randn(n, k, device="cuda", dtype=torch.bfloat16) * 0.02
+                for _ in range(r_stack)
+            ]
+            example_args = (x, *ws)
+
+            def probe_fn(x_in, *weights):
+                outs = [torch.nn.functional.linear(x_in, w) for w in weights]
+                return outs[0] if len(outs) == 1 else tuple(outs)
+
+            opts = HopperLaunchOptions(
+                swap_ab=True,
+                swap_ab_rows=int(spec.param("tile_n")),
+                quack_choices=((spec.key, choice_obj),),
+            )
+            policy = SelectionPolicy(mode="decode", table_launch=True, target_options=opts, device=tree)
+            divisor = r_stack
+
         elif spec.kind == "quack_sibling":
             m_tok = int(spec.param("m_tokens"))
             cols_tuple = tuple(int(c) for c in spec.param("cols"))
@@ -953,6 +1104,31 @@ def _measure_probe(
             policy = SelectionPolicy(mode="decode", table_launch=True, target_options=opts, device=tree)
             divisor = r_stack
 
+        elif spec.kind == "quack_wide":
+            m_tok = int(spec.param("m_tokens"))
+            k = int(spec.param("k"))
+            n = int(spec.param("n"))
+            layer_bytes = n * k * 2
+            r_stack = _stack_count(layer_bytes, l2_bytes)
+            x = torch.randn(m_tok, k, device="cuda", dtype=torch.bfloat16)
+            ws = [
+                torch.randn(n, k, device="cuda", dtype=torch.bfloat16) * 0.02
+                for _ in range(r_stack)
+            ]
+            example_args = (x, *ws)
+
+            def probe_fn(x_in, *weights):
+                outs = [torch.nn.functional.linear(x_in, w) for w in weights]
+                return outs[0] if len(outs) == 1 else tuple(outs)
+
+            opts = HopperLaunchOptions(
+                swap_ab=True,
+                swap_ab_rows=int(spec.param("tile_n")),
+                quack_choices=((spec.key, choice_obj),),
+            )
+            policy = SelectionPolicy(mode="decode", table_launch=True, target_options=opts, device=tree)
+            divisor = r_stack
+
         elif spec.kind == "flash_attn":
             batch = int(spec.param("batch"))
             qh = int(spec.param("query_heads"))
@@ -964,7 +1140,9 @@ def _measure_probe(
             r_stack = max(1, min(4, _stack_count(kv_layer_bytes, l2_bytes)))
             groups = qh // kvh
             m_tok = 32 if batch >= 17 else 16
-            init_pos = min(valid_k - 1, cap - 2)
+            # Decode at ``context`` cached tokens appends 1 new token at
+            # ``write_pos = context`` (``valid_keys = context + 1`` active keys).
+            init_pos = min(valid_k, cap - 2) if valid_k < cap - 1 else min(valid_k - 1, cap - 2)
             dw = torch.randn(64, qh * hd, device="cuda", dtype=torch.bfloat16) * 0.02
             pos = torch.tensor([init_pos], device="cuda", dtype=torch.int64)
             q = torch.randn(batch, qh, 1, hd, device="cuda", dtype=torch.bfloat16)
@@ -1209,12 +1387,20 @@ def _probe_matches_choice(spec: IntervalClassSpec, choice_obj: Any, compiled: An
     except OSError:
         return True
     if spec.kind == "quack_single":
+        if choice_obj.tile_n and f"QuackGemmSm90(\n    {int(choice_obj.tile_n)}," not in src:
+            return False
         if choice_obj.mode == "stream_k":
             return "stream_k=True" in src and "add_to_output=True" in src
         if choice_obj.mode == "split_k":
             return f"split_k={int(choice_obj.splits)}," in src
         if choice_obj.mode == "unsplit":
             return "stream_k=True" not in src and "add_to_output=True" in src
+    elif spec.kind == "quack_wide":
+        if choice_obj.tile_m == 128 and "tile_m=128," not in src:
+            return False
+        if choice_obj.tile_m == 64 and "tile_m=128," in src:
+            return False
+        return True
     elif spec.kind == "quack_paired":
         if choice_obj.mode == "hybrid_tail":
             return "hybrid_tail=" in src
@@ -1234,6 +1420,26 @@ def _probe_matches_choice(spec: IntervalClassSpec, choice_obj: Any, compiled: An
             if choice_obj.tile_n and f"'tile_n': {int(choice_obj.tile_n)}" not in src and f"tile_n={int(choice_obj.tile_n)}" not in src:
                 return False
             if choice_obj.num_stages and f"'num_stages': {int(choice_obj.num_stages)}" not in src and f"num_stages={int(choice_obj.num_stages)}" not in src:
+                return False
+            if getattr(choice_obj, "swap_qk", False) and "swap_qk=True" not in src:
+                return False
+            if not getattr(choice_obj, "swap_qk", False) and "swap_qk=True" in src:
+                return False
+    elif spec.kind == "wr_attn_pair":
+        fc, _ = choice_obj
+        if fc.use_flash:
+            if "FlashDecodeSm90(" not in src:
+                return False
+            if fc.split_mode > 0 and "phase_split(" not in src:
+                return False
+            if fc.split_mode == 0 and "phase_split(" in src:
+                return False
+            if getattr(fc, "swap_qk", False) and "swap_qk=True" not in src:
+                return False
+            if not getattr(fc, "swap_qk", False) and "swap_qk=True" in src:
+                return False
+        else:
+            if "FlashDecodeSm90(" in src:
                 return False
     return True
 
@@ -1258,7 +1464,7 @@ def _join_to_options(
         pick = chosen.get(spec.signature)
         if pick is None:
             continue
-        if spec.kind in {"quack_single", "quack_paired"}:
+        if spec.kind in {"quack_single", "quack_paired", "quack_wide"}:
             quack_map[spec.key] = pick
         elif spec.kind == "quack_sibling":
             quack_map[spec.key] = pick
@@ -1296,7 +1502,7 @@ def autotune_hopper_options(
     policy: SelectionPolicy,
     example_inputs: Any = (),
     *,
-    max_probes: int = 3,
+    max_probes: int = 4,
     probe_runner: Any = None,
 ) -> tuple[HopperLaunchOptions, ...]:
     """Return 1..2 Pareto-ranked ``HopperLaunchOptions`` for ``graph``.
@@ -1347,6 +1553,7 @@ def autotune_hopper_options(
             cached = class_entries.get(label)
             if cached is None and len(reps) > 1 and spec.kind in {
                 "quack_single",
+                "quack_wide",
                 "quack_paired",
                 "quack_sibling",
                 "flash_attn",

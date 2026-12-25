@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import heapq
+import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
@@ -425,6 +426,9 @@ def _counted_source(
     )
     shape = tuple(producer.program.store.shape)
     if producer.program.family == "contraction":
+        default_cc = "0" if os.environ.get("MEGABAKE_WR_TURNSTILE", "1") == "1" else "1"
+        if sync.wait_mechanism == "self" and os.environ.get("MEGABAKE_COUNTED_CONTRACTION", default_cc) != "1":
+            return None
         # Column tiles: the producer's token tile holds every row, so one
         # counter per block of output columns means the whole block.
         if shape != (rows, reduction) or rows > producer.body.tiles.cta_shape[0]:

@@ -68,7 +68,11 @@ from .gemm import table_descriptor
 PHASE_BARRIER = 8
 BODY_THREADS = 256
 # mbarrier slots at the head of the shared storage: full + empty per stage.
+# 112 Int64 mbarriers (896 B) + 32 Int32 flags (128 B) = 1024 B exact header
+# before the 1024-aligned ``data`` arena (zero extra shared memory).
 MAX_STAGES = 48
+MAX_MBARRIERS = 112
+MAX_FLAGS = 32
 
 # Shared memory a quack GEMM phase takes when codegen does not size it.
 QUACK_TABLE_SHARED_BYTES = int(os.environ.get("MEGABAKE_QUACK_SHARED_BYTES", 160 * 1024))
@@ -98,8 +102,8 @@ def quack_shared_storage(capacity: int):
 
     @cute.struct
     class QuackSharedStorage:
-        mbar: cute.struct.MemRange[Int64, 2 * MAX_STAGES]
-        flag: cute.struct.MemRange[Int32, 16]
+        mbar: cute.struct.MemRange[Int64, MAX_MBARRIERS]
+        flag: cute.struct.MemRange[Int32, MAX_FLAGS]
         data: cute.struct.Align[cute.struct.MemRange[cutlass.Int8, capacity], 1024]
 
     return QuackSharedStorage
@@ -218,19 +222,18 @@ class _TileCounter:
 
 @cute.jit
 def _wait_norm_epoch_warp(norm_counters: cute.Tensor, slot: Int32, target_epoch: Int32):
-    """Producer-warp wait for the immediately preceding RMSNorm turnstile."""
+    """Producer-warp wait for the immediately preceding RMSNorm turnstile.
+
+    Uses non-destructive ``ld.acquire.gpu`` polling instead of ``atomic_cas``
+    so 48-132 waiting CTAs share the cache line cleanly without generating an
+    L2 RMW atomic storm against the RMSNorm arrival counter.
+    """
     tidx, _, _ = cute.arch.thread_idx()
     if (tidx % Int32(32)) == Int32(0):
-        done = False
-        while not done:
-            seen = cute.arch.atomic_cas(
-                norm_counters.iterator + slot,
-                cmp=target_epoch,
-                val=target_epoch,
-                sem="acquire",
-                scope="gpu",
-            )
-            done = seen == target_epoch
+        ptr = norm_counters.iterator + slot
+        seen = cute.arch.load(ptr, Int32, sem="acquire", scope="gpu")
+        while seen < target_epoch:
+            seen = cute.arch.load(ptr, Int32, sem="acquire", scope="gpu")
     cute.arch.sync_warp()
 
 
@@ -255,6 +258,7 @@ class QuackGemmSm90(GemmDefaultSm90):
         self,
         tile_n: int = 32,
         *,
+        tile_m: int = 64,
         paired: bool = False,
         bias_features: int = 0,
         epilogues=(),
@@ -268,13 +272,16 @@ class QuackGemmSm90(GemmDefaultSm90):
         stream_k_slices: int = 0,
         hybrid_tail: tuple[int, int, int, int] | None = None,
         segment_tiles: tuple[int, ...] | None = None,
+        mbar_offset: int = -1,
+        flag_offset: int = -1,
     ):
         assert not (paired and split_k > 1), "paired quack GEMMs are unsplit"
-        tile_m = 128 if paired else 64
+        cta_tile_m = 128 if paired else int(tile_m)
+        assert cta_tile_m in (64, 128), f"unsupported QuackGemmSm90 tile_m={cta_tile_m}"
         super().__init__(
             Float32,
             BFloat16,
-            (tile_m, tile_n, 64),
+            (cta_tile_m, tile_n, 64),
             (1, 1, 1),
             pingpong=False,
             is_persistent=True,
@@ -282,10 +289,11 @@ class QuackGemmSm90(GemmDefaultSm90):
             split_k=split_k,
             split_k_mode=split_k_mode,
         )
-        if paired:
+        if cta_tile_m > 64:
             # One warpgroup computes both 64-row halves: the WGMMA atom
-            # repeats along M, so a thread holds row r of the gate and of the
-            # up product (the MegaBake paired-epilogue contract).
+            # repeats along M, so for paired GEMMs a thread holds row r of the
+            # gate and of the up product, and for unpaired wide GEMMs (e.g.
+            # LM_head) one CTA covers 128 output rows per tile in 256 threads.
             self.atom_layout_mnk = (1, 1, 1)
             self.mma_warp_groups = 1
             self.threads_per_cta = 2 * self.num_threads_per_warp_group
@@ -313,9 +321,12 @@ class QuackGemmSm90(GemmDefaultSm90):
         self.stream_k_slices = int(stream_k_slices)
         self.hybrid_tail = tuple(hybrid_tail) if hybrid_tail is not None else None
         self.segment_tiles = tuple(segment_tiles) if segment_tiles is not None else None
+        self.mbar_offset = int(mbar_offset)
+        self.flag_offset = int(flag_offset)
         self.shared_storage = quack_shared_storage(capacity)
-        # Rows of one output (D) tile: a paired tile's halves make one.
-        self.out_tile_m = 64
+        # Rows of one output (D) tile: a paired tile's halves make 64 outputs;
+        # an unpaired tile outputs all ``cta_tile_m`` rows.
+        self.out_tile_m = 64 if paired else cta_tile_m
 
     # ---------------------------------------------------------------- setup
     def _compute_stages(self, *args, **kwargs):
@@ -410,7 +421,7 @@ class QuackGemmSm90(GemmDefaultSm90):
         a_smem_layout = cute.slice_(self.a_tma_smem_layout_staged, (None, None, 0))
         b_smem_layout = cute.slice_(self.b_smem_layout_staged, (None, None, 0))
         tma_atom_a, tma_tensor_a = self._make_tma_atoms_and_tensors(
-            a, a_smem_layout, (64, self.cta_tile_shape_mnk[2]), 1
+            a, a_smem_layout, (self.out_tile_m, self.cta_tile_shape_mnk[2]), 1
         )
         tma_atom_b, tma_tensor_b = self._make_tma_atoms_and_tensors(
             b, b_smem_layout, (self.cta_tile_shape_mnk[1], self.cta_tile_shape_mnk[2]), 1
@@ -487,19 +498,24 @@ class QuackGemmSm90(GemmDefaultSm90):
             sync_full, sync_empty, self.ab_stage, None, None, is_sig
         )
 
+    def _persistent_pool_offsets(self) -> tuple[int, int]:
+        mbar_off = self.mbar_offset if self.mbar_offset >= 0 else (MAX_STAGES if self.paired else 0)
+        flag_base = self.flag_offset if self.flag_offset >= 0 else (4 if self.paired else 0)
+        return mbar_off, flag_base
+
     @cute.jit
     def init_persistent_mbar(self, storage):
-        """Initialise this variant's persistent AB mbarrier pool (Pool 0 for
-        unpaired, Pool 1 for paired) and its saved producer/consumer pipeline
-        state once in the megakernel prologue."""
+        """Initialise this variant's persistent AB mbarrier pool and its saved
+        producer/consumer pipeline state once in the megakernel prologue."""
         self._configure()
-        if const_expr(self.ab_stage <= MAX_STAGES // 2):
-            mbar_off = MAX_STAGES if const_expr(self.paired) else 0
-            flag_base = 4 if const_expr(self.paired) else 0
+        mbar_off, flag_base = self._persistent_pool_offsets()
+        if const_expr(
+            mbar_off + 2 * self.ab_stage <= MAX_MBARRIERS and flag_base + 4 <= MAX_FLAGS
+        ):
             self.make_ab_pipeline_on(self.tiled_mma, storage.mbar.data_ptr() + mbar_off)
             tidx, _, _ = cute.arch.thread_idx()
             if tidx == Int32(0):
-                flag_t = storage.flag.get_tensor(cute.make_layout(16))
+                flag_t = storage.flag.get_tensor(cute.make_layout(MAX_FLAGS))
                 flag_t[flag_base + 0] = Int32(0)
                 flag_t[flag_base + 1] = Int32(1)
                 flag_t[flag_base + 2] = Int32(0)
@@ -787,29 +803,47 @@ class QuackGemmSm90(GemmDefaultSm90):
         waiting on the norm turnstile, then acquire desc_b + fence_proxy and
         issue matching B copies onto the exact same stage mbarriers. Returns
         ``(updated_producer_state, preloaded_count)``."""
-        preload = cutlass.min(Int32(max(1, self.ab_stage - 1)), k_tile_cnt)
-        b_state = ab_producer_state.clone()
-        for pk in cutlass.range(0, preload, unroll=1):
-            ab_pipeline.producer_acquire(ab_producer_state)
-            tma_bar_ptr = ab_pipeline.producer_get_barrier(ab_producer_state)
-            smem_idx = ab_producer_state.index
-            copy_A(k_tile_start + pk, smem_idx, tma_bar_ptr=tma_bar_ptr)
-            if const_expr(copy_A2 is not None):
-                copy_A2(k_tile_start + pk, smem_idx, tma_bar_ptr=tma_bar_ptr)
-            ab_pipeline.producer_commit(ab_producer_state)
-            ab_producer_state.advance()
-        _wait_norm_epoch_warp(norm_wait[0], norm_wait[1], norm_wait[2])
-        if const_expr(tma_rebuilt is None):
-            cpasync.fence_tma_desc_acquire(desc_b)
-        else:
-            if tma_rebuilt != Int32(0):
+        # Fast-skip split A-preload when the norm epoch is already published
+        # (e.g. CTAs that just ran RMSNorm themselves): start fused A+B immediately.
+        preloaded = Int32(0)
+        if (
+            cute.arch.load(
+                norm_wait[0].iterator + norm_wait[1], Int32, sem="acquire", scope="gpu"
+            )
+            >= norm_wait[2]
+        ):
+            if const_expr(tma_rebuilt is None):
                 cpasync.fence_tma_desc_acquire(desc_b)
-        cute.arch.fence_proxy("async.global")
-        for pk in cutlass.range(0, preload, unroll=1):
-            tma_bar_ptr = ab_pipeline.producer_get_barrier(b_state)
-            copy_B(k_tile_start + pk, b_state.index, tma_bar_ptr=tma_bar_ptr)
-            b_state.advance()
-        return ab_producer_state, preload
+            else:
+                if tma_rebuilt != Int32(0):
+                    cpasync.fence_tma_desc_acquire(desc_b)
+            cute.arch.fence_proxy("async.global")
+        else:
+            preload_cap = int(os.environ.get("MEGABAKE_NORM_PRELOAD_STAGES", "16"))
+            preload = cutlass.min(Int32(max(1, min(self.ab_stage, preload_cap))), k_tile_cnt)
+            b_state = ab_producer_state.clone()
+            for pk in cutlass.range(0, preload, unroll=1):
+                ab_pipeline.producer_acquire(ab_producer_state)
+                tma_bar_ptr = ab_pipeline.producer_get_barrier(ab_producer_state)
+                smem_idx = ab_producer_state.index
+                copy_A(k_tile_start + pk, smem_idx, tma_bar_ptr=tma_bar_ptr)
+                if const_expr(copy_A2 is not None):
+                    copy_A2(k_tile_start + pk, smem_idx, tma_bar_ptr=tma_bar_ptr)
+                ab_pipeline.producer_commit(ab_producer_state)
+                ab_producer_state.advance()
+            _wait_norm_epoch_warp(norm_wait[0], norm_wait[1], norm_wait[2])
+            if const_expr(tma_rebuilt is None):
+                cpasync.fence_tma_desc_acquire(desc_b)
+            else:
+                if tma_rebuilt != Int32(0):
+                    cpasync.fence_tma_desc_acquire(desc_b)
+            cute.arch.fence_proxy("async.global")
+            for pk in cutlass.range(0, preload, unroll=1):
+                tma_bar_ptr = ab_pipeline.producer_get_barrier(b_state)
+                copy_B(k_tile_start + pk, b_state.index, tma_bar_ptr=tma_bar_ptr)
+                b_state.advance()
+            preloaded = preload
+        return ab_producer_state, preloaded
 
     @cute.jit
     def run_table(
@@ -877,12 +911,14 @@ class QuackGemmSm90(GemmDefaultSm90):
             cute.recast_ptr(data + self.b_offset, self.b_smem_layout_staged.inner, dtype=BFloat16),
             self.b_smem_layout_staged.outer,
         )
+        mbar_off, flag_base = self._persistent_pool_offsets()
         use_persist = const_expr(
-            bool(persistent_mbar) and not has_c and self.ab_stage <= MAX_STAGES // 2
+            bool(persistent_mbar)
+            and not has_c
+            and (mbar_off + 2 * self.ab_stage <= MAX_MBARRIERS)
+            and (flag_base + 4 <= MAX_FLAGS)
         )
-        mbar_off = MAX_STAGES if const_expr(self.paired) else 0
-        flag_base = 4 if const_expr(self.paired) else 0
-        flag_t = storage.flag.get_tensor(cute.make_layout(16))
+        flag_t = storage.flag.get_tensor(cute.make_layout(MAX_FLAGS))
         sC, epi_pipeline = None, None
         if const_expr(use_persist):
             ab_pipeline = self.attach_ab_pipeline_on(
@@ -899,7 +935,7 @@ class QuackGemmSm90(GemmDefaultSm90):
             cute.arch.mbarrier_init_fence()
             cute.arch.barrier(barrier_id=PHASE_BARRIER, number_of_threads=BODY_THREADS)
 
-        tiles_m = cute.ceil_div(cute.size(mA_mkl, mode=[0]), 64)
+        tiles_m = cute.ceil_div(cute.size(mA_mkl, mode=[0]), self.out_tile_m)
         tiles_n = cute.ceil_div(cute.size(mB_nkl, mode=[0]), self.cta_tile_shape_mnk[1])
         TileSchedulerCls = partial(
             MegakernelTileScheduler.create,
@@ -1160,9 +1196,9 @@ class QuackGemmSm90(GemmDefaultSm90):
                     work_tile = tile_scheduler.initial_work_tile_info()
                     while work_tile.is_valid_tile:
                         tile_coord_mnkl = work_tile.tile_idx
-                        # (64, bK, RestK) weight rows of this tile
+                        # (out_tile_m, bK, RestK) weight rows of this tile
                         gA_mk = cute.local_tile(
-                            mA_mkl[None, None, 0], (64, self.cta_tile_shape_mnk[2]), (tile_coord_mnkl[0], None)
+                            mA_mkl[None, None, 0], (self.out_tile_m, self.cta_tile_shape_mnk[2]), (tile_coord_mnkl[0], None)
                         )
                         copy_A = copy_utils.tma_get_block_copy_fn(
                             tma_atom_a, src_tensor=gA_mk, dst_tensor=sA_tma, tma_desc_ptr=desc_a
@@ -1393,16 +1429,11 @@ class QuackGemmSm90(GemmDefaultSm90):
                             if tidx == Int32(0):
                                 sem_ptr = sem_counters.iterator + sem_base + p_fin
                                 while (
-                                    cute.arch.atomic_cas(
-                                        sem_ptr,
-                                        cmp=prior,
-                                        val=Int32(0),
-                                        sem="acquire",
-                                        scope="gpu",
-                                    )
+                                    cute.arch.load(sem_ptr, Int32, sem="acquire", scope="gpu")
                                     != prior
                                 ):
                                     pass
+                                cute.arch.store(sem_ptr, Int32(0), sem="relaxed", scope="gpu")
                             self.epilogue_barrier.arrive_and_wait()
                             for i in cutlass.range_constexpr(acc_len):
                                 s_val = Float32(0.0)
@@ -1529,16 +1560,11 @@ class QuackGemmSm90(GemmDefaultSm90):
                         if tidx == Int32(0):
                             sem_ptr = sem_counters.iterator + sem_base + tail_idx
                             while (
-                                cute.arch.atomic_cas(
-                                    sem_ptr,
-                                    cmp=Int32(tail_splits - 1),
-                                    val=Int32(0),
-                                    sem="acquire",
-                                    scope="gpu",
-                                )
+                                cute.arch.load(sem_ptr, Int32, sem="acquire", scope="gpu")
                                 != Int32(tail_splits - 1)
                             ):
                                 pass
+                            cute.arch.store(sem_ptr, Int32(0), sem="relaxed", scope="gpu")
                         self.epilogue_barrier.arrive_and_wait()
                         for sp in cutlass.range(0, tail_splits - 1, unroll=1):
                             for i in cutlass.range_constexpr(acc_len):
@@ -1711,10 +1737,15 @@ class QuackGemmSm90(GemmDefaultSm90):
             cute.recast_ptr(data + self.b_offset, self.b_smem_layout_staged.inner, dtype=BFloat16),
             self.b_smem_layout_staged.outer,
         )
-        use_persist = const_expr(bool(persistent_mbar) and self.ab_stage <= MAX_STAGES // 2)
-        flag_t = storage.flag.get_tensor(cute.make_layout(16))
+        mbar_off, flag_base = self._persistent_pool_offsets()
+        use_persist = const_expr(
+            bool(persistent_mbar)
+            and (mbar_off + 2 * self.ab_stage <= MAX_MBARRIERS)
+            and (flag_base + 4 <= MAX_FLAGS)
+        )
+        flag_t = storage.flag.get_tensor(cute.make_layout(MAX_FLAGS))
         if const_expr(use_persist):
-            ab_pipeline = self.attach_ab_pipeline_on(tiled_mma, storage.mbar.data_ptr(), tidx)
+            ab_pipeline = self.attach_ab_pipeline_on(tiled_mma, storage.mbar.data_ptr() + mbar_off, tidx)
         else:
             ab_pipeline = self.make_ab_pipeline_on(tiled_mma, storage.mbar.data_ptr())
             cute.arch.mbarrier_init_fence()
@@ -1752,7 +1783,7 @@ class QuackGemmSm90(GemmDefaultSm90):
                     cute.arch.fence_proxy("async.global")
                 if const_expr(use_persist):
                     ab_producer_state = PipelineStateWAdvance(
-                        self.ab_stage, Int32(0), flag_t[0], flag_t[1]
+                        self.ab_stage, Int32(0), flag_t[flag_base + 0], flag_t[flag_base + 1]
                     )
                 else:
                     ab_producer_state = make_pipeline_state(
@@ -1808,8 +1839,8 @@ class QuackGemmSm90(GemmDefaultSm90):
                     idx += workers
                 if const_expr(use_persist):
                     if (tidx % Int32(32)) == Int32(0):
-                        flag_t[0] = ab_producer_state.index
-                        flag_t[1] = ab_producer_state.phase
+                        flag_t[flag_base + 0] = ab_producer_state.index
+                        flag_t[flag_base + 1] = ab_producer_state.phase
                 ab_pipeline.producer_tail(ab_producer_state)
 
         if warp_idx < self.ab_load_warp_id:
@@ -1833,7 +1864,7 @@ class QuackGemmSm90(GemmDefaultSm90):
                             )
             if const_expr(use_persist):
                 ab_read_state = PipelineStateWAdvance(
-                    self.ab_stage, Int32(0), flag_t[2], flag_t[3]
+                    self.ab_stage, Int32(0), flag_t[flag_base + 2], flag_t[flag_base + 3]
                 )
             else:
                 ab_read_state = make_pipeline_state(
@@ -1900,8 +1931,8 @@ class QuackGemmSm90(GemmDefaultSm90):
                 idx += workers
             if const_expr(use_persist):
                 if tidx == Int32(0):
-                    flag_t[2] = ab_read_state.index
-                    flag_t[3] = ab_read_state.phase
+                    flag_t[flag_base + 2] = ab_read_state.index
+                    flag_t[flag_base + 3] = ab_read_state.phase
             if is_tma_warp:
                 epi_store_pipeline.producer_tail()
                 cute.arch.cp_async_bulk_wait_group(0, read=False)

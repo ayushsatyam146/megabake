@@ -855,6 +855,8 @@ class QuackShapeChoice:
     mode: str = "unsplit"
     splits: int = 1
     strided_ctas: bool = True
+    tile_m: int = 64
+    tile_n: int = 0
 
 
 @dataclass(frozen=True)
@@ -873,6 +875,7 @@ class FlashDecodeChoice:
     q_hi: int = 1
     c_lo: int = 0
     c_hi: int = 0
+    swap_qk: bool = False
 
 
 @dataclass(frozen=True)
@@ -998,6 +1001,7 @@ def legal_quack_choices(
     residual_add: bool = False,
     is_sibling_group: bool = False,
     tiles_n: int = 1,
+    token_rows: int = 0,
 ) -> tuple[QuackShapeChoice, ...]:
     """Enumerate all mathematically and structurally legal Quack realizations
     for one contraction shape class—zero hardcoded bandwidth or wave cutoffs."""
@@ -1028,6 +1032,25 @@ def legal_quack_choices(
     choices = [QuackShapeChoice("unsplit", 1, strided_ctas=can_stride)]
     if can_stride:
         choices.append(QuackShapeChoice("unsplit", 1, strided_ctas=False))
+    # Wide plain GEMMs (e.g. LM_head) can double M tile to 128 on 1 MMA WG to
+    # halve B activation TMA reloads and epilogue count.
+    if not residual_add and out_tiles > workers and tiles_n == 1 and (out_tiles % 2) == 0:
+        choices.append(QuackShapeChoice("unsplit", 1, strided_ctas=False, tile_m=128))
+    # Narrow GEMMs with token_rows > 16 can halve tile_n to 16 to double active CTAs.
+    if token_rows > 16 and 0 < out_tiles < workers:
+        out_16 = out_tiles * -(-token_rows // 16) // max(1, tiles_n)
+        can_stride_16 = out_16 * 2 < workers
+        choices.append(QuackShapeChoice("unsplit", 1, strided_ctas=can_stride_16, tile_n=16))
+        if can_stride_16:
+            choices.append(QuackShapeChoice("unsplit", 1, strided_ctas=False, tile_n=16))
+        if (
+            residual_add
+            and 0 < out_16 < workers
+            and k_tiles >= 2
+            and -(-(out_16 * k_tiles) // workers) < k_tiles
+        ):
+            slices_16 = -(-workers // out_16) + 1
+            choices.append(QuackShapeChoice("stream_k", slices_16, strided_ctas=False, tile_n=16))
     # 2-slice Stream-K invariant: every CTA covers at most 2 tiles and never a whole tile >= k_tiles.
     if (
         residual_add
@@ -1064,23 +1087,30 @@ def quack_interval_seconds(
 
     workers = tree.workers
     ways = 2 if paired else 1
-    tile_bytes = ways * 64 * k_tiles * 64 * 2 + (token_rows * k_tiles * 64 + token_rows * 64) * 2
-    tile_flops = 2.0 * ways * token_rows * 64 * k_tiles * 64
+    eff_tm = choice.tile_m if (not paired and choice.tile_m in (64, 128)) else 64
+    eff_tn = choice.tile_n if (choice.tile_n in (16, 32, 64)) else token_rows
+    eff_tiles = out_tiles
+    if eff_tm != 64:
+        eff_tiles = max(1, eff_tiles * 64 // eff_tm)
+    if eff_tn != token_rows and eff_tn > 0:
+        eff_tiles = max(1, eff_tiles * -(-token_rows // eff_tn))
+    tile_bytes = ways * eff_tm * k_tiles * 64 * 2 + (eff_tn * k_tiles * 64 + eff_tn * eff_tm) * 2
+    tile_flops = 2.0 * ways * eff_tn * eff_tm * k_tiles * 64
     rates = tree.body("gemm")
     start_s = rates.get("start_s", 0.0)
     tile_s = rates.get("tile_s", 0.0)
     if choice.mode == "stream_k":
-        total_bytes = out_tiles * tile_bytes
-        total_flops = out_tiles * tile_flops
+        total_bytes = eff_tiles * tile_bytes
+        total_flops = eff_tiles * tile_flops
         bw = tree.read_bandwidth(workers)
         peak = tree.flops_per_s("bfloat16") * workers
         # Boundary CTAs span 2 tiles and exchange FP32 partials (write + read) + atomic counter.
-        partial_bytes = out_tiles * max(1, choice.splits - 1) * 64 * token_rows * 4.0
+        partial_bytes = eff_tiles * max(1, choice.splits - 1) * eff_tm * eff_tn * 4.0
         fixup = tree.sync.counter_round_trip_s + 2.0 * partial_bytes / max(1.0, tree.read_bandwidth(workers))
         return start_s + 2.0 * tile_s + max(total_bytes / bw, total_flops / peak) + fixup
     if choice.mode == "hybrid_tail" and choice.splits > 1:
-        dp_waves = out_tiles // workers
-        tail_rem = out_tiles % workers
+        dp_waves = eff_tiles // workers
+        tail_rem = eff_tiles % workers
         t_dp = dp_waves * (
             tile_s + max(tile_bytes / tree.read_share(workers), tile_flops / tree.flops_per_s("bfloat16"))
         )
@@ -1099,7 +1129,7 @@ def quack_interval_seconds(
     work = gemm_work(
         "gemm",
         tree,
-        tiles=out_tiles,
+        tiles=eff_tiles,
         tile_bytes=tile_bytes,
         tile_flops=tile_flops,
         splits=splits,

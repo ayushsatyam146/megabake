@@ -266,6 +266,7 @@ class GeneratedAttentionBody:
     # enclosing kernel lends it: its epilogue argument then ends with that
     # memory's pointer, and the module defines ATTENTION_STAGING_SYMBOL.
     staging: bool = False
+    internal_turnstile: bool = False
     # A body backed by a host-prepared CuTe object: (module symbol, spec).
     # Codegen instantiates it and passes its ``prepare(...)`` result as the
     # epilogue argument's last element.
@@ -324,6 +325,7 @@ class AttentionProviderBase:
         *,
         workers: int | None = None,
         publish_heads: bool = False,
+        turnstile_wait: bool = False,
     ) -> GeneratedAttentionBody:
         return emit_attention_body(
             program,
@@ -331,6 +333,7 @@ class AttentionProviderBase:
             workers=workers,
             publish_heads=publish_heads,
             allow_staging=self.staged_rows,
+            turnstile_wait=turnstile_wait,
         )
 
     def widen(self, program: Any, config: BodyConfig, threads: int) -> BodyConfig:
@@ -842,6 +845,7 @@ def emit_attention_body(
     workers: int | None = None,
     publish_heads: bool = False,
     allow_staging: bool = True,
+    turnstile_wait: bool = False,
 ) -> GeneratedAttentionBody:
     """Emit an attention device body.
 
@@ -916,6 +920,7 @@ def emit_attention_body(
             round_scores=bool(score_round),
             round_probabilities=bool(probability_round),
             allow_staging=allow_staging,
+            turnstile_wait=turnstile_wait,
         )
     if attention.prologues:
         raise UnsupportedAttentionBody("query and key prologues need the split-context decode body")
@@ -935,6 +940,7 @@ def emit_attention_body(
             round_scores=bool(score_round),
             round_probabilities=bool(probability_round),
             allow_staging=allow_staging,
+            turnstile_wait=turnstile_wait,
         )
     if publish_heads:
         # A counted consumer would wait forever on counters this body never bumps.
@@ -2312,6 +2318,7 @@ def _split_decode_attention_body(
     round_probabilities: bool = True,
     kv_write: tuple[str, int] | None = None,
     allow_staging: bool = True,
+    turnstile_wait: bool = False,
 ) -> GeneratedAttentionBody:
     """One-token decode with each row's visible keys split into chunks that
     run on different CTAs (flash decoding), keeping the captured rounding
@@ -2473,6 +2480,249 @@ def _split_decode_attention_body(
         if kv_group_units
         else ""
     )
+    # Short-context B=1 pre-turnstile fast path:
+    # - Idle CTAs (block >= query_heads, e.g. 100 free o_proj CTAs) exit
+    #   immediately with ZERO turnstile wait and ZERO sync_threads, so o_proj
+    #   streams 100% of W_o concurrently with QKV and Attention.
+    # - Active Attention CTAs (block < query_heads) issue 128-bit cp.async to
+    #   stream historical K[0..keys-2] and V[0..keys-2] into SMEM staging
+    #   BEFORE waiting on QKV's turnstile, then fuse 128-bit vectorized
+    #   Q/K-RoPE + single-CTA-per-KV-head cache scatter + SMEM-only Q.K,
+    #   softmax, and P.V with a single warp-0 output write + head release.
+    fast_short_code = ""
+    if (
+        os.environ.get("MEGABAKE_ATTN_FAST_SHORT", "1") == "1"
+        and batch == 1
+        and kv_write is not None
+        and staged
+        and units == 1
+        and not kv_group_units
+        and not single_warp_cta
+        and threads == 256
+        and window == 0
+        and head_dim in {64, 128}
+        and (attention is None or (attention.score_mod_expr is None and attention.mask_mod_expr is None))
+        and scratch_bytes >= (512 + 8 * head_dim) * 4
+        and prologues
+        and "attention:q" in prologues
+        and "attention:new_k" in prologues
+        and "attention:new_v" in loads
+    ):
+        from .sm90.flash_attention import _extract_rope_bindings
+
+        q_rope = _extract_rope_bindings(prologues["attention:q"], program, head_dim)
+        k_rope = _extract_rope_bindings(prologues["attention:new_k"], program, head_dim)
+        k_ld = next(load for load in program.loads if load.id == "attention:k")
+        v_ld = next(load for load in program.loads if load.id == "attention:v")
+        nv_ld = next(load for load in program.loads if load.id == "attention:new_v")
+        kv_bhsd_fast = len(k_ld.axes) == 4 and k_ld.axes[2] == "k"
+        if (
+            q_rope is not None
+            and k_rope is not None
+            and kv_bhsd_fast
+            and k_ld.dtype == "torch.bfloat16"
+            and v_ld.dtype == "torch.bfloat16"
+            and nv_ld.dtype == "torch.bfloat16"
+            and k_ld.strides and k_ld.strides[-1] == 1
+            and v_ld.strides and v_ld.strides[-1] == 1
+            and nv_ld.strides and nv_ld.strides[-1] == 1
+        ):
+            qx_i, qc_i, qs_i, qx_st, _ = q_rope
+            kx_i, kc_i, ks_i, kx_st, _ = k_rope
+            k_i = loads["attention:k"]
+            v_i = loads["attention:v"]
+            nv_i = loads["attention:new_v"]
+            k_st = tuple(k_ld.strides)
+            v_st = tuple(v_ld.strides)
+            nv_st = tuple(nv_ld.strides)
+            query_heads_f = kv_heads * group_size
+            fast_max_keys = min(256, 32768 // (head_dim * 2))
+            fast_stage_bytes = 2 * fast_max_keys * head_dim * 2
+            d_vecs = head_dim // 8
+            half_d = head_dim // 2
+            vecs_per_half = half_d // 8
+            rows_per_iter = threads // d_vecs
+            r_per_warp = 32 // d_vecs
+            dims_per_lane_out = head_dim // 32
+            out_4d_f = output_is_4d(program, attention)
+            out_el = _ELEMENTS.get(program.store.dtype, "cutlass.BFloat16")
+            sc_rnd = ".to(cutlass.BFloat16).to(cutlass.Float32)" if round_scores else ""
+            pr_rnd = ".to(cutlass.BFloat16).to(cutlass.Float32)" if round_probabilities else ""
+            align_slots = list(dict.fromkeys([qx_i, qc_i, qs_i, kx_i, kc_i, ks_i, k_i, v_i, nv_i]))
+            align_expr = " | ".join(f"tensor_bindings[{idx}].iterator.toint()" for idx in align_slots)
+            ts_wait_fast = (
+                "            if ts_wait_epoch != cutlass.Int32(0):\n"
+                "                if thread == 0:\n"
+                '                    while cute.arch.load(counters.iterator + ts_slot, cutlass.Int32, sem="acquire", scope="gpu") < ts_wait_epoch:\n'
+                "                        pass\n"
+                "                cute.arch.sync_threads()\n"
+                if turnstile_wait
+                else ""
+            )
+            score_bfly = "".join(
+                f"                _dot = _dot + cute.arch.shuffle_sync_bfly(_dot, offset={o})\n"
+                for o in ([8, 4, 2, 1] if d_vecs == 16 else [4, 2, 1])
+            )
+            v_bfly = "".join(
+                f"                _vt = _vt + cute.arch.shuffle_sync_bfly(_vt, offset={o})\n"
+                for o in ([16] if r_per_warp == 2 else [16, 8])
+            )
+            out_store_stmt = (
+                f"                    tensor_bindings[{output_index}][0, _head, 0, _d_out] = _o_val.to({out_el})\n"
+                if out_4d_f
+                else f"                    tensor_bindings[{output_index}][_head, 0, _d_out] = _o_val.to({out_el})\n"
+            )
+            pub_stmt = (
+                "                if publish_base != cutlass.Int32(0) and lane == 0:\n"
+                '                    cute.arch.red(counters.iterator + publish_base + _head, cutlass.Int32(1), op="add", dtype="s32", sem="release", scope="gpu")\n'
+                if publish_heads
+                else ""
+            )
+            fast_short_code = (
+                f"    _fast_ok = cutlass.const_expr({ATTENTION_STAGING_SYMBOL} >= {fast_stage_bytes})\n"
+                "    _fast_short = False\n"
+                "    if cutlass.const_expr(_fast_ok):\n"
+                f"        _fast_misaligned = cute.arch.make_warp_uniform(({align_expr}) & cutlass.Int64(15))\n"
+                f"        _fast_short = visible <= cutlass.Int32({fast_max_keys}) and write_pos == keys - cutlass.Int32(1) and _fast_misaligned == cutlass.Int64(0)\n"
+                "    if _fast_short:\n"
+                f"        if block < cutlass.Int32({query_heads_f}):\n"
+                "            _head = block\n"
+                f"            _kv_head = block // cutlass.Int32({group_size})\n"
+                f"            _k_hist_base = (tensor_bindings[{k_i}].iterator + cutlass.Int64(_kv_head) * {k_st[1]}).toint()\n"
+                f"            _v_hist_base = (tensor_bindings[{v_i}].iterator + cutlass.Int64(_kv_head) * {v_st[1]}).toint()\n"
+                "            _sk_base = staging_memory.toint()\n"
+                f"            _sv_base = _sk_base + cutlass.Int32({fast_max_keys * head_dim * 2})\n"
+                f"            _d_vec = thread % {d_vecs}\n"
+                f"            _r_slot = thread // {d_vecs}\n"
+                "            _hist_keys = keys - cutlass.Int32(1)\n"
+                f"            for _kr in cutlass.range(_r_slot, _hist_keys, {rows_per_iter}, unroll=1):\n"
+                f"                cp_async_16(_sk_base + _kr * {head_dim * 2} + _d_vec * 16, _k_hist_base + cutlass.Int64(_kr) * {k_st[2] * 2} + cutlass.Int64(_d_vec * 16), cutlass.Boolean(True), cutlass.BFloat16)\n"
+                f"                cp_async_16(_sv_base + _kr * {head_dim * 2} + _d_vec * 16, _v_hist_base + cutlass.Int64(_kr) * {v_st[2] * 2} + cutlass.Int64(_d_vec * 16), cutlass.Boolean(True), cutlass.BFloat16)\n"
+                "            cute.arch.cp_async_commit_group()\n"
+                f"{ts_wait_fast}"
+                f"            if thread < {vecs_per_half}:\n"
+                "                _d_lo = thread * 8\n"
+                f"                _d_hi = _d_lo + {half_d}\n"
+                f"                _qx_off = cutlass.Int64(_head) * {qx_st[1]}\n"
+                f"                _q_lo = cute.make_tensor(cute.make_ptr(cutlass.BFloat16, (tensor_bindings[{qx_i}].iterator + _qx_off + _d_lo).toint(), cute.AddressSpace.gmem, assumed_align=16), cute.make_layout(8)).load()\n"
+                f"                _q_hi = cute.make_tensor(cute.make_ptr(cutlass.BFloat16, (tensor_bindings[{qx_i}].iterator + _qx_off + _d_hi).toint(), cute.AddressSpace.gmem, assumed_align=16), cute.make_layout(8)).load()\n"
+                f"                _qc_lo = cute.make_tensor(cute.make_ptr(cutlass.BFloat16, (tensor_bindings[{qc_i}].iterator + _d_lo).toint(), cute.AddressSpace.gmem, assumed_align=16), cute.make_layout(8)).load()\n"
+                f"                _qc_hi = cute.make_tensor(cute.make_ptr(cutlass.BFloat16, (tensor_bindings[{qc_i}].iterator + _d_hi).toint(), cute.AddressSpace.gmem, assumed_align=16), cute.make_layout(8)).load()\n"
+                f"                _qs_lo = cute.make_tensor(cute.make_ptr(cutlass.BFloat16, (tensor_bindings[{qs_i}].iterator + _d_lo).toint(), cute.AddressSpace.gmem, assumed_align=16), cute.make_layout(8)).load()\n"
+                f"                _qs_hi = cute.make_tensor(cute.make_ptr(cutlass.BFloat16, (tensor_bindings[{qs_i}].iterator + _d_hi).toint(), cute.AddressSpace.gmem, assumed_align=16), cute.make_layout(8)).load()\n"
+                "                for _j in cutlass.range_constexpr(8):\n"
+                "                    _ql = _q_lo[_j].to(cutlass.Float32)\n"
+                "                    _qh = _q_hi[_j].to(cutlass.Float32)\n"
+                "                    scratch[_d_lo + _j] = ((_ql * _qc_lo[_j].to(cutlass.Float32)).to(cutlass.BFloat16).to(cutlass.Float32) + ((-_q_hi[_j]).to(cutlass.Float32) * _qs_lo[_j].to(cutlass.Float32)).to(cutlass.BFloat16).to(cutlass.Float32)).to(cutlass.BFloat16).to(cutlass.Float32)\n"
+                "                    scratch[_d_hi + _j] = ((_qh * _qc_hi[_j].to(cutlass.Float32)).to(cutlass.BFloat16).to(cutlass.Float32) + (_ql * _qs_hi[_j].to(cutlass.Float32)).to(cutlass.BFloat16).to(cutlass.Float32)).to(cutlass.BFloat16).to(cutlass.Float32)\n"
+                f"            elif thread < {2 * vecs_per_half}:\n"
+                f"                _d_lo = (thread - {vecs_per_half}) * 8\n"
+                f"                _d_hi = _d_lo + {half_d}\n"
+                f"                _kx_off = cutlass.Int64(_kv_head) * {kx_st[1]}\n"
+                f"                _k_lo = cute.make_tensor(cute.make_ptr(cutlass.BFloat16, (tensor_bindings[{kx_i}].iterator + _kx_off + _d_lo).toint(), cute.AddressSpace.gmem, assumed_align=16), cute.make_layout(8)).load()\n"
+                f"                _k_hi = cute.make_tensor(cute.make_ptr(cutlass.BFloat16, (tensor_bindings[{kx_i}].iterator + _kx_off + _d_hi).toint(), cute.AddressSpace.gmem, assumed_align=16), cute.make_layout(8)).load()\n"
+                f"                _kc_lo = cute.make_tensor(cute.make_ptr(cutlass.BFloat16, (tensor_bindings[{kc_i}].iterator + _d_lo).toint(), cute.AddressSpace.gmem, assumed_align=16), cute.make_layout(8)).load()\n"
+                f"                _kc_hi = cute.make_tensor(cute.make_ptr(cutlass.BFloat16, (tensor_bindings[{kc_i}].iterator + _d_hi).toint(), cute.AddressSpace.gmem, assumed_align=16), cute.make_layout(8)).load()\n"
+                f"                _ks_lo = cute.make_tensor(cute.make_ptr(cutlass.BFloat16, (tensor_bindings[{ks_i}].iterator + _d_lo).toint(), cute.AddressSpace.gmem, assumed_align=16), cute.make_layout(8)).load()\n"
+                f"                _ks_hi = cute.make_tensor(cute.make_ptr(cutlass.BFloat16, (tensor_bindings[{ks_i}].iterator + _d_hi).toint(), cute.AddressSpace.gmem, assumed_align=16), cute.make_layout(8)).load()\n"
+                "                _ko_lo = cute.make_rmem_tensor(cute.make_layout(8), cutlass.BFloat16)\n"
+                "                _ko_hi = cute.make_rmem_tensor(cute.make_layout(8), cutlass.BFloat16)\n"
+                "                for _j in cutlass.range_constexpr(8):\n"
+                "                    _kl = _k_lo[_j].to(cutlass.Float32)\n"
+                "                    _kh = _k_hi[_j].to(cutlass.Float32)\n"
+                "                    _ko_lo[_j] = ((_kl * _kc_lo[_j].to(cutlass.Float32)).to(cutlass.BFloat16).to(cutlass.Float32) + ((-_k_hi[_j]).to(cutlass.Float32) * _ks_lo[_j].to(cutlass.Float32)).to(cutlass.BFloat16).to(cutlass.Float32)).to(cutlass.BFloat16)\n"
+                "                    _ko_hi[_j] = ((_kh * _kc_hi[_j].to(cutlass.Float32)).to(cutlass.BFloat16).to(cutlass.Float32) + (_kl * _ks_hi[_j].to(cutlass.Float32)).to(cutlass.BFloat16).to(cutlass.Float32)).to(cutlass.BFloat16)\n"
+                f"                cute.make_tensor(cute.make_ptr(cutlass.BFloat16, _sk_base + write_pos * {head_dim * 2} + _d_lo * 2, cute.AddressSpace.smem, assumed_align=16), cute.make_layout(8)).store(_ko_lo.load())\n"
+                f"                cute.make_tensor(cute.make_ptr(cutlass.BFloat16, _sk_base + write_pos * {head_dim * 2} + _d_hi * 2, cute.AddressSpace.smem, assumed_align=16), cute.make_layout(8)).store(_ko_hi.load())\n"
+                f"                if (_head % cutlass.Int32({group_size})) == cutlass.Int32(0):\n"
+                f"                    _kdst = _k_hist_base + cutlass.Int64(write_pos) * {k_st[2] * 2}\n"
+                "                    cute.make_tensor(cute.make_ptr(cutlass.BFloat16, _kdst + cutlass.Int64(_d_lo * 2), cute.AddressSpace.gmem, assumed_align=16), cute.make_layout(8)).store(_ko_lo.load())\n"
+                "                    cute.make_tensor(cute.make_ptr(cutlass.BFloat16, _kdst + cutlass.Int64(_d_hi * 2), cute.AddressSpace.gmem, assumed_align=16), cute.make_layout(8)).store(_ko_hi.load())\n"
+                f"            elif thread < {2 * vecs_per_half + d_vecs}:\n"
+                f"                _dv = (thread - {2 * vecs_per_half}) * 8\n"
+                f"                _nv_off = cutlass.Int64(_kv_head) * {nv_st[1]}\n"
+                f"                _vv = cute.make_tensor(cute.make_ptr(cutlass.BFloat16, (tensor_bindings[{nv_i}].iterator + _nv_off + _dv).toint(), cute.AddressSpace.gmem, assumed_align=16), cute.make_layout(8)).load()\n"
+                f"                cute.make_tensor(cute.make_ptr(cutlass.BFloat16, _sv_base + write_pos * {head_dim * 2} + _dv * 2, cute.AddressSpace.smem, assumed_align=16), cute.make_layout(8)).store(_vv)\n"
+                f"                if (_head % cutlass.Int32({group_size})) == cutlass.Int32(0):\n"
+                f"                    _vdst = _v_hist_base + cutlass.Int64(write_pos) * {v_st[2] * 2}\n"
+                "                    cute.make_tensor(cute.make_ptr(cutlass.BFloat16, _vdst + cutlass.Int64(_dv * 2), cute.AddressSpace.gmem, assumed_align=16), cute.make_layout(8)).store(_vv)\n"
+                "            cute.arch.cp_async_wait_group(0)\n"
+                "            cute.arch.sync_threads()\n"
+                "            _q_vec = cute.make_tensor(scratch.iterator + _d_vec * 8, cute.make_layout(8)).load()\n"
+                "            _my_max = cutlass.Float32(-1.0e30)\n"
+                f"            for _kb in cutlass.range(0, keys, {rows_per_iter}, unroll=1):\n"
+                "                _kr = _kb + _r_slot\n"
+                "                _kr_clamped = _kr\n"
+                "                if _kr_clamped >= keys:\n"
+                "                    _kr_clamped = keys - cutlass.Int32(1)\n"
+                f"                _k_vec = cute.make_tensor(cute.make_ptr(cutlass.BFloat16, _sk_base + _kr_clamped * {head_dim * 2} + _d_vec * 16, cute.AddressSpace.smem, assumed_align=16), cute.make_layout(8)).load().to(cutlass.Float32)\n"
+                "                _dot = cutlass.Float32((_q_vec * _k_vec).reduce(cute.ReductionOp.ADD, cutlass.Float32(0.0), 0))\n"
+                f"{score_bfly}"
+                "                if _d_vec == 0 and _kr < keys:\n"
+                f"                    _sc = _dot{sc_rnd} * cutlass.Float32({scale!r})\n"
+                "                    scratch[136 + _kr] = _sc\n"
+                "                    _my_max = cute.arch.fmax(_my_max, _sc, nan=True)\n"
+                "            _w_max = cute.arch.warp_reduction_max(_my_max)\n"
+                "            if lane == 0:\n"
+                "                scratch[128 + warp] = _w_max\n"
+                "            cute.arch.sync_threads()\n"
+                "            _row_max = scratch[128]\n"
+                "            for _mw in cutlass.range_constexpr(1, 8):\n"
+                "                _row_max = cute.arch.fmax(_row_max, scratch[128 + _mw], nan=True)\n"
+                "            _p_val = cutlass.Float32(0.0)\n"
+                "            if thread < keys:\n"
+                "                _p_val = cute.math.exp2((scratch[136 + thread] - _row_max) * cutlass.Float32(1.4426950408889634), fastmath=True)\n"
+                "                scratch[136 + thread] = _p_val\n"
+                "            _w_sum = cute.arch.warp_reduction_sum(_p_val)\n"
+                "            if lane == 0:\n"
+                "                scratch[128 + warp] = _w_sum\n"
+                "            cute.arch.sync_threads()\n"
+                "            _row_sum = scratch[128]\n"
+                "            for _sw in cutlass.range_constexpr(1, 8):\n"
+                "                _row_sum = _row_sum + scratch[128 + _sw]\n"
+                "            _inv_sum = cutlass.Float32(1.0) / _row_sum\n"
+                "            _acc = cute.make_rmem_tensor(cute.make_layout(8), cutlass.Float32)\n"
+                "            _acc.fill(0.0)\n"
+                f"            for _kr in cutlass.range(_r_slot, keys, {rows_per_iter}, unroll=1):\n"
+                f"                _prob = (scratch[136 + _kr] * _inv_sum){pr_rnd}\n"
+                f"                _v_vec = cute.make_tensor(cute.make_ptr(cutlass.BFloat16, _sv_base + _kr * {head_dim * 2} + _d_vec * 16, cute.AddressSpace.smem, assumed_align=16), cute.make_layout(8)).load().to(cutlass.Float32)\n"
+                "                for _j in cutlass.range_constexpr(8):\n"
+                "                    _acc[_j] = _acc[_j] + _prob * _v_vec[_j]\n"
+                "            for _j in cutlass.range_constexpr(8):\n"
+                "                _vt = _acc[_j]\n"
+                f"{v_bfly}"
+                "                _acc[_j] = _vt\n"
+                f"            if lane < {d_vecs}:\n"
+                f"                cute.make_tensor(cute.make_ptr(cutlass.Float32, (scratch.iterator + 512 + warp * {head_dim} + lane * 8).toint(), cute.AddressSpace.smem, assumed_align=16), cute.make_layout(8)).store(_acc.load())\n"
+                "            cute.arch.sync_threads()\n"
+                "            if warp == 0:\n"
+                f"                for _di in cutlass.range_constexpr({dims_per_lane_out}):\n"
+                "                    _d_out = lane + _di * 32\n"
+                "                    _o_val = scratch[512 + _d_out]\n"
+                "                    for _ow in cutlass.range_constexpr(1, 8):\n"
+                f"                        _o_val = _o_val + scratch[512 + _ow * {head_dim} + _d_out]\n"
+                f"{out_store_stmt}"
+                "                cute.arch.sync_warp()\n"
+                f"{pub_stmt}"
+            )
+    ts_wait_fallback = (
+        "    if ts_wait_epoch != cutlass.Int32(0):\n"
+        "        if thread == 0:\n"
+        '            while cute.arch.load(counters.iterator + ts_slot, cutlass.Int32, sem="acquire", scope="gpu") < ts_wait_epoch:\n'
+        "                pass\n"
+        "        cute.arch.sync_threads()\n"
+        if turnstile_wait
+        else ""
+    )
+    if fast_short_code:
+        body_core = (
+            f"{fast_short_code}"
+            "    else:\n"
+            + textwrap.indent(f"{ts_wait_fallback}{staging_lines}{blocks}{staging_done}", "    ")
+        )
+    else:
+        body_core = f"{ts_wait_fallback}{staging_lines}{blocks}{staging_done}"
+    ts_epilogue_unpack = ", ts_slot, ts_wait_epoch" if turnstile_wait else ""
     source = f"""import cutlass
 import cutlass.cute as cute
 from megabake.bodies.cuda.warp_mma import a_fragment, accumulator_fragment, b_fragment, cp_async_16, ldmatrix_x4, mma_16816
@@ -2492,13 +2742,13 @@ def run(
     block, _, _ = cute.arch.block_idx()
     thread, _, _ = cute.arch.thread_idx()
     workers, _, _ = cute.arch.grid_dim()
-    floats, counters, float_base, counter_base{", publish_base" if publish_heads else ""}{", staging_memory" if staged else ""} = epilogue
-{staging_lines}{_split_length_preamble(program, length_index, kv_length, valid_length_offset)}
+    floats, counters, float_base, counter_base{", publish_base" if publish_heads else ""}{", staging_memory" if staged else ""}{ts_epilogue_unpack} = epilogue
+{_split_length_preamble(program, length_index, kv_length, valid_length_offset)}
 {_write_position_preamble(program, loads, kv_write, kv_length) if kv_write is not None else ""}    first = cutlass.Int32(0)
 {window_lines}    visible = keys - first
 {_unit_preamble(units, unit_threads, unit_scratch) if units > 1 else kv_group_preamble}    warp = thread // 32
     lane = thread % 32
-{blocks}{staging_done}"""
+{body_core}"""
     return GeneratedAttentionBody(
         source=source,
         threads_per_cta=threads,
@@ -2507,6 +2757,7 @@ def run(
         phase_floats=max(variant.phase_floats for variant in variants),
         phase_counters=max(variant.phase_counters for variant in variants),
         staging=staged,
+        internal_turnstile=turnstile_wait,
     )
 
 
