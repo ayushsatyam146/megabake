@@ -1,26 +1,18 @@
 # ruff: noqa
 # fmt: off
-"""MegaBake's SM100 persistent GEMM: CUTLASS 4.8.0's Blackwell persistent
-dense GEMM, unmodified (``cutlass_upstream/dense_gemm_persistent.py``, its
-SHA-256 checked by ``tools/vendor_cutlass.py --check`` and
-``tests/unit/test_vendored_cutlass.py``), subclassed with one entry point.
+"""MegaBake's SM100 persistent GEMM body (Blackwell tcgen05 + TMA).
 
-``PersistentDenseGemmKernel.table_kernel`` adapts the upstream
-producer/MMA/epilogue pipeline to MegaBake's cooperative table phase (the
-phase's shared storage and scheduling, dynamic TMA descriptors, split-K and
-fused epilogues); every upstream method, ``kernel`` included, is inherited
-as is. ``Sm100CutlassForkGemm`` exposes it as a MegaBake table body.
+``PersistentDenseGemmKernel.table_kernel`` implements a cooperative table-phase
+producer/MMA/epilogue pipeline with dynamic TMA descriptors, split-K, and fused
+register epilogues. ``Sm100CutlassForkGemm`` exposes it as a MegaBake table body.
 """
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import testing
-import cutlass.utils as utils
 import cutlass.pipeline as pipeline
-from cutlass.cute.nvgpu import cpasync, tcgen05
 import cutlass.utils.blackwell_helpers as sm100_utils
+from cutlass.cute.nvgpu import cpasync, tcgen05
 
-from .cutlass_upstream import dense_gemm_persistent as upstream
 from .descriptors import table_descriptor
 
 io_dtype = cutlass.BFloat16
@@ -174,8 +166,8 @@ class Sm100TmaGemm:
         )
 
 
-class PersistentDenseGemmKernel(upstream.PersistentDenseGemmKernel):
-    """The upstream kernel plus MegaBake's table-phase entry point."""
+class PersistentDenseGemmKernel:
+    """MegaBake's SM100 cooperative table-phase GEMM mainloop."""
 
     @cute.jit
     def table_kernel(

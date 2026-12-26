@@ -12,7 +12,7 @@ import os
 
 import torch
 
-from ...runtime import (
+from .runtime import (
     STALL_GRACE_NS,
     STALL_GRID_BARRIER,
     STALL_WORDS,
@@ -481,3 +481,15 @@ def stream_is_capturing(stream: torch.cuda.Stream) -> bool:
     return int(status) == 0 and int(capture) == int(
         cuda.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_ACTIVE
     )
+
+
+def counted_gemm_enabled() -> bool:
+    return os.environ.get("MEGABAKE_COUNTED_GEMM", "1") == "1"
+
+
+def counted_gemv_enabled() -> bool:
+    return os.environ.get("MEGABAKE_COUNTED_GEMV", "1") == "1"
+
+
+def counted_batch_enabled() -> bool:
+    return os.environ.get("MEGABAKE_COUNTED_BATCH", "1") == "1"

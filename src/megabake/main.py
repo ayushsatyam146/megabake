@@ -9,6 +9,7 @@ from typing import Any
 
 import torch
 
+from .bodies.catalog import default_device_name
 from .doctor import format_checks, run_checks
 from .frontend import make_backend
 from .graph import dump_compute_graph, import_fx
@@ -139,17 +140,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"megabake {_package_version()}")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
+    default_dev = default_device_name()
     demo = subparsers.add_parser("demo", parents=[common])
-    demo.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    demo.add_argument("--device", default=default_dev)
     demo.add_argument("--model-name", default="demo")
     demo.set_defaults(handler=_run_demo)
 
     transformers_parser = subparsers.add_parser("transformers", parents=[common])
     transformers_parser.add_argument("--model-name", default="HuggingFaceTB/SmolLM-135M")
     transformers_parser.add_argument("--revision")
-    transformers_parser.add_argument(
-        "--device", default="cuda" if torch.cuda.is_available() else "cpu"
-    )
+    transformers_parser.add_argument("--device", default=default_dev)
     transformers_parser.add_argument(
         "--input-ids",
         type=lambda value: [int(item) for item in value.split(",")],

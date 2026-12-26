@@ -1,11 +1,12 @@
 """The contract between the hardware-neutral compiler and a target backend.
 
-Everything that depends on a device family's driver, compiler toolchain or
-code generator sits behind ``TargetBackend``: probing a device into
-``TargetFacts``, emitting and compiling a kernel module, querying what it
-compiled to, binding a call's tensors (``RuntimeSession``), and the cache,
-doctor and calibration hooks. ``bodies.catalog`` picks the backend of a
-target or device; the CUDA backend is ``bodies/cuda/backend.py``.
+Everything that depends on a device family's architecture, hardware profile,
+cost model, autotuner, driver, compiler toolchain, code generator, or device
+runtime sits behind ``TargetBackend`` under ``bodies/<target>/``.
+
+Adding a new accelerator (e.g., ``bodies/tpu/``) requires implementing
+``TargetBackend`` and registering it via ``bodies.catalog.register_backend``—
+with zero changes to the core compiler outside ``bodies/``.
 """
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
-from .interface import TargetFacts
+from .interface import BodyConfig, BodyProvider, SelectionPolicy, TargetSpec
 
 
 class UnsupportedTarget(RuntimeError):
@@ -25,22 +26,20 @@ class UnsupportedTarget(RuntimeError):
 
 @dataclass(frozen=True)
 class KernelResources:
-    """What a compiled kernel needs per worker, as the backend's toolchain
-    reports it."""
+    """What a compiled kernel needs per parallel unit, as reported by the
+    target backend's toolchain."""
 
     kernel_name: str
     registers_per_thread: int
     static_shared_memory_bytes: int
     local_memory_bytes: int
     active_blocks_per_worker: int
-    # Co-resident workers across the device: what a cooperative launch admits.
     max_cooperative_workers: int
     code_bytes: int
 
 
 class RuntimeSession(Protocol):
-    """The bound execution state of one compiled kernel: its tensors, device
-    tables and ready buffer, rebound on every call."""
+    """The bound execution state of one compiled kernel, rebound per call."""
 
     ready: Any
 
@@ -60,29 +59,55 @@ class TargetBackend(Protocol):
     """Everything device-family specific the compiler needs."""
 
     name: str
-    # Target architectures (``TargetFacts.architecture``) it generates for.
     architectures: frozenset[str]
-    # ``torch.device.type`` values of the devices it runs on.
     device_types: frozenset[str]
 
-    # -- discovery ----------------------------------------------------------
-    def can_auto_compile(self, example_inputs: Sequence[Any]) -> bool:
-        """Whether every tensor input is on a device this backend supports."""
+    # -- discovery & environment --------------------------------------------
+    def can_auto_compile(self, example_inputs: Sequence[Any]) -> bool: ...
+    def input_device(self, example_inputs: Sequence[Any]) -> Any: ...
+    def default_device_name(self) -> str | None: ...
+    def probe_target(self, device: Any) -> TargetSpec: ...
+    def target_facts_for(self, architecture: str, **facts: Any) -> TargetSpec: ...
+    def cache_key_data(self, target: TargetSpec | None = None) -> Mapping[str, Any]: ...
+    def doctor_checks(self, required: str) -> list[Any]: ...
 
-    def input_device(self, example_inputs: Sequence[Any]) -> Any:
-        """The one device every tensor input is on; UnsupportedTarget if not."""
+    # -- frontend FX hooks --------------------------------------------------
+    def fx_device_context(self, graph: Any) -> AbstractContextManager[Any]: ...
+    def prepare_fx_graph(self, graph_module: Any, example_inputs: Sequence[Any]) -> None: ...
 
-    def probe_target(self, device: Any) -> TargetFacts:
-        """The ``TargetFacts`` of ``device``; UnsupportedTarget if unsupported."""
-
-    def target_facts_for(self, architecture: str, **facts: Any) -> TargetFacts:
-        """The ``TargetFacts`` of a named architecture with the given counts."""
-
-    def cache_key_data(self, target: TargetFacts | None = None) -> Mapping[str, Any]:
-        """Everything outside the plan that changes the generated kernel."""
-
-    def doctor_checks(self, required: str) -> list[Any]:
-        """``doctor.Check``s of the backend's driver, device and toolchain."""
+    # -- providers, costing & autotuning ------------------------------------
+    def providers(self, target: TargetSpec) -> tuple[BodyProvider, ...]: ...
+    def launch_options(
+        self,
+        graph: Any,
+        target: TargetSpec,
+        table_launch: bool,
+        device_profile: Any = None,
+        *,
+        kv_valid_length: int | None = None,
+    ) -> Any: ...
+    def autotune_options(
+        self,
+        graph: Any,
+        target: TargetSpec,
+        policy: SelectionPolicy,
+        example_inputs: Sequence[Any] = (),
+    ) -> tuple[Any, ...]: ...
+    def option_variants(
+        self, target: TargetSpec, options: Any, graph: Any, workers: int
+    ) -> tuple[Any, ...]: ...
+    def describe_work(self, program: Any, config: BodyConfig, ctx: Any) -> Any: ...
+    def device_profile(self, target: TargetSpec) -> Any: ...
+    def should_autotune(
+        self, graph: Any, target: TargetSpec, policy: SelectionPolicy, *, requested: bool | None = None
+    ) -> bool: ...
+    def map_plan(
+        self, plan: Any, device_profile: Any, kv_valid_length: int | None = None
+    ) -> Any: ...
+    def update_emitted_plan(self, plan: Any, generated: Any) -> Any: ...
+    def projected_leaf_memory_bytes(self, plan: Any) -> int: ...
+    def projected_selection_memory_bytes(self, selection: Any) -> int: ...
+    def estimate_margin(self) -> float: ...
 
     # -- code generation and compilation -----------------------------------
     def emit(
@@ -91,9 +116,7 @@ class TargetBackend(Protocol):
         output_dir: Path | str | None,
         *,
         table: bool = True,
-    ) -> Any:
-        """A ``codegen.GeneratedCuTeModule`` for ``plan``."""
-
+    ) -> Any: ...
     def max_active_clusters(self, generated: Any) -> Any | None: ...
     def create_session(
         self,
@@ -103,44 +126,24 @@ class TargetBackend(Protocol):
         *,
         max_active_clusters: Any = None,
         ready: Any = None,
-        work_iterators: Mapping[str, Any] | None = None,
     ) -> RuntimeSession: ...
-    def compile_module(self, module: Any, generated: Any, session: RuntimeSession) -> Any:
-        """Compile the loaded generated ``module`` for ``session``'s arguments."""
-
+    def compile_module(self, module: Any, generated: Any, session: RuntimeSession) -> Any: ...
     def query_resources(
         self, compiled: Any, threads: int, dynamic_shared_bytes: int, device: Any = None
-    ) -> KernelResources:
-        """What ``compiled`` needs per worker launched with ``threads`` threads
-        and ``dynamic_shared_bytes`` of dynamic shared memory, and how many
-        workers ``device`` (default: the current one) keeps co-resident."""
+    ) -> KernelResources: ...
 
     # -- execution ----------------------------------------------------------
-    def verify_runtime_device(self, plan: Any) -> int:
-        """Check the current device runs ``plan``; the most co-resident workers."""
-
+    def make_ready(self, workers: int, device: Any) -> Any: ...
+    def verify_runtime_device(self, plan: Any) -> int: ...
     def is_stream_capturing(self, stream: Any) -> bool: ...
-    def native_stream(self, stream: Any) -> Any:
-        """The driver's handle of a ``torch`` stream."""
-
-    def device_context(self, device: Any) -> AbstractContextManager[Any]:
-        """Make ``device`` current while the block runs."""
-
-    def current_stream(self, device: Any = None) -> Any:
-        """The current ``torch`` stream of ``device`` (default: current device)."""
-
-    def stream_context(self, stream: Any) -> AbstractContextManager[Any]:
-        """Make ``stream`` current while the block runs."""
-
-    def synchronize(self, device_or_stream: Any = None) -> None:
-        """Wait for a stream, or for every stream of a device (default: current)."""
-
+    def native_stream(self, stream: Any) -> Any: ...
+    def device_context(self, device: Any) -> AbstractContextManager[Any]: ...
+    def current_stream(self, device: Any = None) -> Any: ...
+    def stream_context(self, stream: Any) -> AbstractContextManager[Any]: ...
+    def synchronize(self, device_or_stream: Any = None) -> None: ...
     def time_call_samples(
         self, function: Callable[..., Any], arguments: Sequence[Any], count: int
-    ) -> tuple[tuple[float, ...], tuple[float, ...]]:
-        """``count`` calls of ``function(*arguments)``: host wall time and
-        device event span of each, in microseconds."""
-
+    ) -> tuple[tuple[float, ...], tuple[float, ...]]: ...
     def time_isolated_samples(
         self,
         compiled_kernel: Any,
@@ -148,13 +151,10 @@ class TargetBackend(Protocol):
         count: int,
         epoch_stride: int,
         reset_state: Callable[[], None] | None,
-    ) -> tuple[float, ...]:
-        """``count`` device-timed launches of ``compiled_kernel`` alone on
-        ``graph_inputs`` (in graph input order), in microseconds per launch;
-        ``reset_state`` restores stateful inputs before each sample."""
+    ) -> tuple[float, ...]: ...
 
-    # -- device graphs --------------------------------------------------------
-    def wrap_cudagraphs(
+    # -- graph replay / device capture --------------------------------------
+    def wrap_execution(
         self,
         forward: Callable[..., Any],
         inner_compiled: Callable[..., Any],
@@ -162,13 +162,8 @@ class TargetBackend(Protocol):
         original_context: Any,
         original_inputs: Sequence[Any],
         compiled_kernel: Any,
-    ) -> Callable[..., Any]:
-        """``forward`` replayed through PyTorch's graph trees, Inductor's
-        replay path; ``forward`` itself when the plan cannot be captured."""
+    ) -> Callable[..., Any]: ...
 
-    # -- calibration ----------------------------------------------------------
-    def device_fingerprint(self, device: Any = None) -> Any:
-        """A ``machine.DeviceFingerprint`` of the current device."""
-
-    def calibrate(self, fingerprint: Any, *, repeats: int = 3) -> Any:
-        """A measured ``machine.MachineModel`` of the current device."""
+    # -- calibration --------------------------------------------------------
+    def device_fingerprint(self, device: Any = None) -> Any: ...
+    def calibrate(self, fingerprint: Any, *, repeats: int = 3) -> Any: ...

@@ -350,7 +350,7 @@ def _table_gemm_work(program: TensorProgram, config: BodyConfig, ctx: Any, split
     """A persistent swapAB/TMA GEMM phase for the cost model: its tiles,
     split ``splits`` ways, streaming through its pipeline stages or, when a
     producer stages them, the ring's pages."""
-    from ....costmodel import gemm_work
+    from ..costmodel import gemm_work
     from ....einsum import einsum_view
     from ..runtime_ops import ring_split_enabled
 
@@ -791,8 +791,8 @@ def plan_token_tile(
     another beats it by the search margin."""
     if tree is None or not tree.measured:
         return default
-    from ....costmodel import Interval, gemm_work, interval_time
-    from ....search import Joined, best_of
+    from ..costmodel import Interval, gemm_work, interval_time
+    from ..search import Joined, best_of
 
     counts: dict[tuple[int, int, int], int] = {}
     for program in programs:
@@ -1083,7 +1083,7 @@ def quack_interval_seconds(
     residual_add: bool = False,
 ) -> float:
     """Analytical DeviceTree time estimate for one Quack shape choice."""
-    from ....costmodel import Interval, gemm_work, interval_time, split_fixup_seconds
+    from ..costmodel import Interval, gemm_work, interval_time, split_fixup_seconds
 
     workers = tree.workers
     ways = 2 if paired else 1
@@ -1226,7 +1226,7 @@ def sibling_splits(
         )
 
     def seconds(members, k_tiles: int, splits: int) -> float:
-        from ....costmodel import Interval, gemm_work, interval_time
+        from ..costmodel import Interval, gemm_work, interval_time
 
         works = tuple(
             gemm_work(
@@ -1326,10 +1326,10 @@ def plan_splits(
     its staged starts; without that, one split GEMM takes the producer away
     from every GEMM of the kernel. Both kernels are joined class by class
     and the split one must win by the model's margin."""
-    from ....costmodel import Interval, gemm_work, interval_time
+    from ..costmodel import Interval, gemm_work, interval_time
     from ....einsum import einsum_view
     from ..runtime_ops import producer_warp_enabled, ring_split_enabled, ring_token_rows
-    from ....search import Candidate, ShapeClass, best_of, join
+    from ..search import Candidate, ShapeClass, best_of, join
 
     workers = tree.workers
     counts: dict[tuple[int, int, int], int] = {}
@@ -1521,18 +1521,17 @@ def compile_g0_range_gemm(body, a, b, c, max_active_clusters, stream):
 
 def g0_sync_contract(swap_ab: bool, splits: int) -> SyncContract:
     """A swapAB tile publishes one counter per 64 output columns once it is
-    stored, unless split-K (its partials are not final). A swapAB GEMM waits
-    on 64-column producer blocks in the ring's B loader: unsplit, or split-K
-    with MEGABAKE_COUNTED_BATCH=1 (schedule.counted_batch_enabled)."""
-    from ....schedule import counted_batch_enabled
+    stored, unless split-K (its partials are not final)."""
+    from ..runtime_ops import counted_batch_enabled, counted_gemm_enabled
 
     if not swap_ab:
         return SyncContract()
+    can_wait = counted_gemm_enabled() and (splits == 1 or counted_batch_enabled())
     return SyncContract(
         publish_block_elements=64 if splits == 1 else 0,
-        supports_counted_wait=splits == 1 or counted_batch_enabled(),
+        supports_counted_wait=can_wait,
         required_wait_block=64,
-        wait_mechanism="ring",
+        wait_mechanism="ring" if can_wait else "none",
     )
 
 

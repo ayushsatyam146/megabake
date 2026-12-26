@@ -11,7 +11,7 @@ from dataclasses import replace
 
 import pytest
 
-from megabake.costmodel import (
+from megabake.bodies.cuda.costmodel import (
     Interval,
     Work,
     attention_work,
@@ -22,7 +22,7 @@ from megabake.costmodel import (
     plan_bounds,
     split_fixup_seconds,
 )
-from megabake.device import Edge, Mechanism, load_spec
+from megabake.bodies.cuda.device import Edge, Mechanism, load_spec
 
 TREE = load_spec("h200-mig-3g71gb")
 WORKERS = 60

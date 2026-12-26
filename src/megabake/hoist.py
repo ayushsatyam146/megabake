@@ -22,7 +22,6 @@ replays are not seen there (as with Inductor's freezing).
 
 from __future__ import annotations
 
-import os
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -47,12 +46,15 @@ _UNSAFE_NAMES = frozenset(
 )
 
 
+_DEFAULT_MAX_BYTES = 256 << 20
+
+
 def hoisting_enabled() -> bool:
-    return os.environ.get("MEGABAKE_HOIST_PARAMS", "1") == "1"
+    return True
 
 
 def _max_bytes() -> int:
-    return int(os.environ.get("MEGABAKE_HOIST_MAX_BYTES", 256 << 20))
+    return _DEFAULT_MAX_BYTES
 
 
 def _target_name(node: torch.fx.Node) -> str:
@@ -81,10 +83,7 @@ def _safe(node: torch.fx.Node) -> bool:
 
 
 def _is_view(node: torch.fx.Node) -> bool:
-    name = _target_name(node)
-    if name in _VIEW_NAMES:
-        return True
-    return False
+    return _target_name(node) in _VIEW_NAMES
 
 
 @dataclass

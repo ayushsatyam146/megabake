@@ -194,7 +194,7 @@ def flash_decode_knobs(
         depth = stage_depth_seconds(tree, stages)
         return waves * (max(stream, compute) + fixed + fill + depth) + barrier
 
-    from ....search import Candidate, ShapeClass, join
+    from ..search import Candidate, ShapeClass, join
 
     options: list[tuple[int, int]] = [(default, 2)]
     seen = set(options)

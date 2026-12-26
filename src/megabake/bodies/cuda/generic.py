@@ -2139,7 +2139,7 @@ class GenericBodyProvider:
     def describe_work(self, program: TensorProgram, config: BodyConfig, ctx: Any) -> Any:
         """Latency-bound work: one CTA's rounds for a map or reduction, else
         one round per item."""
-        from ..catalog import generic_phase_work
+        from .costmodel import generic_phase_work
 
         rounds = (
             single_cta_rounds(program, ctx.threads_per_worker)

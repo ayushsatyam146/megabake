@@ -24,9 +24,8 @@ from megabake import (
     select_bodies,
 )
 from megabake.bodies import SelectionPolicy
-from megabake.bodies.cuda.sm90.gemm import HopperLaunchOptions
+from megabake.bodies.cuda.sm90.gemm import launch_options as hopper_launch_options
 from megabake.compiler import (
-    _TABLE_LAUNCH_OPS,
     _current_parameter_tensors,
     _post_grad_graph,
     bind_callable,
@@ -66,7 +65,7 @@ def diff_intermediates(
 
     graph, target = _post_grad_graph(prepared, None)
     policy = SelectionPolicy(
-        mode=mode, target_options=HopperLaunchOptions(tma_gemm=len(graph.ops) <= _TABLE_LAUNCH_OPS)
+        mode=mode, target_options=hopper_launch_options(graph, True)
     )
     selection = select_bodies(graph, target, policy)
     plan = assign_storage(

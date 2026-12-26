@@ -7,7 +7,7 @@ from math import prod
 from typing import Any
 
 from .bodies.catalog import get_candidates
-from .bodies.interface import BodyConfig, SelectionPolicy, StagingContract, TargetFacts
+from .bodies.interface import BodyConfig, SelectionPolicy, TargetSpec
 from .graph import ComputeGraph, Region
 from .ir import TensorProgram, reduced_row_axes
 from .ops import Attention
@@ -25,7 +25,7 @@ from .plan import (
 
 def select_bodies(
     graph: ComputeGraph,
-    target: TargetFacts,
+    target: TargetSpec,
     policy: SelectionPolicy | None = None,
 ) -> BodySelectionPlan:
     policy = _validated_policy(graph, policy)
@@ -46,7 +46,7 @@ def select_bodies(
 
 def enumerate_body_selections(
     graph: ComputeGraph,
-    target: TargetFacts,
+    target: TargetSpec,
     policy: SelectionPolicy | None = None,
     max_plans: int = 8,
 ) -> tuple[BodySelectionPlan, ...]:
@@ -88,7 +88,7 @@ def _validated_policy(graph: ComputeGraph, policy: SelectionPolicy | None) -> Se
 
 def _enumerate_body_selections(
     graph: ComputeGraph,
-    target: TargetFacts,
+    target: TargetSpec,
     selected_policy: SelectionPolicy,
     max_plans: int,
 ):
@@ -328,7 +328,7 @@ def _enumerate_body_selections(
 def _body_options(
     region: Region,
     program: TensorProgram,
-    target: TargetFacts,
+    target: TargetSpec,
     policy: SelectionPolicy,
     rejections: list[RejectionRecord],
 ) -> list[tuple[Region, TensorProgram, BodyConfig]]:
@@ -457,13 +457,22 @@ def _body_order(
     return (0 if config.evidence.measured else 1, *_body_cost(config))
 
 
+def _attention_axis_len(load: Any, axis_name: str, fallback_index: int) -> int:
+    if load.source_shape is None:
+        return 0
+    for idx, axis in enumerate(load.axes):
+        if axis == axis_name and idx < len(load.source_shape):
+            return int(load.source_shape[idx])
+    return int(load.source_shape[fallback_index]) if fallback_index < len(load.source_shape) else 0
+
+
 def _attention_body_order(
     config: BodyConfig, region: Region, policy: SelectionPolicy
 ) -> tuple[int, ...]:
     loads = {load.id: load for load in region.tensor_programs[0].loads}
     grouping = region.semantics.grouping
-    query_length = region.semantics.q.source_shape[1]
-    kv_length = loads["attention:k"].source_shape[1]
+    query_length = _attention_axis_len(region.semantics.q, "s", 1)
+    kv_length = _attention_axis_len(loads["attention:k"], "k", 1)
     parallelism = grouping.batch * grouping.query_heads * query_length
     decode_work = query_length == 1 and kv_length > 0 and parallelism > 0
     mode_priority = 0 if (policy.mode == "decode") == decode_work else 1
@@ -607,89 +616,3 @@ def _row_major_tile_shape(shape: Sequence[int], element_limit: int) -> tuple[int
         if extent < shape[dimension]:
             break
     return tuple(tile_shape)
-
-
-# --------------------------------------------------------------------------
-# The plan's mapping on a device tree
-
-def kernel_staging_contract(plan: Any) -> StagingContract | None:
-    """The staging contract of the plan's producer ring, or None when codegen
-    cannot give the plan a producer: some body blocks the ring, no body
-    reads from it, its bodies need different rings, or the launch's threads
-    per worker do not fit the producer (``StagingContract``)."""
-    threads = plan.launch.threads_per_block
-    contracts = [phase.body.staging for phase in plan.phases]
-    if any(contract.blocks_producer_ring for contract in contracts):
-        return None
-    ring = [contract for contract in contracts if contract.supports_producer_ring]
-    if not ring or len({contract.ring_group for contract in ring}) != 1:
-        return None
-    contract = ring[0]
-    if threads % contract.body_thread_multiple or threads > contract.max_body_threads:
-        return None
-    return contract
-
-
-def producer_possible(plan: Any) -> bool:
-    """Whether codegen can give the plan a producer warpgroup."""
-    return kernel_staging_contract(plan) is not None
-
-
-def map_plan(plan: Any, tree: Any, kv_valid_length: int | None = None) -> Any:
-    """``plan`` with its ``KernelMapping`` on ``tree``: each region's
-    mapping, the formats of the values between regions, the staging the
-    producer should run, and the cost model's estimate.
-
-    Decode time depends on the cached length; the estimate is taken at
-    ``kv_valid_length`` (None: every KV cache at its capacity)."""
-    from dataclasses import replace as _replace
-
-    from .costmodel import estimate, plan_intervals
-    from .mapping import KernelMapping, StagePlan
-    from .staging import plan_staging
-
-    staging = StagePlan(reason="the plan's GEMMs take no producer pages")
-    ring = kernel_staging_contract(plan)
-    if ring is not None:
-        staged = [planned.interval for planned in plan_intervals(plan, tree, kv_valid_length, staged=True)]
-        staging = plan_staging(
-            staged,
-            tree,
-            free_bytes=tree.leaf.capacity_bytes,
-            page_bytes=ring.page_bytes,
-            staged_bytes_per_page=ring.staged_bytes_per_page,
-        )
-    mapping = KernelMapping(
-        staging=staging,
-        device=tree.name,
-        kv_valid_length=kv_valid_length,
-        tree=tree,
-    )
-    mapped = _replace(plan, mapping=mapping)
-    intervals = [planned.interval for planned in plan_intervals(mapped, tree, kv_valid_length)]
-    return _replace(mapped, mapping=_replace(mapping, estimate=estimate(intervals, tree)))
-
-
-def with_emitted_staging(plan: Any, producer: bool, ring_pages: int) -> Any:
-    """``plan`` with its mapping's staging as codegen emitted it, and the
-    estimate taken again for that staging."""
-    from dataclasses import replace as _replace
-
-    from .costmodel import estimate, plan_intervals
-
-    mapping = plan.mapping
-    ring = kernel_staging_contract(plan) if producer else None
-    staging = _replace(
-        mapping.staging,
-        producer=producer,
-        ring_pages=ring_pages,
-        page_bytes=ring.page_bytes if ring is not None else 0,
-    )
-    mapped = _replace(plan, mapping=_replace(mapping, staging=staging))
-    intervals = [
-        planned.interval
-        for planned in plan_intervals(mapped, mapping.tree, mapping.kv_valid_length)
-    ]
-    return _replace(
-        mapped, mapping=_replace(mapped.mapping, estimate=estimate(intervals, mapping.tree))
-    )

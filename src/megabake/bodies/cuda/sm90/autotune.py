@@ -801,8 +801,8 @@ def _representative_candidates(
         if (
             os.environ.get("MEGABAKE_ATTN_FAST_SHORT", "1") == "1"
             and batch == 1
-            and valid_k <= 256
             and hd in {64, 128}
+            and valid_k <= min(256, 32768 // (hd * 2))
         ):
             free_short = max(0, workers - batch * qh)
             if free_short > 0 and free_short * 8 * max_r_free >= c_cols:
@@ -1527,8 +1527,8 @@ def autotune_hopper_options(
     Uses disk-cached cold-HBM interval measurements when available; falls back
     cleanly to analytical ``DeviceTree`` rankings for unprobed classes.
     """
-    from ....machine import cached_machine_model
-    from ....search import Candidate, ShapeClass, top_k_joins
+    from ..machine import cached_machine_model
+    from ..search import Candidate, ShapeClass, top_k_joins
 
     tree = policy.device
     if tree is None or not tree.measured:

@@ -61,7 +61,7 @@ class DeviceFingerprint:
 
 def _backend(device: torch.device | int | str | None) -> Any:
     """The target backend of ``device``; the default one for the current device."""
-    from .bodies.catalog import backend_for_device, default_backend
+    from ..catalog import backend_for_device, default_backend
 
     return default_backend() if device is None else backend_for_device(device)
 

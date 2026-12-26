@@ -34,9 +34,9 @@ from megabake.bodies.cuda.sm90.gemm import (
     legal_quack_choices,
     quack_interval_seconds,
 )
-from megabake.device import load_spec
+from megabake.bodies.cuda.device import load_spec
 from megabake.frontend import _validate_options
-from megabake.search import Candidate, ShapeClass, top_k_joins
+from megabake.bodies.cuda.search import Candidate, ShapeClass, top_k_joins
 
 H200_60 = load_spec("h200-mig-3g71gb")
 H100_132 = load_spec("h100")

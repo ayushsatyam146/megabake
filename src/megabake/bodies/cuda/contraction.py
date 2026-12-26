@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, replace
+from typing import Any
 
 from ...graph import Region
 from ...ir import TensorProgram
@@ -113,10 +114,14 @@ def warp_row_free_cta_max_rows(target: TargetFacts | None = None) -> int:
 _ELEMENT_TYPES = {"torch.bfloat16": "cutlass.BFloat16", "torch.float16": "cutlass.Float16"}
 
 
+# Single-chunk activation limit for uncounted warp-row bodies (folded RMSNorm,
+# QKV sibling grouping, balanced paired gate+up). 8192 BF16 elements = 16 KiB,
+# fitting comfortably inside Hopper SMEM while generalizing to 3B-70B models.
+WARP_ROW_SINGLE_CHUNK_MAX = int(os.environ.get("MEGABAKE_WARP_ROW_X_CHUNK", "8192"))
+
+
 def warp_row_enabled() -> bool:
-    """On by default. ``MEGABAKE_GEMV=0`` turns off every CUDA-core decode
-    GEMV (tensor-core bodies take them); ``MEGABAKE_CONTRACTION_GEMV=0``
-    leaves them to the legacy CTA-split body (``sm90/gemv``) for A/B runs."""
+    """On by default. ``MEGABAKE_GEMV=0`` turns off CUDA-core decode GEMVs."""
     return (
         os.environ.get("MEGABAKE_GEMV", "1") != "0"
         and os.environ.get("MEGABAKE_CONTRACTION_GEMV", "1") == "1"
@@ -547,7 +552,7 @@ def fusable_norm(norm: TensorProgram, program: TensorProgram) -> str | None:
         return "the norm's output must be one row of K features"
     if norm.store.dtype != program.loads[0].dtype:
         return "the norm must store the activation's dtype"
-    if _x_elements(reduction, WARP_ROW_VECTORS) > _x_chunk(256 * WARP_ROW_VECTORS) or reduction % 8:
+    if reduction > WARP_ROW_SINGLE_CHUNK_MAX or reduction % 8:
         return "the activation must be staged in one chunk"
     return None
 
@@ -1784,7 +1789,7 @@ def emit_warp_row_body(
         and not wait_block
         and tiles > workers
         and tiles % workers != 0
-        and _x_elements(reduction, vectors) <= _x_chunk(256 * vectors)
+        and reduction <= WARP_ROW_SINGLE_CHUNK_MAX
         and os.environ.get("MEGABAKE_BALANCED_PAIRED", "1") == "1"
     ):
         return _emit_balanced_paired_warp_row_body(
@@ -1864,9 +1869,15 @@ def emit_warp_row_body(
         # Partitioned 1-tile counted consumer: smaller activation chunks wake
         # the consumer after Wave 0 of the producer instead of stalling for 2048.
         chunk = max(step_elements, 512 // step_elements * step_elements)
+    elif (
+        not wait_block
+        and norm is not None
+        and reduction <= WARP_ROW_SINGLE_CHUNK_MAX
+    ):
+        chunk = -(-reduction // step_elements) * step_elements
     chunk_steps = chunk // step_elements
     chunks = -(-reduction // chunk)
-    x_elements = _x_elements(reduction, vectors)
+    x_elements = max(_x_elements(reduction, vectors), -(-reduction // chunk) * chunk)
 
     def gvec(base: str, offset: str) -> str:
         """8 elements at global ``base + offset``, 16-byte aligned."""
@@ -2219,8 +2230,10 @@ def warp_row_config(
     threads: int = WARP_ROW_THREADS,
     target: TargetFacts | None = None,
 ) -> BodyConfig:
-    from ...schedule import counted_gemv_enabled
     from .generic import _layouts
+    from .runtime_ops import counted_gemv_enabled
+
+    can_wait = counted_gemv_enabled()
 
     is_paired = paired(program)
     ways = 2 if is_paired else 1
@@ -2279,8 +2292,8 @@ def warp_row_config(
         ),
         sync=SyncContract(
             publish_block_elements=columns_per_tile,
-            supports_counted_wait=counted_gemv_enabled(),
-            wait_mechanism="self",
+            supports_counted_wait=can_wait,
+            wait_mechanism="self" if can_wait else "none",
         ),
         # With MEGABAKE_ADD_RESIDUAL=1 a pure residual add shares the
         # residual's storage: each lane reads its output column's residual
@@ -2297,7 +2310,7 @@ class UniversalContractionProvider:
     provider_name = PROVIDER_NAME
 
     def describe_work(self, program: TensorProgram, config: BodyConfig, ctx: Any) -> Any:
-        from ...costmodel import gemm_work
+        from .costmodel import gemm_work
 
         tree = ctx.tree
         items = max(1, ctx.items)

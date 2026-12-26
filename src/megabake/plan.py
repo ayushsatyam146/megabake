@@ -10,9 +10,8 @@ from typing import TYPE_CHECKING, Any, Protocol
 from .bodies.interface import (
     BodyConfig,
     ParticipantContract,
-    ScratchContract,
     SelectionPolicy,
-    TargetFacts,
+    TargetSpec,
     TensorLayout,
 )
 from .graph import ComputeGraph
@@ -166,7 +165,7 @@ class BodySelectionPlan:
     rejections: tuple[RejectionRecord, ...]
     unsupported_regions: tuple[UnsupportedRegion, ...]
     graph: ComputeGraph | None = None
-    target: TargetFacts | None = None
+    target: TargetSpec | None = None
     target_options: Any = None
 
     @property
@@ -194,7 +193,7 @@ class KernelPlan:
         return tuple(phase.body for phase in self.phases)
 
     @property
-    def target(self) -> TargetFacts | None:
+    def target(self) -> TargetSpec | None:
         return self.selection.target
 
     @property
@@ -340,7 +339,7 @@ def _resource_report(resources: Any) -> Any:
 
 def search_plans(
     graph: ComputeGraph,
-    target: TargetFacts,
+    target: TargetSpec,
     policy: Any | None = None,
     budget: SearchBudget | int | None = None,
 ) -> PlanSearchResult:
@@ -394,8 +393,10 @@ def search_plans(
 
     worker_variants: list[tuple[BodySelectionPlan, tuple[int, ...]]] = []
     for selection in selections:
-        projected_shared_memory = _selection_projected_shared_memory(selection)
-        if projected_shared_memory > target.max_shared_memory_per_cta:
+        from .bodies.catalog import projected_selection_memory_bytes
+
+        projected_leaf_memory = projected_selection_memory_bytes(selection)
+        if target.leaf_capacity_bytes and projected_leaf_memory > target.leaf_capacity_bytes:
             candidates.append(
                 PlanCandidate(
                     None,
@@ -403,8 +404,8 @@ def search_plans(
                     _selection_description(selection, 0),
                     "rejected",
                     (
-                        f"projected shared memory {projected_shared_memory} bytes "
-                        f"exceeds {target.max_shared_memory_per_cta}"
+                        f"projected on-chip memory {projected_leaf_memory} bytes "
+                        f"exceeds {target.leaf_capacity_bytes}"
                     ),
                 )
             )
@@ -422,13 +423,14 @@ def search_plans(
             )
             default_workers = min(
                 maximum_work or 1,
-                target.multiprocessor_count * active_blocks,
+                target.worker_count * active_blocks,
             )
             worker_counts = {default_workers}
-            if default_workers >= 2:
-                worker_counts.add(max(1, default_workers // 2))
-            if default_workers >= 4:
-                worker_counts.add(max(1, default_workers // 4))
+            if selected_budget.max_plans > 1:
+                if default_workers >= 2:
+                    worker_counts.add(max(1, default_workers // 2))
+                if default_workers >= 4:
+                    worker_counts.add(max(1, default_workers // 4))
         except Exception as error:  # noqa: BLE001  # Preserve the diagnostic/fallback boundary for arbitrary backend failures.
             candidates.append(
                 PlanCandidate(
@@ -482,15 +484,17 @@ def search_plans(
             plan = assign_storage(schedule)
             verify_plan(plan)
             if selected_policy.device is not None:
-                from .planner import map_plan
+                from .bodies.catalog import map_plan
 
                 plan = map_plan(
                     plan,
                     selected_policy.device,
                     kv_valid_length=selected_policy.kv_valid_length,
                 )
-            projected_shared_memory = _projected_shared_memory(plan)
-            if projected_shared_memory > target.max_shared_memory_per_cta:
+            from .bodies.catalog import projected_leaf_memory_bytes
+
+            projected_leaf_memory = projected_leaf_memory_bytes(plan)
+            if target.leaf_capacity_bytes and projected_leaf_memory > target.leaf_capacity_bytes:
                 candidates.append(
                     PlanCandidate(
                         plan,
@@ -498,8 +502,8 @@ def search_plans(
                         description,
                         "rejected",
                         (
-                            f"projected shared memory {projected_shared_memory} bytes "
-                            f"exceeds {target.max_shared_memory_per_cta}"
+                            f"projected on-chip memory {projected_leaf_memory} bytes "
+                            f"exceeds {target.leaf_capacity_bytes}"
                         ),
                     )
                 )
@@ -612,7 +616,7 @@ def search_plans(
     )
 
 
-def _option_list_selections(graph: ComputeGraph, target: TargetFacts, policy: Any) -> tuple:
+def _option_list_selections(graph: ComputeGraph, target: TargetSpec, policy: Any) -> tuple:
     """Selections built from empirically ranked ``policy.autotuned_variants``."""
     from dataclasses import replace
 
@@ -630,10 +634,8 @@ def _option_list_selections(graph: ComputeGraph, target: TargetFacts, policy: An
     )
 
 
-def _split_selections(graph: ComputeGraph, target: TargetFacts, policy: Any) -> tuple:
-    """Selections at the target generation's alternative launch options (one
-    GEMM shape class at another K split), so a timed search can pick a
-    choice the cost model rejects."""
+def _split_selections(graph: ComputeGraph, target: TargetSpec, policy: Any) -> tuple:
+    """Selections at the target backend's alternative launch options."""
     from dataclasses import replace
 
     from .bodies.catalog import option_variants
@@ -649,11 +651,8 @@ def _split_selections(graph: ComputeGraph, target: TargetFacts, policy: Any) -> 
 
 
 def _rank_by_estimate(candidates: list[PlanCandidate]) -> list[PlanCandidate]:
-    """Legal plans in the order the cost model would compile them: the
-    default plan first, unless another is estimated faster by more than the
-    model's margin; then by estimate. Compilation is the expensive step, so
-    the budget goes to the plans the model ranks best."""
-    from .search import MARGIN
+    """Legal plans in the order the target backend's cost model ranks them."""
+    from .bodies.catalog import estimate_margin
 
     def seconds(candidate: PlanCandidate) -> float:
         mapping = candidate.plan.mapping if candidate.plan is not None else None
@@ -664,9 +663,10 @@ def _rank_by_estimate(candidates: list[PlanCandidate]) -> list[PlanCandidate]:
     legal = [candidate for candidate in candidates if seconds(candidate) != float("inf")]
     if len(legal) < 2:
         return candidates
+    margin = estimate_margin(legal[0].plan.target if legal[0].plan is not None else None)
     default = legal[0]
     ranked = sorted(legal[1:], key=seconds)
-    if seconds(ranked[0]) < seconds(default) * (1.0 - MARGIN):
+    if seconds(ranked[0]) < seconds(default) * (1.0 - margin):
         ranked = sorted(legal, key=seconds)
     else:
         ranked = [default, *ranked]
@@ -696,78 +696,3 @@ def _measurement_rank(measurement: PlanMeasurement) -> float:
     if measurement.median_complete_call_us is not None:
         return measurement.median_complete_call_us
     return float("inf")
-
-
-def _pooled_bytes(bodies: Sequence[BodyConfig]) -> int | None:
-    """Bytes of the leaf-memory pools ``bodies`` declare
-    (``ScratchContract.pool``), or None when none declares one. A pool holds
-    one copy of each distinct variant: the largest when every variant says
-    ``pool_mode="max"``, else their sum."""
-    pools: dict[str, dict[tuple[Any, ...], ScratchContract]] = {}
-    for body in bodies:
-        scratch = body.scratch
-        if not scratch.pool:
-            continue
-        variant = (
-            body.provider,
-            body.tiles.cta_shape[:2],
-            body.tiles.cluster_shape[:2],
-            scratch.size_bytes,
-        )
-        pools.setdefault(scratch.pool, {})[variant] = scratch
-    if not pools:
-        return None
-    total = 0
-    for variants in pools.values():
-        sizes = [scratch.size_bytes for scratch in variants.values()]
-        if all(scratch.pool_mode == "max" for scratch in variants.values()):
-            total += max(sizes)
-        else:
-            total += sum(sizes)
-    return total
-
-
-def _projected_shared_memory(plan: KernelPlan) -> int:
-    pooled = _pooled_bytes([phase.body for phase in plan.phases])
-    if pooled is None:
-        return plan.launch.dynamic_shared_memory_bytes
-    phase_sizes = {
-        phase_layout.region_id: phase_layout.size_bytes
-        for phase_layout in plan.storage.worker_scratch[0].phases
-    }
-    union_bytes = max(
-        (
-            phase_sizes.get(phase.region_id, 0)
-            for phase in plan.phases
-            if not phase.body.scratch.pool
-        ),
-        default=0,
-    )
-    if union_bytes > 40 * 1024 and all(
-        b.scratch.pool_mode == "max" for b in (p.body for p in plan.phases) if b.scratch.pool
-    ):
-        # quack_sm90 unions _gemm_scratch with _WorkerScratch when intervals are
-        # disjoint (codegen.py); codegen validates the exact final byte count.
-        return max(pooled, union_bytes)
-    return pooled + union_bytes
-
-
-def _selection_projected_shared_memory(selection: BodySelectionPlan) -> int:
-    pooled = _pooled_bytes([selected.body for selected in selection.selections])
-    if pooled is None:
-        return 0
-    union_bytes = max(
-        (
-            selected.resources.shared_memory_bytes
-            for selected in selection.selections
-            if not selected.body.scratch.pool
-        ),
-        default=0,
-    )
-    if union_bytes > 40 * 1024 and all(
-        b.scratch.pool_mode == "max"
-        for b in (s.body for s in selection.selections)
-        if b.scratch.pool
-    ):
-        return max(pooled, union_bytes)
-    return pooled + union_bytes

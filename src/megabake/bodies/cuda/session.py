@@ -15,7 +15,7 @@ from ...codegen import GeneratedCuTeModule
 from ...diagnostics import CompilerDiagnostic, CompilerError
 from ...graph import ComputeGraph
 from ...plan import KernelPlan
-from ...runtime import (
+from .runtime import (
     DYNAMIC_ADDRESS_RING,
     make_ready,
     register_stall_region,

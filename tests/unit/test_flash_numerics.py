@@ -17,7 +17,7 @@ from megabake.bodies.cuda.sm90.flash_attention import (
     flash_numerics_rejection,
     flash_tile_n,
 )
-from megabake.device import load_spec
+from megabake.bodies.cuda.device import load_spec
 from megabake.ops.attention import FLEX_NUMERICS, HF_EAGER_NUMERICS, SDPA_NUMERICS
 
 FLASH_SPEC = {

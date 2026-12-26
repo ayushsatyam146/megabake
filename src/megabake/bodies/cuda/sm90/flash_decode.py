@@ -1,36 +1,17 @@
 """FlashAttention's CuTe-DSL Hopper forward kernel as a MegaBake decode body.
 
-The upstream kernel (``flash_attn/cute/flash_fwd_sm90.py``,
-vendored unmodified but for import paths) is a whole kernel: it allocates its
-shared memory, launches one CTA per work tile, splits registers between a
-producer and MMA warpgroups with ``setmaxnreg``, and syncs the whole thread
-block to start its pipelines. Inside the persistent megakernel none of that
-holds: a phase body runs on the two body warpgroups (256 threads) of a CTA
-that also holds the GEMM producer warpgroup, borrows shared memory, gets its
-work as ``block, block + workers, ...``, and reads a different KV cache per
-layer.
-
-``FlashDecodeSm90`` keeps FlashAttention's mainloop, online softmax, PackGQA
-Q load and O store as they are (``mma``, ``epilogue``, ``PackGQA``,
-``Softmax``) and replaces only the kernel shell:
-
-- ``prepare`` (host, inside ``launch``): ``__call__``'s setup for one decode
-  configuration, and K/V TMA descriptor templates. Q and O take
-  FlashAttention's non-TMA paths, so they need no descriptors.
-- ``run`` (device, per phase): ``kernel`` without ``setmaxnreg`` and without
-  the thread-block sync; shared memory from caller pointers; the layer's K and
-  V descriptors written by one warp into a CTA-private global slot
-  (``update_tma_descriptor``); work from ``MegakernelItemScheduler``.
-- ``load``: upstream ``load`` cut to the non-paged TMA K/V, cp.async Q path,
-  with each K/V copy naming the layer's descriptor (``tma_desc_ptr``).
-
-Everything here is pure CuTe DSL; no inline PTX.
+Subclasses ``flash_attn.cute.flash_fwd_sm90.FlashAttentionForwardSm90`` (from
+``flash-attn-4``) and replaces its whole-kernel shell so decode attention runs
+as a cooperative megakernel phase with persistent mbarriers, cached TMA
+descriptors, and an optional transposed warp-MMA ``swap_qk`` mainloop for
+narrow GQA groups.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import partial
+from typing import Any
 
 import cutlass
 import cutlass.cute as cute
@@ -337,7 +318,7 @@ def flash_decode_interval_seconds(
     group = max(1, query_heads // kv_heads)
 
     if not choice.use_flash:
-        from ....costmodel import attention_item_seconds
+        from ..costmodel import attention_item_seconds
 
         active = max(1, min(workers, items))
         waves = ceil(items / workers)

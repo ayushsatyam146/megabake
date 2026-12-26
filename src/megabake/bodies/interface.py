@@ -1,9 +1,15 @@
-"""The contract between the planner, codegen and device bodies.
+"""The target-agnostic contract between the core compiler and target backends.
 
-A body provider proposes ``BodyConfig``s for a region and emits the device
-code of the one the planner selects. Providers are grouped by GPU
-generation (``Generation``); ``catalog`` offers a target the generic
-providers plus its generation's.
+A target backend declares its hardware via ``TargetDescriptor`` (or a target-
+specific subclass such as CUDA's ``TargetFacts``) and provides ``BodyProvider``s
+that propose ``BodyConfig``s for semantic regions.
+
+Nothing in this module assumes SIMT warps, CTAs, CUDA, or CuTe:
+- ``MemorySpace`` models arbitrary memory tiers (off-chip HBM, transient GPU
+  shared memory, or persistent 2D-tiled TPU VMEM/CMEM).
+- ``TargetDescriptor`` models arbitrary parallel accelerators (GPUs, TPUs, CPUs).
+- ``SyncEdge`` models point-to-point producer/consumer dependencies lowered by
+  each target backend into grid barriers, atomic turnstiles, or DMA semaphores.
 """
 
 from __future__ import annotations
@@ -22,7 +28,71 @@ AxisExpression = str | int | AxisAffine | DataIndex | ExprIndex
 
 
 @dataclass(frozen=True)
+class MemorySpace:
+    """One addressable memory tier of a target accelerator.
+
+    Examples:
+    - CUDA GPU: ``hbm`` (off-chip, persistent) + ``smem`` (per-SM, transient).
+    - TPU: ``hbm`` (off-chip, persistent) + ``vmem`` (per-core, 16-64 MiB,
+      ``persistent_across_ops=True``, ``supported_layouts=("tiled_8x128",)``).
+    """
+
+    name: str
+    capacity_bytes: int | None = None
+    persistent_across_ops: bool = False
+    supported_layouts: tuple[str, ...] = ("row_major",)
+    alignment_bytes: int = 16
+
+
+@dataclass(frozen=True)
+class TargetDescriptor:
+    """Pure target-agnostic hardware descriptor consumed by core planning,
+    scheduling, and multi-space memory allocation.
+
+    Non-GPU targets (such as a TPU with systolic MXU/VPU cores and persistent
+    VMEM) instantiate ``TargetDescriptor`` directly without declaring warps,
+    CTAs, registers, TMA, or WGMMA.
+    """
+
+    backend: str
+    architecture: str
+    parallel_units: int
+    memory_spaces: Mapping[str, MemorySpace]
+    capabilities: frozenset[str] = frozenset()
+    min_buffer_alignment_bytes: int = 128
+    max_threads_per_unit: int = 1
+
+    @property
+    def worker_count(self) -> int:
+        return self.parallel_units
+
+    @property
+    def leaf_capacity_bytes(self) -> int:
+        on_chip = [
+            space.capacity_bytes
+            for name, space in self.memory_spaces.items()
+            if name != "hbm" and space.capacity_bytes is not None
+        ]
+        return max(on_chip) if on_chip else 0
+
+    @property
+    def max_threads_per_worker(self) -> int:
+        return self.max_threads_per_unit
+
+    def persistent_on_chip_spaces(self) -> tuple[MemorySpace, ...]:
+        """On-chip memory spaces whose allocations can survive across ops
+        (e.g. TPU VMEM/CMEM)."""
+        return tuple(
+            space
+            for name, space in self.memory_spaces.items()
+            if name != "hbm" and space.persistent_across_ops
+        )
+
+
+@dataclass(frozen=True)
 class TargetFacts:
+    """GPU capability record implementing the ``TargetDescriptor`` interface."""
+
     architecture: str
     threads_per_warp: int
     max_threads_per_cta: int
@@ -31,17 +101,16 @@ class TargetFacts:
     multiprocessor_count: int
     supports_tma: bool
     supports_wgmma: bool
-    # Per-thread asynchronous global-to-shared copies (cp.async, sm80+).
     supports_cp_async: bool = True
-    # Warp-level tensor-core MMA (mma.sync m16n8k16, sm80+).
     supports_warp_mma: bool = True
-    # Blackwell's tcgen05 MMA with tensor memory (sm100/sm103).
     supports_tcgen05: bool = False
-    # Alignment of every buffer the storage planner places in global memory.
     min_buffer_alignment_bytes: int = 128
+    backend: str = "cuda"
 
-    # Architecture-neutral names for the planner: a worker is one resident
-    # CTA slot's multiprocessor, its leaf the shared memory one CTA can use.
+    @property
+    def parallel_units(self) -> int:
+        return self.multiprocessor_count
+
     @property
     def worker_count(self) -> int:
         return self.multiprocessor_count
@@ -54,30 +123,90 @@ class TargetFacts:
     def max_threads_per_worker(self) -> int:
         return self.max_threads_per_cta
 
+    @property
+    def capabilities(self) -> frozenset[str]:
+        caps = set()
+        if self.supports_tma:
+            caps.add("tma")
+        if self.supports_wgmma:
+            caps.add("wgmma")
+        if self.supports_cp_async:
+            caps.add("cp_async")
+        if self.supports_warp_mma:
+            caps.add("warp_mma")
+        if self.supports_tcgen05:
+            caps.add("tcgen05")
+        return frozenset(caps)
+
+    @property
+    def memory_spaces(self) -> Mapping[str, MemorySpace]:
+        return {
+            "hbm": MemorySpace(
+                name="hbm",
+                capacity_bytes=None,
+                persistent_across_ops=True,
+                supported_layouts=("row_major",),
+                alignment_bytes=self.min_buffer_alignment_bytes,
+            ),
+            "smem": MemorySpace(
+                name="smem",
+                capacity_bytes=self.max_shared_memory_per_cta,
+                persistent_across_ops=False,
+                supported_layouts=("row_major", "swizzled"),
+                alignment_bytes=16,
+            ),
+        }
+
+    def persistent_on_chip_spaces(self) -> tuple[MemorySpace, ...]:
+        return ()
+
+    def to_descriptor(self) -> TargetDescriptor:
+        return TargetDescriptor(
+            backend=self.backend,
+            architecture=self.architecture,
+            parallel_units=self.multiprocessor_count,
+            memory_spaces=self.memory_spaces,
+            capabilities=self.capabilities,
+            min_buffer_alignment_bytes=self.min_buffer_alignment_bytes,
+            max_threads_per_unit=self.max_threads_per_cta,
+        )
+
+
+TargetSpec = TargetDescriptor | TargetFacts
+
+
+@dataclass(frozen=True)
+class SyncEdge:
+    """Target-agnostic point-to-point dependency edge between two steps.
+
+    Backends lower ``SyncEdge``s into their native synchronization primitives:
+    CUDA lowers them to cooperative grid barriers, per-tile counters, or L0
+    atomic turnstiles; a TPU backend lowers them to async DMA + hardware
+    semaphores.
+    """
+
+    producer_region_id: str
+    consumer_region_id: str
+    value_id: str | None = None
+    granularity: str = "full_tensor"  # "full_tensor" | "tile_slice" | "state_hazard"
+    tile_elements: int = 0
+
 
 @dataclass(frozen=True)
 class SelectionPolicy:
     mode: str = "prefill"
     allow_generic: bool = True
     allow_tuned: bool = True
-    # Large graphs use a table-driven launch: tensors come from a device
-    # address table and TMA GEMM descriptors are written per phase in the
-    # kernel prologue, so bodies must share one GEMM shared-memory layout.
     table_launch: bool = True
-    # Launch-wide choices of the target generation's providers, made once
-    # per graph (``Generation.launch_options``); each generation defines its
-    # own type, and None means its defaults.
+    # Launch-wide choices of the target backend (opaque to core).
     target_options: Any = None
     numerical_policy: str = "source_semantics"
     require_measured: bool = False
-    # The launch's ``device.DeviceTree``: the rates and capacities providers
-    # and the planner decide with. None plans as before the tree existed.
+    # Target device performance profile (opaque to core; CUDA passes DeviceTree).
     device: Any = None
-    # Active decode KV valid length (power-of-two bucket when inferred from
-    # live inputs); None falls back to each cache's static capacity.
+    # Active decode KV valid length inferred from live inputs when available.
     kv_valid_length: int | None = None
-    # Pre-ranked target_options from the generation's autotuner; search_plans
-    # compiles and times them in order after ``target_options``.
+    # Pre-ranked target_options from the target backend's autotuner.
     autotuned_variants: tuple[Any, ...] = ()
 
 
@@ -100,7 +229,6 @@ class SemanticContract:
     numerical_policy: str
     expression_hooks: tuple[str, ...]
     access_effects: Mapping[str, Any]
-    # The region's descriptor (an ``ops`` family) when the body implements one.
     semantics: Semantics | None = None
 
 
@@ -111,6 +239,7 @@ class TensorLayout:
     strides: tuple[int, ...]
     alignment_bytes: int
     shape: tuple[int, ...] | None = None
+    memory_space: str = "hbm"
 
 
 @dataclass(frozen=True)
@@ -126,8 +255,6 @@ class TileContract:
     work_partition: str
     mma_family: str | None
     reduction_tile: tuple[int, ...]
-    # Ways the reduction axis is split across workers (split-K); each split
-    # is a separate work item and partials are combined after the last.
     reduction_splits: int = 1
 
 
@@ -146,23 +273,13 @@ class PipelineContract:
     async_operations: tuple[str, ...]
     drain_rule: str
     descriptors: Mapping[str, str] = field(default_factory=dict)
-    # Bytes per pipeline barrier and per descriptor in the worker's scratch.
     barrier_size_bytes: int = 8
     descriptor_size_bytes: int = 128
 
 
 @dataclass(frozen=True)
 class SyncContract:
-    """How a body takes part in counted (barrier-free) producer/consumer
-    hand-offs inside one barrier interval.
-
-    A producer publishes one release counter per ``publish_block_elements``
-    elements of its output's last axis once they are stored (0: it does not
-    publish). A consumer with ``supports_counted_wait`` can wait on its
-    activation producer's counters instead of a grid barrier: ``"self"`` in
-    its own K loop, ``"ring"`` in the producer warp's B loader (so only when
-    the kernel has the ring). ``required_wait_block``, when nonzero, is the
-    only producer block it can wait on (the ring's 64-column K tiles)."""
+    """Fine-grained producer/consumer hand-off capabilities of a body."""
 
     publish_block_elements: int = 0
     supports_counted_wait: bool = False
@@ -183,13 +300,9 @@ class ScratchContract:
     owner: str
     size_bytes: int
     alignment_bytes: int
-    # A named leaf-memory pool shared by the bodies that declare it, laid out
-    # beside (not inside) the per-phase worker scratch union. "" is the
-    # union. A pool holds one copy of each distinct variant (provider, tile,
-    # cluster, size): summed, or only the largest when every variant in the
-    # pool says "max" (one buffer reused by every variant).
     pool: str = ""
     pool_mode: str = "sum"  # "sum" | "max"
+    memory_space: str = "smem"
 
     def __post_init__(self) -> None:
         if self.pool_mode not in {"sum", "max"}:
@@ -198,27 +311,18 @@ class ScratchContract:
 
 @dataclass(frozen=True)
 class MemoryContract:
-    """Storage aliasing a body supports."""
+    """Storage aliasing and preferred output memory-space contract."""
 
-    # The body accumulates into its output in place, so storage assignment
-    # may give a pure ``residual + accumulator`` output its residual's bytes.
     inplace_output_accumulation: bool = False
+    preferred_output_space: str = "hbm"
 
 
 @dataclass(frozen=True)
 class StagingContract:
-    """How a body takes part in a launch-wide producer ring: a producer
-    that stages the body's operand pages in leaf memory ahead of it.
-
-    A launch has the ring only when no body ``blocks_producer_ring``, every
-    body that ``supports_producer_ring`` names the same ``ring_group``, and
-    the launch's threads per worker are a multiple of
-    ``body_thread_multiple`` and at most ``max_body_threads``."""
+    """Optional launch-wide producer staging contract (opaque to core)."""
 
     supports_producer_ring: bool = False
     blocks_producer_ring: bool = False
-    # The body preloads its operands across the barrier in front of its
-    # interval, so no counted hand-off may drop that barrier.
     ring_group: Any = None
     page_bytes: int = 0
     staged_bytes_per_page: int = 0
@@ -228,19 +332,15 @@ class StagingContract:
 
 @dataclass(frozen=True)
 class RecomputeContract:
-    """Whether every worker may run the body's whole program by itself, so
-    a short interval folds into the next instead of costing a barrier
-    (schedule._fold_small_intervals)."""
+    """Whether every worker may recompute the body locally to avoid a sync."""
 
     allow_worker_recompute: bool = False
-    # Elements one thread covers per tile of a map body.
     elements_per_thread: int = 4
 
 
 @dataclass(frozen=True)
 class WorkContext:
-    """What the cost model knows about one phase when it asks the body's
-    provider for its ``costmodel.Work`` (``BodyProvider.describe_work``)."""
+    """Context passed to ``BodyProvider.describe_work`` during target costing."""
 
     region_id: str
     items: int
@@ -250,13 +350,9 @@ class WorkContext:
     threads_per_worker: int
     tree: Any
     kv_valid_length: int | None = None
-    # A producer stages the launch's ring pages, ``ring_pages`` of them.
     staged: bool = False
     ring_pages: int = 0
-    # The phase runs on every worker (a folded recompute phase).
     every_worker: bool = False
-    # Launch-wide options (``SelectionPolicy.target_options``) for option-aware
-    # work descriptions (Stream-K, hybrid tail, Split-KV, warp-row choices).
     target_options: Any = None
 
 
@@ -289,18 +385,14 @@ class BodyConfig:
     completion: CompletionContract
     evidence: ResourceEvidence
     entrypoint: DeviceEntry = DeviceEntry()
-    # Counted producer/consumer hand-offs (schedule._count_gemm_inputs).
     sync: SyncContract = SyncContract()
     memory: MemoryContract = MemoryContract()
     staging: StagingContract = StagingContract()
     recompute: RecomputeContract = RecomputeContract()
-    # Providers may prioritize a compatible implementation over the default
-    # cost ordering. Zero retains the generic planner's normal ordering.
     selection_priority: int = 0
-    # Inside the planner's default contraction ordering (selection_priority
-    # zero), lower is tried first: a body that should win the shapes it
-    # offers itself for (a warp-row decode contraction) says so here.
     selection_preference: int = 0
+    # Opaque backend-specific payload (e.g. TPU VMEM tiling hints or CUDA metadata).
+    target_payload: Any = None
 
 
 @dataclass(frozen=True)
@@ -316,13 +408,9 @@ class CandidateSet:
 
 
 class GeneratedBody(Protocol):
-    """Device source of one body variant and how its work is iterated."""
-
     source: str
     threads_per_cta: int
     tile_count: int
-    # The difference between consecutive work-iterator entries: tile base
-    # indices step by the elements or rows one tile covers, tile indices by 1.
     work_step: int
     work_iterator_encoding: str
 
@@ -331,9 +419,8 @@ class BodyProvider(Protocol):
     provider_name: str
 
     def get_candidates(
-        self, region: Region, target: TargetFacts, policy: SelectionPolicy
-    ) -> CandidateSet:
-        """Legal configs for the region, or rejections saying why none fit."""
+        self, region: Region, target: TargetSpec, policy: SelectionPolicy
+    ) -> CandidateSet: ...
 
     def emit(
         self,
@@ -341,35 +428,19 @@ class BodyProvider(Protocol):
         config: BodyConfig,
         *,
         workers: int | None = None,
-    ) -> GeneratedBody:
-        """The device body of a selected config. ``workers`` is given for
-        table launches, whose bodies may split work across CTAs."""
+    ) -> GeneratedBody: ...
 
-    def widen(self, program: TensorProgram, config: BodyConfig, threads: int) -> BodyConfig:
-        """The config run by CTAs of ``threads`` threads, so every phase of a
-        launch shares one block size."""
-
-    # Optional: ``describe_work(program, config, ctx: WorkContext) ->
-    # costmodel.Work``, the cost model's view of one phase of the body.
-    # Providers without it are costed as generic latency-bound work
-    # (``catalog.describe_work``).
+    def widen(self, program: TensorProgram, config: BodyConfig, threads: int) -> BodyConfig: ...
 
 
 @dataclass(frozen=True)
 class Generation:
-    """The providers a GPU generation adds to the generic ones."""
+    """Providers and tuning hooks for one hardware architecture family."""
 
     architectures: frozenset[str]
     providers: tuple[BodyProvider, ...]
-    # The ``SelectionPolicy.target_options`` of a graph:
-    # (graph, table_launch, device tree or None).
     launch_options: Callable[[ComputeGraph, bool, Any], Any] | None = None
-    # Alternatives to a graph's launch options a timed search also tries:
-    # (options, graph, workers) -> options; empty when there are none.
     option_variants: Callable[[Any, ComputeGraph, int], tuple[Any, ...]] | None = None
-    # Optional compile-time shape-class explorer returning ranked
-    # target_options tuples for measured plan search:
-    # (graph, target, policy, example_inputs) -> tuple[options, ...].
     autotune_options: Callable[..., tuple[Any, ...]] | None = None
 
 
@@ -386,8 +457,7 @@ def widened_participants(config: BodyConfig, threads: int) -> ParticipantContrac
 
 
 def access_effects(program: TensorProgram) -> dict[str, Any]:
-    """The values a body reads and writes for ``program``: its store, and the
-    inputs its absorbed scatters write in place."""
+    """The values a body reads and writes for ``program``."""
     return {
         "reads": tuple(load.value_id for load in program.loads),
         "writes": tuple(
@@ -405,7 +475,7 @@ class InvalidBodyConfig(ValueError):
 
 def validate_body_config(
     config: BodyConfig,
-    target: TargetFacts | None = None,
+    target: TargetSpec | None = None,
     policy: SelectionPolicy | None = None,
 ) -> None:
     if policy is not None and policy.mode not in {"prefill", "decode"}:
@@ -452,10 +522,12 @@ def validate_body_config(
         or participants.waiting_threads > participants.participating_threads
     ):
         raise InvalidBodyConfig("body waiting threads are outside the participant set")
-    if participants.registers_per_thread <= 0:
+    if participants.registers_per_thread < 0:
+        raise InvalidBodyConfig("body register requirement must be nonnegative")
+    if isinstance(target, TargetFacts) and participants.registers_per_thread <= 0:
         raise InvalidBodyConfig("body register requirement must be positive")
     if not participants.warp_roles:
-        raise InvalidBodyConfig("body must declare warp roles")
+        raise InvalidBodyConfig("body must declare participant roles")
     if config.pipeline.stage_count <= 0:
         raise InvalidBodyConfig("body must declare at least one pipeline stage")
     if config.scratch.size_bytes < 0 or config.scratch.alignment_bytes <= 0:
@@ -464,17 +536,18 @@ def validate_body_config(
         raise InvalidBodyConfig("body must declare output and scratch completion rules")
 
     if target is not None:
-        if participants.participating_threads > target.max_threads_per_cta:
+        if participants.participating_threads > target.max_threads_per_worker:
             raise InvalidBodyConfig("body requires more threads than the target allows")
-        if participants.registers_per_thread > target.max_registers_per_thread:
-            raise InvalidBodyConfig("body requires more registers than the target allows")
-        if config.scratch.size_bytes > target.max_shared_memory_per_cta:
-            raise InvalidBodyConfig("body requires more shared memory than the target allows")
-        if (
-            len(participants.warp_roles)
-            != participants.participating_threads // target.threads_per_warp
-        ):
-            raise InvalidBodyConfig("body warp roles do not match participating threads")
+        if config.scratch.size_bytes > target.leaf_capacity_bytes:
+            raise InvalidBodyConfig("body requires more on-chip shared memory than the target allows")
+        if isinstance(target, TargetFacts):
+            if participants.registers_per_thread > target.max_registers_per_thread:
+                raise InvalidBodyConfig("body requires more registers than the target allows")
+            if (
+                len(participants.warp_roles)
+                != participants.participating_threads // target.threads_per_warp
+            ):
+                raise InvalidBodyConfig("body warp roles do not match participating threads")
 
     if policy is not None and config.semantic.numerical_policy != policy.numerical_policy:
         raise InvalidBodyConfig("body numerical policy does not match the selection policy")

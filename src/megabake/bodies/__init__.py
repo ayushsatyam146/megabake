@@ -1,49 +1,37 @@
-from .catalog import get_candidates
-from .cuda.generic import (
-    GeneratedContractionBody,
-    GeneratedMapBody,
-    GeneratedReductionBody,
-    UnsupportedContractionBody,
-    UnsupportedMapBody,
-    UnsupportedReductionBody,
-    emit_contraction_body,
-    emit_map_body,
-    emit_reduction_body,
-)
-from .cuda.sm90.attention import (
-    GeneratedAttentionBody,
-    UnsupportedAttentionBody,
-    emit_attention_body,
-)
-from .cuda.sm90.gemm import gemm_candidates
+"""Target-agnostic body contracts and backend registry exports."""
+
+from .backend import KernelResources, RuntimeSession, TargetBackend, UnsupportedTarget
+from .catalog import get_candidates, register_backend, registered_backends, unregister_backend
 from .interface import (
     BodyConfig,
     CandidateSet,
     InvalidBodyConfig,
+    MemorySpace,
     SelectionPolicy,
+    SyncEdge,
+    TargetDescriptor,
     TargetFacts,
+    TargetSpec,
     validate_body_config,
 )
 
 __all__ = [
     "BodyConfig",
     "CandidateSet",
-    "GeneratedAttentionBody",
-    "GeneratedContractionBody",
-    "GeneratedMapBody",
-    "GeneratedReductionBody",
     "InvalidBodyConfig",
+    "KernelResources",
+    "MemorySpace",
+    "RuntimeSession",
     "SelectionPolicy",
+    "SyncEdge",
+    "TargetBackend",
+    "TargetDescriptor",
     "TargetFacts",
-    "UnsupportedAttentionBody",
-    "UnsupportedContractionBody",
-    "UnsupportedMapBody",
-    "UnsupportedReductionBody",
-    "emit_attention_body",
-    "emit_contraction_body",
-    "emit_map_body",
-    "emit_reduction_body",
-    "gemm_candidates",
+    "TargetSpec",
+    "UnsupportedTarget",
     "get_candidates",
+    "register_backend",
+    "registered_backends",
+    "unregister_backend",
     "validate_body_config",
 ]

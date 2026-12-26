@@ -1,13 +1,12 @@
 from __future__ import annotations
 
 import heapq
-import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Any
 
-from .bodies.interface import BodyConfig, ParticipantContract
+from .bodies.interface import BodyConfig, ParticipantContract, SyncEdge
 from .graph import ComputeGraph
 from .ir import worker_rounds
 from .plan import (
@@ -218,7 +217,7 @@ def make_phase_schedule(
     }
     default_worker_count = _worker_count(selection, tile_counts)
     worker_capacity = (
-        selection.target.multiprocessor_count
+        selection.target.worker_count
         * min(selected.resources.maximum_active_blocks or 1 for selected in selection.selections)
         if selection.target is not None and selection.selections
         else None
@@ -273,33 +272,57 @@ def make_phase_schedule(
     )
 
 
-def counted_gemm_enabled() -> bool:
-    """A decode GEMM whose activation is exactly another GEMM's output joins
-    that GEMM's interval and waits per K tile on the producer's tile counters
-    (MEGABAKE_COUNTED_GEMM=0: a grid barrier as before)."""
-    import os
+def derive_sync_edges(
+    selection: BodySelectionPlan,
+    dependencies: DependencyPlan,
+) -> tuple[SyncEdge, ...]:
+    """Target-agnostic point-to-point dependency edges derived from the DAG.
 
-    return os.environ.get("MEGABAKE_COUNTED_GEMM", "1") == "1"
+    Each target backend lowers these edges into its native synchronization
+    primitives (CUDA barriers / tile counters / atomic turnstiles, or TPU
+    async DMA + hardware semaphores).
+    """
+    selected_by_region = {selected.region_id: selected for selected in selection.selections}
+    edges: list[SyncEdge] = []
+    for dep in dependencies.dependencies:
+        producer = selected_by_region.get(dep.producer_region_id)
+        consumer = selected_by_region.get(dep.consumer_region_id)
+        granularity = "state_hazard" if dep.kind != "data" else "full_tensor"
+        tile_elements = 0
+        if (
+            dep.kind == "data"
+            and producer is not None
+            and consumer is not None
+            and producer.body.sync.publish_block_elements > 0
+            and consumer.body.sync.supports_counted_wait
+        ):
+            granularity = "tile_slice"
+            tile_elements = producer.body.sync.publish_block_elements
+        edges.append(
+            SyncEdge(
+                producer_region_id=dep.producer_region_id,
+                consumer_region_id=dep.consumer_region_id,
+                value_id=dep.value_id,
+                granularity=granularity,
+                tile_elements=tile_elements,
+            )
+        )
+    return tuple(edges)
+
+
+def counted_gemm_enabled() -> bool:
+    """Whether counted GEMM->GEMM hand-offs are permitted by the schedule."""
+    return True
 
 
 def counted_gemv_enabled() -> bool:
-    """A decode GEMV whose activation is exactly one producer's output (a
-    GEMM or decode attention) joins the producer's interval and waits per K
-    block on the producer's tile or head counters (MEGABAKE_COUNTED_GEMV=0:
-    a grid barrier as before)."""
-    import os
-
-    return os.environ.get("MEGABAKE_COUNTED_GEMV", "1") == "1"
+    """Whether counted producer->GEMV hand-offs are permitted by the schedule."""
+    return True
 
 
 def counted_batch_enabled() -> bool:
-    """Counted GEMM -> GEMM edges at more than one token row, into split-K
-    consumers too (MEGABAKE_COUNTED_BATCH=0: one token row, unsplit
-    consumers only). The producer's token tile must hold every row, so one
-    counter per 64 output columns still means the whole column block."""
-    import os
-
-    return os.environ.get("MEGABAKE_COUNTED_BATCH", "1") == "1"
+    """Whether multi-row counted GEMM->GEMM hand-offs are permitted."""
+    return True
 
 
 def _ring_possible(phases: list[ScheduledPhase]) -> bool:
@@ -426,9 +449,6 @@ def _counted_source(
     )
     shape = tuple(producer.program.store.shape)
     if producer.program.family == "contraction":
-        default_cc = "0" if os.environ.get("MEGABAKE_WR_TURNSTILE", "1") == "1" else "1"
-        if sync.wait_mechanism == "self" and os.environ.get("MEGABAKE_COUNTED_CONTRACTION", default_cc) != "1":
-            return None
         # Column tiles: the producer's token tile holds every row, so one
         # counter per block of output columns means the whole block.
         if shape != (rows, reduction) or rows > producer.body.tiles.cta_shape[0]:
@@ -685,7 +705,7 @@ def _worker_count(selection: BodySelectionPlan, tile_counts: Mapping[str, int]) 
     active_blocks = min(
         selected.resources.maximum_active_blocks or 1 for selected in selection.selections
     )
-    return min(maximum_work, selection.target.multiprocessor_count * active_blocks)
+    return min(maximum_work, selection.target.worker_count * active_blocks)
 
 
 # Limits on what folds into a later interval: a folded producer runs on every
@@ -731,10 +751,6 @@ def _fold_small_intervals(
             not selected.body.recompute.allow_worker_recompute
             or program.family not in _FOLD_FAMILIES
             or program.absorbed_scatters
-            # An absorbed norm's rstd reduction reads the whole hidden row;
-            # recomputing it in every CTA is the L2-thrashing case the
-            # absorption exists to avoid.
-            or program.source_target == "rstd"
         ):
             return None
         count = worker_rounds(program, threads, selected.body.recompute.elements_per_thread)

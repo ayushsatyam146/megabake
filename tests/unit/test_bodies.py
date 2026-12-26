@@ -11,13 +11,15 @@ from megabake.bodies import (
     InvalidBodyConfig,
     SelectionPolicy,
     TargetFacts,
+    validate_body_config,
+)
+from megabake.bodies.catalog import get_candidates
+from megabake.bodies.cuda.generic import (
     UnsupportedContractionBody,
     emit_contraction_body,
     emit_map_body,
     emit_reduction_body,
-    validate_body_config,
 )
-from megabake.bodies.catalog import get_candidates
 from megabake.bodies.cuda.sm90.gemm import gemm_candidates
 from megabake.frontend import prepare_fx_graph
 from megabake.graph import Region, import_fx

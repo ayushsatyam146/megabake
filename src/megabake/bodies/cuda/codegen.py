@@ -17,6 +17,7 @@ from typing import Any
 from ..catalog import is_table_gemm, provider, table_gemm
 from .attention_common import attention_input_value_ids
 from .contraction import (
+    WARP_ROW_SINGLE_CHUNK_MAX,
     WARP_ROW_VECTORS,
     _post_code,
     _reduction_size,
@@ -53,7 +54,7 @@ from ..interface import (
 from ...graph import DTYPE_BYTES
 from ...memory import _round_up, verify_plan
 from ...plan import KernelPlan, SelectedBody, TensorBufferLayout
-from ...runtime import (
+from .runtime import (
     CTA_TIMER,
     CTA_TIMER_PHASES,
     CTA_TIMER_STRIDE,
@@ -172,7 +173,7 @@ def _emit_table_module(
     target_options = getattr(plan.selection, "target_options", None)
     device_tree = plan.mapping.tree if plan.mapping is not None else None
     if device_tree is None and target is not None:
-        from ...device import tree_for_target
+        from .device import tree_for_target
 
         try:
             device_tree = tree_for_target(target)
@@ -478,7 +479,7 @@ def _emit_table_module(
                 if contraction_paired(prog) or len(prog.loads) != 2:
                     continue
                 red = _reduction_size(prog)
-                if _x_elements(red, WARP_ROW_VECTORS) > _x_chunk(256 * WARP_ROW_VECTORS):
+                if red > WARP_ROW_SINGLE_CHUNK_MAX or red % 8:
                     continue
                 x_slot = _tensor_argument_index(
                     tensor_arguments,
@@ -1637,6 +1638,33 @@ def _emit_table_module(
             continue
         phase_rows[index] = (*row[:2], offset % plan.launch.grid_size, *row[3:])
         offset += phase_tiles[index]
+    def _has_physical_war_hazard(
+        cur_end_index: int,
+        non_waiting_phase_indices: set[int],
+    ) -> bool:
+        """True if any non-waiting phase after ``cur_end_index`` writes to
+        physical workspace bytes reused from an allocation released at
+        ``cur_end_index + 1`` (prevents WAR races when deleting a grid barrier)."""
+        if not non_waiting_phase_indices:
+            return False
+        released = [
+            (a.offset_bytes, a.offset_bytes + a.size_bytes)
+            for a in plan.storage.workspace
+            if a.lifetime.end_phase == cur_end_index + 1
+        ]
+        if not released:
+            return False
+        written = [
+            (a.offset_bytes, a.offset_bytes + a.size_bytes)
+            for a in plan.storage.workspace
+            if a.lifetime.start_phase in non_waiting_phase_indices
+        ]
+        for r_start, r_end in released:
+            for w_start, w_end in written:
+                if r_start < w_end and w_start < r_end:
+                    return True
+        return False
+
     # Producer-only RMSNorm -> QuackGemmSm90 turnstile: drop the grid barrier
     # between a lone multi-row reduction (rows <= workers) and a following
     # interval whose active phases are all quack_sm90 GEMMs reading its output
@@ -1738,7 +1766,9 @@ def _emit_table_module(
                     if any(_root_storage(tensor_arguments[s]) == norm_storage for s in p_slots):
                         independent_ok = False
                         break
-            if not independent_ok:
+            if not independent_ok or _has_physical_war_hazard(
+                i, {p.index for p in non_readers}
+            ):
                 continue
             num_turnstiles += 1
             turnstile_signals[i] = num_turnstiles
@@ -1913,7 +1943,14 @@ def _emit_table_module(
                     elif _phase_storages(r_pos, p_other) & prod_outs:
                         ok = False
                         break
-                if ok:
+                if ok and not _has_physical_war_hazard(
+                    cur_e,
+                    {
+                        p_other.index
+                        for _, p_other in rest_nxt
+                        if p_first.region_id not in p_other.counted
+                    },
+                ):
                     num_turnstiles += 1
                     turnstile_signals[sig_pos] = num_turnstiles
                     turnstile_waits[p_first.index] = num_turnstiles
@@ -1933,7 +1970,9 @@ def _emit_table_module(
                     if _phase_storages(r_pos, p_other) & prod_outs:
                         ok = False
                         break
-                if ok:
+                if ok and not _has_physical_war_hazard(
+                    cur_e, {p_other.index for _, p_other in rest_nxt}
+                ):
                     num_turnstiles += 1
                     turnstile_signals[sig_pos] = num_turnstiles
                     turnstile_waits[p_first.index] = num_turnstiles

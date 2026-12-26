@@ -189,12 +189,12 @@ def _write_workspace(path: Path, compiled: Any) -> None:
             f"{item.value_id}  producer={item.producer_region_id}  "
             f"lifetime={lifetime}"
         )
-    for state in storage.state:
-        lines.append(
-            f"state K={state.key_cache_value_id} V={state.value_cache_value_id} "
-            f"len={state.valid_length_value_id} capacity={state.capacity} "
-            f"reads={state.read_range} writes={state.write_range}"
-        )
+    for binding in storage.bindings:
+        if binding.storage_id != binding.value_id:
+            lines.append(
+                f"alias {binding.value_id} -> {binding.storage_id} "
+                f"(offset={binding.offset_bytes}, kind={binding.kind})"
+            )
     path.write_text("\n".join(lines) + "\n")
 
 

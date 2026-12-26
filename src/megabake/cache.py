@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import hashlib
-import os
 import json
 import platform
 import threading
@@ -14,7 +13,6 @@ import torch
 
 from .graph import ComputeGraph
 from .plan import BodySelectionPlan, KernelPlan
-from .runtime import PHASE_TIMER_SLOTS, stall_inject_phase, stall_timeout_ns
 
 if TYPE_CHECKING:
     from .frontend import CaptureContext
@@ -72,20 +70,9 @@ def make_plan_key(
         "context": _context_data(context),
         "scheduler": scheduler,
         "toolchain": dict(toolchain or {}) or _toolchain_versions(),
-        # Timed kernels write stamps past the barrier state of an untimed buffer.
-        "phase_timer_slots": PHASE_TIMER_SLOTS,
-        # Stall checks (X0.3) are compiled in or out when the kernel is generated.
-        "stall_timeout_ns": stall_timeout_ns(),
-        "stall_inject": stall_inject_phase(),
-        # The device tree's digest: the planner's choices follow its numbers.
         "device": device,
         "kv_valid_length": kv_valid_length,
-        "counted_batch": os.environ.get("MEGABAKE_COUNTED_BATCH", "1"),
-        # Counted GEMMs change the schedule's barriers.
-        "counted_gemm": os.environ.get("MEGABAKE_COUNTED_GEMM", "1"),
-        # Counted GEMVs drop the barriers before o and down projections.
-        "counted_gemv": os.environ.get("MEGABAKE_COUNTED_GEMV", "1"),
-        # Generation-time knobs and toolchain of the target's backend.
+        # Target-backend toolchain versions, timers, stall hooks, and knobs.
         "backend": _backend_data(plan),
     }
     encoded = json.dumps(

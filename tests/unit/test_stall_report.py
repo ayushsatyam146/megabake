@@ -1,6 +1,6 @@
 import numpy as np
 
-from megabake.runtime import STALL_WORDS, format_stall_report, stall_records
+from megabake.bodies.cuda.runtime import STALL_WORDS, format_stall_report, stall_records
 
 
 def _region(workers, rows):

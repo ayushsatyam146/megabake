@@ -1,7 +1,7 @@
 from dataclasses import replace
 
-from megabake.device import load_spec, with_measurements
-from megabake.machine import DeviceFingerprint, MachineModel
+from megabake.bodies.cuda.device import load_spec, with_measurements
+from megabake.bodies.cuda.machine import DeviceFingerprint, MachineModel
 
 
 def _model() -> MachineModel:

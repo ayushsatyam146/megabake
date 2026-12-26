@@ -54,7 +54,7 @@ from benchmarks.backend_compare import (
 from megabake import compiler, make_backend
 from megabake.bodies.catalog import is_table_gemm, table_gemm, tuner_for_device
 from megabake.bodies.cuda.sm90.gemm import split_k
-from megabake.runtime import (
+from megabake.bodies.cuda.runtime import (
     CTA_TIMER_STRIDE,
     GRID_TIMER_SLOTS,
     PHASE_TIMER_SLOTS,
@@ -570,7 +570,7 @@ def main() -> None:
         if args.cta:
             report["cta"] = cta_profile(callable_, compiled, run, args.calls)
             if args.sol:
-                from megabake.machine import machine_model
+                from megabake.bodies.cuda.machine import machine_model
 
                 # Every profiled call attends over the context and its new key.
                 valid = args.context + 1 if args.mode == "decode" else None

@@ -4,7 +4,6 @@ import collections
 import copy
 import functools
 import math
-import os
 import sys
 import threading
 import time
@@ -18,7 +17,7 @@ from typing import Any
 import torch
 from torch.utils import _pytree as pytree
 
-from .bodies import SelectionPolicy, TargetFacts
+from .bodies import SelectionPolicy, TargetSpec
 from .bodies.backend import UnsupportedTarget
 from .bodies.catalog import (
     autotune_options,
@@ -26,11 +25,13 @@ from .bodies.catalog import (
     backend_for_device,
     backend_for_inputs,
     backend_for_target,
+    device_profile,
     launch_options,
+    should_autotune,
+    update_emitted_plan,
 )
 from .cache import PlanCache, make_plan_key
-from .codegen import GeneratedCuTeModule, emit_cute
-from .device import device_tree
+from .codegen import GeneratedKernelModule, emit_kernel
 from .diagnostics import CompilerDiagnostic, CompilerError
 from .frontend import CaptureContext, PreparedFX
 from .graph import ComputeGraph, import_fx
@@ -44,13 +45,12 @@ from .plan import (
     SearchBudget,
     search_plans,
 )
-from .planner import enumerate_body_selections, with_emitted_staging
+from .planner import enumerate_body_selections
 from .regions import form_regions
 from .runtime import (
     RuntimeAdmission,
     admit_runtime,
     execute_phase_plan,
-    plan_with_tree,
 )
 
 
@@ -92,7 +92,7 @@ def _semantic_diagnostic(graph: ComputeGraph) -> CompilerDiagnostic | None:
 
 def _preflight_complete_plan(
     graph: ComputeGraph,
-    target: TargetFacts,
+    target: TargetSpec,
     policy: SelectionPolicy | None,
 ) -> None:
     # One structurally complete plan proves existence; the measured search
@@ -147,7 +147,7 @@ class CompiledResources:
 @dataclass(frozen=True)
 class CompiledKernel:
     plan: KernelPlan
-    generated: GeneratedCuTeModule
+    generated: GeneratedKernelModule
     compiled: Any
     resources: CompiledResources
     admission: RuntimeAdmission
@@ -161,11 +161,6 @@ class CompiledKernel:
 class CallableTrace:
     workload_kernel_launches: int
     recurring_gpu_operations: tuple[tuple[str, int], ...]
-
-
-# CUDA kernel parameters are limited to 32 KiB; used to decide whether a
-# graph is large enough to trigger automatic autotuning sweeps.
-_TABLE_LAUNCH_PARAMETER_BYTES = 24_000
 
 
 # A measured candidate must match the captured reference within this
@@ -455,7 +450,7 @@ def _infer_kv_valid_length(graph: ComputeGraph, example_inputs: Sequence[Any]) -
 def compile_post_grad(
     prepared: PreparedFX,
     *,
-    target: TargetFacts | None = None,
+    target: TargetSpec | None = None,
     policy: SelectionPolicy | None = None,
     output_dir: Path | str | None = None,
     search_budget: SearchBudget | int | None = None,
@@ -475,38 +470,22 @@ def compile_post_grad(
         )
     kv_bucket = _infer_kv_valid_length(graph, prepared.example_inputs)
     if policy is None:
-        # The device tree the launch is planned with: measured on this GPU if
-        # tools/calibrate.py has run, else the spec tree of its family.
-        tree = device_tree(selected_target) if plan_with_tree() else None
+        profile = device_profile(selected_target)
         policy = SelectionPolicy(
             mode=prepared.context.mode,
             table_launch=True,
             target_options=launch_options(
-                graph, selected_target, True, tree, kv_valid_length=kv_bucket
+                graph, selected_target, True, profile, kv_valid_length=kv_bucket
             ),
-            device=tree,
+            device=profile,
             kv_valid_length=kv_bucket,
         )
-    env_auto = os.environ.get("MEGABAKE_AUTOTUNE")
-    has_measured_tree = policy.device is not None and policy.device.measured
-    is_real_table = bool(
-        policy.table_launch
-        and (
-            len(graph.ops) > 200
-            or sum(
-                8 + 16 * len(v.shape)
-                for v in graph.values.values()
-                if v.shape is not None
-            )
-            > _TABLE_LAUNCH_PARAMETER_BYTES
-        )
+    should_autotune_flag = should_autotune(
+        graph,
+        selected_target,
+        policy,
+        requested=None if autotune == "auto" else bool(autotune),
     )
-    if env_auto == "0" or autotune is False:
-        should_autotune = False
-    elif env_auto == "1" or autotune is True:
-        should_autotune = bool(policy.table_launch and has_measured_tree)
-    else:
-        should_autotune = bool(is_real_table and has_measured_tree)
     if isinstance(search_budget, int):
         if search_budget < 1:
             raise ValueError("search budget must be positive")
@@ -549,10 +528,10 @@ def compile_post_grad(
         )
 
     def compile_selected() -> CompiledKernel:
-        _preflight_complete_plan(graph, selected_target, policy)
         effective_policy = policy
         effective_budget = budget
-        if should_autotune:
+        if should_autotune_flag:
+            _preflight_complete_plan(graph, selected_target, policy)
             ranked_options = autotune_options(
                 graph, selected_target, effective_policy, prepared.example_inputs
             )
@@ -766,7 +745,7 @@ def compile_plan(
         current_plan = plan
         seen_workers = {current_plan.launch.grid_size}
         for _ in range(4):
-            generated = emit_cute(current_plan, output_dir, table=True)
+            generated = emit_kernel(current_plan, output_dir, table=True)
             module = _load_generated_module(generated)
             backend = backend_for_target(current_plan.target)
             max_active_clusters = backend.max_active_clusters(generated)
@@ -824,14 +803,7 @@ def compile_plan(
                 ),
             )
             if current_plan.mapping is not None:
-                # The mapping as emitted: codegen fits the producer's ring to
-                # the shared memory it has, and may drop the producer.
-                # (A quack launch keeps an idle producer warpgroup: no ring.)
-                current_plan = with_emitted_staging(
-                    current_plan,
-                    generated.launch.producer_warp and generated.launch.ring_pages > 0,
-                    generated.launch.ring_pages,
-                )
+                current_plan = update_emitted_plan(current_plan, generated)
             try:
                 admission = admit_runtime(current_plan)
             except Exception as error:
@@ -1123,8 +1095,8 @@ def bind_callable(
 
 
 def _post_grad_graph(
-    prepared: PreparedFX, target: TargetFacts | None
-) -> tuple[ComputeGraph, TargetFacts]:
+    prepared: PreparedFX, target: TargetSpec | None
+) -> tuple[ComputeGraph, TargetSpec]:
     try:
         graph = import_fx(prepared.graph, prepared.context)
         graph = form_regions(canonicalize_semantics(graph))
@@ -1227,21 +1199,26 @@ def _make_plan_evaluator(
                         ),
                     )
             timer = backend_for_target(compiled.plan.target)
+            samples_count = 1 if budget.max_compilations == 1 else budget.timing_samples
             complete_samples, device_samples = timer.time_call_samples(
                 executable,
                 prepared.example_inputs,
-                budget.timing_samples,
+                samples_count,
             )
-            verification_samples, _ = timer.time_call_samples(
-                executable, prepared.example_inputs, 1
-            )
-            isolated_samples = _isolated_kernel_samples(
-                compiled,
-                prepared.context,
-                prepared.example_inputs,
-                budget.timing_samples,
-                reset_state,
-            )
+            if budget.max_compilations == 1:
+                verification_samples = complete_samples[:1]
+                isolated_samples = device_samples
+            else:
+                verification_samples, _ = timer.time_call_samples(
+                    executable, prepared.example_inputs, 1
+                )
+                isolated_samples = _isolated_kernel_samples(
+                    compiled,
+                    prepared.context,
+                    prepared.example_inputs,
+                    budget.timing_samples,
+                    reset_state,
+                )
             return PlanMeasurement(
                 compiled=compiled,
                 resources=compiled.resources,
@@ -1262,7 +1239,7 @@ def _make_plan_evaluator(
 
 def _search_scheduler(
     graph: ComputeGraph,
-    target: TargetFacts,
+    target: TargetSpec,
     policy: Any | None,
     budget: SearchBudget,
     prepared: PreparedFX,
@@ -1416,15 +1393,15 @@ def _reject_invalid_plan(plan: KernelPlan) -> None:
         ) from error
 
 
-def _target_facts(device: torch.device) -> TargetFacts:
-    """The ``TargetFacts`` of ``device``, probed by its backend."""
+def _target_facts(device: torch.device) -> TargetSpec:
+    """The target descriptor/facts of ``device``, probed by its backend."""
     try:
         return backend_for_device(device).probe_target(device)
     except UnsupportedTarget as error:
         raise UnsupportedCompiler(str(error)) from error
 
 
-def target_facts_for(architecture: str, **facts: Any) -> TargetFacts:
+def target_facts_for(architecture: str, **facts: Any) -> TargetSpec:
     """The ``TargetFacts`` of a named target architecture."""
     try:
         return backend_for_architecture(architecture).target_facts_for(architecture, **facts)
@@ -1581,7 +1558,7 @@ def _validate_data_indices(plan: KernelPlan, inputs: Mapping[str, torch.Tensor])
                     )
 
 
-def _load_generated_module(generated: GeneratedCuTeModule) -> Any:
+def _load_generated_module(generated: GeneratedKernelModule) -> Any:
     spec = spec_from_file_location(generated.module_name, generated.source_path)
     if spec is None or spec.loader is None:
         raise CompilerError(
@@ -1600,7 +1577,7 @@ def _load_generated_module(generated: GeneratedCuTeModule) -> Any:
 def _query_resources(
     compiled: Any,
     plan: KernelPlan,
-    generated: GeneratedCuTeModule,
+    generated: GeneratedKernelModule,
     threads: int,
     dynamic_shared_bytes: int,
     device: Any = None,

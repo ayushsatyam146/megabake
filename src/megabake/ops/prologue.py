@@ -51,11 +51,7 @@ class _Unmappable(Exception):
 
 
 def candidates(graph: ComputeGraph) -> tuple[RegionCandidate, ...]:
-    """MEGABAKE_REDUCTION_PROLOGUE=0 offers none."""
-    import os
-
-    if os.environ.get("MEGABAKE_REDUCTION_PROLOGUE", "1") != "1":
-        return ()
+    """Recognize single-use elementwise chains feeding a reduction's combine."""
     return tuple(
         candidate
         for operation in graph.ops.values()

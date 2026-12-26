@@ -380,6 +380,18 @@ def generic_work(
     )
 
 
+def generic_phase_work(program: object, config: object, ctx: object, rounds: int | None = None) -> Work:
+    """A phase as ``generic_work``: ``rounds`` rounds of dependent memory latency."""
+    return generic_work(
+        ctx.region_id,
+        ctx.tree,
+        items=ctx.items,
+        rounds=ctx.items if rounds is None else rounds,
+        item_bytes=ctx.bytes_moved / ctx.items,
+        every_worker=ctx.every_worker,
+    )
+
+
 # --------------------------------------------------------------------------
 # From a KernelPlan
 
@@ -401,9 +413,9 @@ def plan_intervals(
     default the plan's own staging decision (``plan.mapping``), else no
     staging. Each phase's work comes from its body's provider
     (``catalog.describe_work``)."""
-    from .accounting import phase_traffic
-    from .bodies.catalog import describe_work
-    from .bodies.interface import WorkContext
+    from ...accounting import phase_traffic
+    from ..catalog import describe_work
+    from ..interface import WorkContext
 
     workers = plan.launch.grid_size
     mapping = getattr(plan, "mapping", None)

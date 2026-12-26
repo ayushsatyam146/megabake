@@ -4,7 +4,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
-from .bodies.interface import TargetFacts
+from .bodies.interface import TargetFacts, TargetSpec
 from .graph import DTYPE_BYTES, ComputeGraph
 from .ir import Accumulator, Binary, Cast, Load
 from .plan import (
@@ -39,6 +39,7 @@ class GlobalStorageAssignment:
     alignment_bytes: int
     layout: TensorBufferLayout
     lifetime: StorageLifetime
+    memory_space: str = "hbm"
 
 
 @dataclass(frozen=True)
@@ -50,6 +51,7 @@ class TensorBinding:
     region_ids: tuple[str, ...] = ()
     binding_name: str | None = None
     aliases: tuple[str, ...] = ()
+    memory_space: str = "hbm"
 
     @property
     def boundary(self) -> bool:
@@ -86,10 +88,21 @@ class StoragePlan:
 
     @property
     def workspace_bytes(self) -> int:
+        return self.bytes_for_space("hbm")
+
+    def bytes_for_space(self, space: str) -> int:
         return max(
-            (assignment.offset_bytes + assignment.size_bytes for assignment in self.workspace),
+            (
+                assignment.offset_bytes + assignment.size_bytes
+                for assignment in self.workspace
+                if assignment.memory_space == space
+            ),
             default=0,
         )
+
+    @property
+    def spaces(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(assignment.memory_space for assignment in self.workspace))
 
     @property
     def worker_scratch_bytes(self) -> int:
@@ -216,6 +229,16 @@ def assign_storage(plan: PhaseSchedule, *, reuse_workspace: bool = True) -> Kern
                 for candidate_id, layout in layouts[region_id][1]
                 if candidate_id == value_id
             )
+            preferred_space = selected.body.memory.preferred_output_space
+            persistent_spaces = {
+                space.name: space for space in selection.target.persistent_on_chip_spaces()
+            }
+            target_space = preferred_space if preferred_space in persistent_spaces else "hbm"
+            space_align = (
+                persistent_spaces[target_space].alignment_bytes
+                if target_space in persistent_spaces
+                else min_alignment
+            )
             readers = (*consumers.get(value_id, ()), *alias_readers.get(value_id, ()))
             workspace_requests.append(
                 _make_workspace_request(
@@ -225,7 +248,8 @@ def assign_storage(plan: PhaseSchedule, *, reuse_workspace: bool = True) -> Kern
                     (source_layout, *consumer_layouts),
                     readers,
                     plan.phases,
-                    min_alignment,
+                    space_align,
+                    memory_space=target_space,
                 )
             )
             bindings.append(
@@ -235,17 +259,26 @@ def assign_storage(plan: PhaseSchedule, *, reuse_workspace: bool = True) -> Kern
                     kind="workspace",
                     layout=source_layout,
                     region_ids=(selected.region_id, *consumers.get(value_id, ())),
+                    memory_space=target_space,
                 )
             )
 
     bindings.extend(_boundary_bindings(selection, layouts))
     bindings = _deduplicate_bindings(bindings)
     worker_scratch = _worker_scratch(plan)
-    offsets, _workspace_bytes = (
-        _allocate_workspace(workspace_requests, min_alignment)
-        if reuse_workspace
-        else _allocate_distinct_workspace(workspace_requests)
+    persistent_limits = {
+        space.name: space.capacity_bytes for space in selection.target.persistent_on_chip_spaces()
+    }
+    offsets, assigned_spaces = _allocate_multi_space_workspace(
+        workspace_requests,
+        min_alignment=min_alignment,
+        reuse_workspace=reuse_workspace,
+        space_capacities=persistent_limits,
     )
+    bindings = [
+        replace(binding, memory_space=assigned_spaces.get(binding.storage_id, binding.memory_space))
+        for binding in bindings
+    ]
     workspace = tuple(
         GlobalStorageAssignment(
             request.storage_id,
@@ -257,6 +290,7 @@ def assign_storage(plan: PhaseSchedule, *, reuse_workspace: bool = True) -> Kern
             request.alignment_bytes,
             request.layout,
             request.lifetime,
+            assigned_spaces[request.storage_id],
         )
         for request in workspace_requests
     )
@@ -340,7 +374,9 @@ def verify_plan(plan: KernelPlan) -> None:
             raise InvalidStorage(f"workspace slice {assignment.storage_id} is misaligned")
         if assignment.size_bytes < assignment.required_bytes:
             raise InvalidStorage(f"workspace slice {assignment.storage_id} is undersized")
-        if assignment.offset_bytes + assignment.size_bytes > plan.storage.workspace_bytes:
+        if assignment.offset_bytes + assignment.size_bytes > plan.storage.bytes_for_space(
+            assignment.memory_space
+        ):
             raise InvalidStorage(f"workspace slice {assignment.storage_id} exceeds workspace")
 
         lifetime = assignment.lifetime
@@ -360,6 +396,8 @@ def verify_plan(plan: KernelPlan) -> None:
 
     for index, left in enumerate(plan.storage.workspace):
         for right in plan.storage.workspace[index + 1 :]:
+            if left.memory_space != right.memory_space:
+                continue
             lifetime_overlap = (
                 left.lifetime.start_phase < right.lifetime.end_phase
                 and right.lifetime.start_phase < left.lifetime.end_phase
@@ -533,6 +571,7 @@ class _WorkspaceRequest:
     alignment_bytes: int
     layout: TensorBufferLayout
     lifetime: StorageLifetime
+    memory_space: str = "hbm"
 
 
 def _make_workspace_request(
@@ -543,6 +582,8 @@ def _make_workspace_request(
     reader_region_ids: tuple[str, ...],
     phases: tuple[ScheduledPhase, ...],
     min_alignment: int = 128,
+    *,
+    memory_space: str = "hbm",
 ) -> _WorkspaceRequest:
     if not layouts:
         raise InvalidStorage(f"workspace value {value_id} has no layout")
@@ -583,7 +624,67 @@ def _make_workspace_request(
             tuple(dict.fromkeys(reader_region_ids)),
             "phase_barrier" if release_phase.barrier is not None else "body_completion",
         ),
+        memory_space,
     )
+
+
+def _allocate_multi_space_workspace(
+    requests: Sequence[_WorkspaceRequest],
+    *,
+    min_alignment: int = 128,
+    reuse_workspace: bool = True,
+    space_capacities: Mapping[str, int | None] = (),
+) -> tuple[dict[str, int], dict[str, str]]:
+    """Allocate each memory space independently; spill on-chip persistent
+    allocations to ``'hbm'`` if a space exceeds its declared capacity."""
+    by_space: dict[str, list[_WorkspaceRequest]] = {}
+    for req in requests:
+        by_space.setdefault(req.memory_space, []).append(req)
+    offsets: dict[str, int] = {}
+    assigned_spaces: dict[str, str] = {}
+    spilled: list[_WorkspaceRequest] = []
+    for space, space_reqs in list(by_space.items()):
+        if space == "hbm":
+            continue
+        cap = dict(space_capacities).get(space)
+        space_offsets, peak = (
+            _allocate_workspace(space_reqs, min_alignment)
+            if reuse_workspace
+            else _allocate_distinct_workspace(space_reqs)
+        )
+        if cap is not None and peak > cap:
+            # Keep largest-fitting subset or spill overflowing requests to HBM.
+            kept: list[_WorkspaceRequest] = []
+            for req in space_reqs:
+                trial = [*kept, req]
+                trial_offsets, trial_peak = (
+                    _allocate_workspace(trial, min_alignment)
+                    if reuse_workspace
+                    else _allocate_distinct_workspace(trial)
+                )
+                if trial_peak <= cap:
+                    kept = trial
+                    space_offsets = trial_offsets
+                else:
+                    spilled.append(replace(req, memory_space="hbm"))
+            for req in kept:
+                offsets[req.storage_id] = space_offsets[req.storage_id]
+                assigned_spaces[req.storage_id] = space
+        else:
+            for req in space_reqs:
+                offsets[req.storage_id] = space_offsets[req.storage_id]
+                assigned_spaces[req.storage_id] = space
+    hbm_reqs = [*by_space.get("hbm", ()), *spilled]
+    if hbm_reqs:
+        hbm_offsets, _ = (
+            _allocate_workspace(hbm_reqs, min_alignment)
+            if reuse_workspace
+            else _allocate_distinct_workspace(hbm_reqs)
+        )
+        for req in hbm_reqs:
+            offsets[req.storage_id] = hbm_offsets[req.storage_id]
+            assigned_spaces[req.storage_id] = "hbm"
+    return offsets, assigned_spaces
 
 
 def _allocate_distinct_workspace(
@@ -854,7 +955,7 @@ def _scratch_phase(phase: ScheduledPhase) -> WorkerScratchPhase:
 
 
 def _launch_requirements(
-    schedule: PhaseSchedule, target: TargetFacts, storage: StoragePlan
+    schedule: PhaseSchedule, target: TargetSpec, storage: StoragePlan
 ) -> LaunchRequirements:
     threads = max(
         (phase.participants.participating_threads for phase in schedule.phases), default=1
@@ -914,8 +1015,8 @@ def _verify_worker_scratch(plan: KernelPlan) -> None:
             or lifetime.release_kind not in {"phase_barrier", "body_completion"}
         ):
             raise InvalidStorage(f"{phase.region_id} scratch lifetime is invalid")
-    if target is not None and worker.size_bytes > target.max_shared_memory_per_cta:
-        raise InvalidStorage("worker scratch exceeds shared-memory capacity")
+    if target is not None and target.leaf_capacity_bytes and worker.size_bytes > target.leaf_capacity_bytes:
+        raise InvalidStorage("worker scratch exceeds on-chip memory capacity")
 
 
 def _verify_launch(plan: KernelPlan) -> None:
@@ -927,16 +1028,16 @@ def _verify_launch(plan: KernelPlan) -> None:
         raise InvalidStorage("launch requirements do not match the target")
     if not plan.storage.worker_scratch:
         raise InvalidStorage("launch is missing worker scratch")
-    if launch.threads_per_block > target.max_threads_per_cta:
-        raise InvalidStorage("launch requires too many threads per CTA")
-    if launch.registers_per_thread > target.max_registers_per_thread:
+    if launch.threads_per_block > target.max_threads_per_worker:
+        raise InvalidStorage("launch requires too many threads per worker")
+    if isinstance(target, TargetFacts) and launch.registers_per_thread > target.max_registers_per_thread:
         raise InvalidStorage("launch requires too many registers per thread")
     if launch.dynamic_shared_memory_bytes != plan.storage.worker_scratch_bytes:
         raise InvalidStorage("launch shared-memory size does not match worker scratch")
     capacity = launch.max_active_blocks_per_sm
     if (
         capacity is not None
-        and launch.required_active_blocks > capacity * target.multiprocessor_count
+        and launch.required_active_blocks > capacity * target.worker_count
     ):
         raise InvalidStorage("launch cannot sustain the required resident workers")
 

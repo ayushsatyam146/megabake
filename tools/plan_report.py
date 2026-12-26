@@ -32,9 +32,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import torch  # noqa: E402
 
 from tools import phase_profile  # noqa: E402  (turns the phase timer on at import)
-from megabake.costmodel import interval_time, plan_bounds, plan_intervals  # noqa: E402
-from megabake.device import DeviceTree, device_tree, with_copy_latency  # noqa: E402
-from megabake.machine import cached_machine_model, save_machine_model  # noqa: E402
+from megabake.bodies.cuda.costmodel import interval_time, plan_bounds, plan_intervals  # noqa: E402
+from megabake.bodies.cuda.device import DeviceTree, device_tree, with_copy_latency  # noqa: E402
+from megabake.bodies.cuda.machine import cached_machine_model, save_machine_model  # noqa: E402
 from benchmarks.backend_compare import ATTENTIONS, PROMPT, _load, decode_setup  # noqa: E402
 from tests.fixtures import SMOLLM_MODEL_NAME, SMOLLM_REVISION  # noqa: E402
 

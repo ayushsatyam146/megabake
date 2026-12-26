@@ -5,7 +5,7 @@ from dataclasses import replace
 import pytest
 
 from megabake.bodies import TargetFacts
-from megabake.device import (
+from megabake.bodies.cuda.device import (
     DeviceTree,
     interpolate,
     load_spec,
@@ -14,7 +14,7 @@ from megabake.device import (
     tree_for_target,
     with_measurements,
 )
-from megabake.machine import DeviceFingerprint, MachineModel
+from megabake.bodies.cuda.machine import DeviceFingerprint, MachineModel
 
 
 def _target(sms: int = 60, architecture: str = "sm90a") -> TargetFacts:

@@ -17,15 +17,15 @@ from megabake.bodies.cuda.sm90.gemm import (
     split_variants,
     swap_ab_rows,
 )
-from megabake.costmodel import Interval, gemm_work, generic_work
-from megabake.device import Edge, Mechanism, load_spec, tree_for_target
+from megabake.bodies.cuda.costmodel import Interval, gemm_work, generic_work
+from megabake.bodies.cuda.device import Edge, Mechanism, load_spec, tree_for_target
 from megabake.frontend import prepare_fx_graph
 from megabake.graph import import_fx
 from megabake.lowering import canonicalize_semantics
 from megabake.plan import SearchBudget, search_plans
 from megabake.regions import form_regions
-from megabake.search import MARGIN, Candidate, ShapeClass, best_of, join, pareto
-from megabake.staging import MIN_PAGES, plan_staging
+from megabake.bodies.cuda.search import MARGIN, Candidate, ShapeClass, best_of, join, pareto
+from megabake.bodies.cuda.staging import MIN_PAGES, plan_staging
 
 TREE = load_spec("h200-mig-3g71gb")
 PAGE, PAGE_WEIGHTS = 10240, 8192
@@ -179,7 +179,7 @@ def test_staging_needs_room_and_paged_work():
 
 
 def test_a_faster_edge_or_slower_copy_wants_a_deeper_ring():
-    from megabake.device import with_copy_latency
+    from megabake.bodies.cuda.device import with_copy_latency
 
     base = plan_staging(_layer(TREE, 16 * 1024), TREE, free_bytes=1 << 20, page_bytes=PAGE, staged_bytes_per_page=PAGE_WEIGHTS)
     slow_copy = with_copy_latency(TREE, 2 * TREE.mechanism().latency_s)

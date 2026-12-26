@@ -914,7 +914,16 @@ def flex_candidates(graph: ComputeGraph) -> tuple[RegionCandidate, ...]:
                 tensor_program=program,
                 semantics=Attention(
                     algorithm="stable_softmax",
-                    numerics=FLEX_NUMERICS,
+                    numerics=(
+                        FLEX_NUMERICS
+                        if q_load.dtype == FLEX_NUMERICS.probability_dtype
+                        else NumericalPolicy(
+                            FLEX_NUMERICS.score_dtype,
+                            FLEX_NUMERICS.statistics_dtype,
+                            q_load.dtype,
+                            FLEX_NUMERICS.accumulator_dtype,
+                        )
+                    ),
                     q=q_load,
                     k=k_load,
                     v=v_load,
@@ -946,11 +955,8 @@ PROLOGUE_ROW_ELEMENTS = 8192
 
 
 def prologue_enabled() -> bool:
-    """``MEGABAKE_ATTENTION_PROLOGUE=0`` keeps the query and key producers
-    as their own regions (an A/B switch)."""
-    import os
-
-    return os.environ.get("MEGABAKE_ATTENTION_PROLOGUE", "1") != "0"
+    """Whether query and key prologue fusion candidates are emitted."""
+    return True
 
 
 def dense_axes(store: TensorStore) -> tuple[tuple[int, int], ...] | None:
@@ -1597,7 +1603,7 @@ def _pattern_candidate(
             k=k_load,
             v=v_load,
             grouping=HeadGrouping(q.shape[0], query_heads, kv_heads, head_dim),
-            scale=scalar_operand(scale_operation, 1),
+            scale=_scale_value(scale_operation),
             mask=mask,
             outputs=attention_live_outputs,
             boundary_output=boundary_output,
@@ -1869,6 +1875,19 @@ def _softmax_operations(
     )
 
 
+def _matches_any(operation: Op | None, targets: tuple[str, ...]) -> bool:
+    return operation is not None and any(matches_target(operation, target) for target in targets)
+
+
+def _scale_value(scale_operation: Op) -> float | None:
+    raw = scalar_operand(scale_operation, 1)
+    if not isinstance(raw, (int, float)):
+        return None
+    if _matches_any(scale_operation, ("aten.div.Tensor", "aten.div.Scalar")):
+        return 1.0 / float(raw) if raw != 0 else None
+    return float(raw)
+
+
 def _score_chain(
     score_value: str, graph: ComputeGraph
 ) -> tuple[Op | None, Op, str | None, Op, tuple[Op, ...]] | None:
@@ -1881,14 +1900,23 @@ def _score_chain(
         score_value = operation.operands[0]
         operation = producer_of(score_value, graph)
     mask_value: str | None = None
+    scale_targets = ("aten.mul.Tensor", "aten.mul.Scalar", "aten.div.Tensor", "aten.div.Scalar")
     if operation is not None and matches_target(operation, "aten.add.Tensor"):
         if len(operation.operands) != 2:
             return None
-        mask_value = operation.operands[1]
-        scale_operation = producer_of(operation.operands[0], graph)
+        left = producer_of(operation.operands[0], graph)
+        right = producer_of(operation.operands[1], graph)
+        if _matches_any(left, scale_targets):
+            scale_operation = left
+            mask_value = operation.operands[1]
+        elif _matches_any(right, scale_targets):
+            scale_operation = right
+            mask_value = operation.operands[0]
+        else:
+            return None
     else:
         scale_operation = operation
-    if scale_operation is None or not matches_target(scale_operation, "aten.mul.Tensor"):
+    if not _matches_any(scale_operation, scale_targets):
         return None
     score_path = _producer_path_until(
         scale_operation.operands[0],
@@ -1896,7 +1924,7 @@ def _score_chain(
         graph,
     )
     score_bmm = score_path[-1] if score_path is not None else None
-    if score_bmm is None or not isinstance(scalar_operand(scale_operation, 1), (int, float)):
+    if score_bmm is None or _scale_value(scale_operation) is None:
         return None
     return (
         operation if mask_value is not None else None,

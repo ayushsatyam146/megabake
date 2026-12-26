@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import operator
-import os
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -171,83 +170,6 @@ def eliminate_common_subexpressions(graph_module: Any) -> None:
     graph.lint()
 
 
-def prune_unread_flex_block_mask(graph_module: Any) -> None:
-    """Detach the sparse block indices from each ``flex_attention`` call's
-    block mask and erase what computed only them: ``create_block_mask``'s
-    ``aten.sort``, ``index_put_`` and friends, which have no lowering.
-
-    MegaBake's lowering (lowering._flex_attention_canonical_program) reads
-    only ``(Q_LEN, KV_LEN, ..., Q_BLOCK_SIZE, KV_BLOCK_SIZE, mask_mod)`` of
-    ``BlockMask.as_tuple()``, and so does flex_attention's math path, which
-    teacher-forced verification evaluates (mask_mod over every key): the
-    block counts and indices (slots 2 to len - 4) serve only the Triton
-    kernel, which never runs. Their construction would otherwise run on
-    every call, and its multi-axis block sums have no generic body."""
-    flex = getattr(getattr(torch.ops, "higher_order", None), "flex_attention", None)
-    if flex is None:
-        return
-    graph = graph_module.graph
-    detached: list[torch.fx.Node] = []
-    for node in graph.nodes:
-        if node.op != "call_function" or node.target is not flex or len(node.args) < 5:
-            continue
-        block_mask = node.args[4]
-        if not isinstance(block_mask, (tuple, list)) or len(block_mask) < 6:
-            continue
-        sparse = range(2, len(block_mask) - 3)
-        detached.extend(block_mask[i] for i in sparse if isinstance(block_mask[i], torch.fx.Node))
-        node.args = (
-            *node.args[:4],
-            tuple(None if i in sparse else entry for i, entry in enumerate(block_mask)),
-            *node.args[5:],
-        )
-    if not detached:
-        return
-    # Only what the detached indices were computed from can have died, with
-    # the in-place writes into those tensors (their readers name the tensor,
-    # not the write, so a write is no argument of what it feeds).
-    candidates: set[torch.fx.Node] = set()
-    pending = list(detached)
-    while pending:
-        node = pending.pop()
-        if node in candidates or node.op in {"placeholder", "output"}:
-            continue
-        candidates.add(node)
-        pending.extend(node.all_input_nodes)
-        pending.extend(user for user in node.users if node in _mutated_arguments(user))
-    # Live: read by a node outside the candidates, or a mutation of a live
-    # tensor or of one the candidates did not create (so not private to them).
-    live: set[torch.fx.Node] = set()
-    changed = True
-    while changed:
-        changed = False
-        for node in candidates - live:
-            outside_reader = any(user not in candidates or user in live for user in node.users)
-            mutated = _mutated_arguments(node)
-            needed_mutation = any(arg not in candidates or arg in live for arg in mutated)
-            if outside_reader or needed_mutation:
-                live.add(node)
-                changed = True
-    order = {node: index for index, node in enumerate(graph.nodes)}
-    for node in sorted(candidates - live, key=order.__getitem__, reverse=True):
-        graph.erase_node(node)
-    graph.lint()
-
-
-def _mutated_arguments(node: torch.fx.Node) -> list[torch.fx.Node]:
-    """The node arguments an in-place op's schema says it writes."""
-    schema = getattr(node.target, "_schema", None)
-    if node.op != "call_function" or schema is None or not schema.is_mutable:
-        return []
-    return [
-        argument
-        for argument, declared in zip(node.args, schema.arguments)
-        if isinstance(argument, torch.fx.Node)
-        and declared.alias_info is not None
-        and declared.alias_info.is_write
-    ]
-
-
 def _is_mutating(target: Any) -> bool:
     schema = getattr(target, "_schema", None)
     return schema is not None and schema.is_mutable
@@ -301,7 +223,6 @@ def _torch_internals() -> SimpleNamespace:
         _recursive_post_grad_passes,
         _recursive_record_original_output_strides,
         fake_tensor_prop,
-        get_cuda_device_context,
         graph_returns_tuple,
         make_graph_return_tuple,
         partition_fn,
@@ -317,7 +238,6 @@ def _torch_internals() -> SimpleNamespace:
         recursive_post_grad_passes=_recursive_post_grad_passes,
         record_original_output_strides=_recursive_record_original_output_strides,
         fake_tensor_prop=fake_tensor_prop,
-        cuda_device_context=get_cuda_device_context,
         graph_returns_tuple=graph_returns_tuple,
         make_graph_return_tuple=make_graph_return_tuple,
         partition_fn=partition_fn,
@@ -459,6 +379,9 @@ def _validate_options(options: Mapping[str, Any]) -> dict[str, Any]:
     autotune = options.get("autotune", "auto")
     if autotune not in {True, False, "auto"}:
         raise ValueError("autotune must be True, False, or 'auto'")
+    hoist_params = options.get("hoist_params", True)
+    if not isinstance(hoist_params, bool):
+        raise TypeError("hoist_params must be a boolean")
     return {
         "mode": mode,
         "fallback": fallback,
@@ -469,6 +392,7 @@ def _validate_options(options: Mapping[str, Any]) -> dict[str, Any]:
         "scheduler": scheduler,
         "cudagraphs": cudagraphs,
         "autotune": autotune,
+        "hoist_params": hoist_params,
     }
 
 
@@ -516,9 +440,6 @@ def _infer_graph_mode(
     """
     if explicit_mode in {"prefill", "decode"}:
         return explicit_mode
-    env_mode = os.environ.get("MEGABAKE_MODE")
-    if env_mode in {"prefill", "decode"}:
-        return env_mode
     for node in graph.graph.nodes:
         if node.op != "call_function":
             continue
@@ -549,11 +470,6 @@ def _prepare_fx_graph(
 ) -> PreparedFX:
     internals = _torch_internals()
     _reject_symbolic_shapes(graph)
-    dump_directory = (
-        Path(options["dump_dir"]) / _safe_model_name(model_name or options["model_name"])
-        if options["dump_dir"] is not None
-        else None
-    )
     if not internals.graph_returns_tuple(graph):
         internals.make_graph_return_tuple(graph, example_inputs, lambda value, _: value)
     context = _make_context(graph, example_inputs, options, input_kinds, parameter_names)
@@ -579,14 +495,17 @@ def _prepare_fx_graph(
         else:
             cache.misses += 1
 
+        from .bodies.catalog import fx_device_context
+        from .bodies.catalog import prepare_fx_graph as target_prepare_fx
+
         context.record(prepared_graph, "prepared", "miss")
         internals.view_to_reshape(prepared_graph)
         fake_mode = internals.fake_tensor_prop(prepared_graph, inputs)
         internals.record_original_output_strides(prepared_graph)
-        with internals.V.set_fake_mode(fake_mode), internals.cuda_device_context(prepared_graph):
+        with internals.V.set_fake_mode(fake_mode), fx_device_context(prepared_graph, example_inputs):
             internals.recursive_post_grad_passes(prepared_graph, is_inference=True)
         split_to_slices(prepared_graph)
-        prune_unread_flex_block_mask(prepared_graph)
+        target_prepare_fx(prepared_graph, example_inputs)
         eliminate_common_subexpressions(prepared_graph)
         prepared_graph.recompile()
         final_graphs.append(prepared_graph)
@@ -603,7 +522,9 @@ def _prepare_fx_graph(
             )
         return fx_forward
 
-    with torch.no_grad(), internals.inductor_config.patch({"fx_graph_cache": False}):
+    with torch.no_grad(), internals.inductor_config.patch(
+        {"fx_graph_cache": False, "online_softmax": False}
+    ):
         aot_forward = internals.aot_module_simplified(
             graph,
             example_inputs,
@@ -706,12 +627,11 @@ def make_backend(**options: Any) -> Callable[..., Any]:
         original_context = prepared.context
         original_inputs = tuple(example_inputs)
         hoisted = None
-        if parameter_names:
-            from .hoist import hoist_prepared, hoisting_enabled
+        if parameter_names and merged_options["hoist_params"]:
+            from .hoist import hoist_prepared
 
-            if hoisting_enabled():
-                # Parameter-only work becomes extra parameter inputs (hoist.py).
-                prepared, hoisted = hoist_prepared(prepared)
+            # Parameter-only work becomes extra parameter inputs (hoist.py).
+            prepared, hoisted = hoist_prepared(prepared)
         original_inputs = tuple(example_inputs)
 
         def wrap(forward: Callable[..., Any]) -> Callable[..., Any]:
@@ -762,13 +682,11 @@ def make_backend(**options: Any) -> Callable[..., Any]:
             forward = prepared.forward
             backend.megabake_last_fallback = None
         forward = wrap(forward)
-        use_cudagraphs = (
-            merged_options["cudagraphs"] or os.environ.get("MEGABAKE_CUDAGRAPHS") == "1"
-        )
-        if compiled is not None and use_cudagraphs:
+        use_graph_capture = bool(merged_options["cudagraphs"])
+        if compiled is not None and use_graph_capture:
             from .bodies.catalog import backend_for_inputs
 
-            forward = backend_for_inputs(original_inputs).wrap_cudagraphs(
+            forward = backend_for_inputs(original_inputs).wrap_execution(
                 forward,
                 compiled,
                 graph,
@@ -808,6 +726,7 @@ _ALLOWED_BACKEND_OPTIONS = frozenset(
         "scheduler",
         "cudagraphs",
         "autotune",
+        "hoist_params",
     }
 )
 

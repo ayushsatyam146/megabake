@@ -297,11 +297,11 @@ class AttentionProviderBase:
     def describe_work(self, program: Any, config: BodyConfig, ctx: Any) -> Any:
         """Decode attention over a KV cache as split rows
         (``costmodel.attention_work``); other attention as generic work."""
-        from ..catalog import generic_phase_work
+        from .costmodel import generic_phase_work
 
         if not (program.family == "attention" and program.absorbed_scatters and program.bounded_reads):
             return generic_phase_work(program, config, ctx)
-        from ...costmodel import attention_work
+        from .costmodel import attention_work
 
         capacity = program.bounded_reads[0].capacity
         keys = capacity if ctx.kv_valid_length is None else min(ctx.kv_valid_length, capacity)
@@ -830,7 +830,7 @@ class DecodeRates:
 @cache
 def default_decode_rates() -> DecodeRates:
     """The Hopper spec file's rates: what a launch without a device tree uses."""
-    from ...device import load_spec
+    from .device import load_spec
 
     return DecodeRates.from_tree(load_spec("h100"))
 

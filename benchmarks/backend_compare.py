@@ -76,7 +76,7 @@ if __package__ in {None, ""}:
     # This checkout's sources, not whatever ``megabake`` the environment installed.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from megabake.machine import cached_machine_model
+from megabake.bodies.cuda.machine import cached_machine_model
 
 PROMPT = [1, 504, 3458, 314]
 

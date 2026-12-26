@@ -932,6 +932,10 @@ def _accumulator_dtype(result_dtype: str, source_dtypes: Sequence[str]) -> str:
         dtype in {torch.float16, torch.bfloat16} for dtype in sources
     ):
         return str(torch.float32)
+    if result in {torch.int8, torch.uint8} and any(
+        dtype in {torch.int8, torch.uint8} for dtype in sources
+    ):
+        return str(torch.int32)
     return result_dtype
 
 
@@ -1323,6 +1327,8 @@ def _index_program(node: torch.fx.Node, op: Op, graph: ComputeGraph) -> TensorPr
     index_nodes = node.args[1]
     if not isinstance(index_nodes, Sequence) or not index_nodes:
         raise UnsupportedLowering("index requires a nonempty index list")
+    if any(index_node is None for index_node in index_nodes):
+        raise UnsupportedLowering("index requires leading non-None tensor indices")
     return _indexed_gather_program(
         node,
         op,

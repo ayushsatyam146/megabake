@@ -12,7 +12,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from megabake.machine import machine_model  # noqa: E402
+from megabake.bodies.cuda.machine import machine_model  # noqa: E402
 
 
 def main() -> None:
