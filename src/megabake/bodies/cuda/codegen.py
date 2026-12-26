@@ -1869,10 +1869,23 @@ def _emit_table_module(
                 or sig_units <= 0
             ):
                 continue
-            # Every earlier active phase in the producer interval must be
-            # counted on by p_sig so p_sig's completion implies the whole
-            # interval has published its outputs.
-            if any(p_prev.region_id not in p_sig.counted for _, p_prev in active_cur[:-1]):
+            # Every earlier non-recomputed active phase in the producer interval
+            # must be counted on by p_sig so p_sig's completion implies the whole
+            # interval has published its outputs; recomputed phases execute on
+            # every CTA before p_sig, so when all CTAs are covered by p_sig
+            # (or its free-CTA paired counted producer) they are complete too.
+            has_recompute_prev = any(p_prev.recompute for _, p_prev in active_cur[:-1])
+            recompute_covered = (
+                sig_units >= workers_g
+                or (
+                    p_sig.index in free_attn_rotations
+                    and sig_units + free_attn_rotations[p_sig.index] >= workers_g
+                )
+            )
+            if (has_recompute_prev and not recompute_covered) or any(
+                (not p_prev.recompute) and p_prev.region_id not in p_sig.counted
+                for _, p_prev in active_cur[:-1]
+            ):
                 continue
             if any(p.index in partitions for _, p in active_nxt):
                 continue
@@ -2564,10 +2577,37 @@ def _emit_table_module(
     gemm_rows = [(*row, *extra) for row, extra in zip(gemm_rows, gemm_extra_columns, strict=True)]
     gemm_row_width = max((len(row) for row in gemm_rows), default=0)
     gemm_rows = [row + (0,) * (gemm_row_width - len(row)) for row in gemm_rows]
+    graph_for_slots = plan.graph
+    binding_kinds_by_val: dict[str, set[str]] = {}
+    for _b in plan.storage.bindings:
+        binding_kinds_by_val.setdefault(_b.value_id, set()).add(_b.kind)
+
+    def _is_dynamic_argument(argument: TensorArgument) -> bool:
+        if argument.layout is None:
+            return False
+        if argument.kind in {"input", "state", "output"}:
+            return True
+        if argument.kind != "alias":
+            return False
+        if graph_for_slots is None:
+            return True
+        seen: set[str] = set()
+        root_id = argument.value_id
+        while root_id not in seen:
+            seen.add(root_id)
+            val = graph_for_slots.values.get(root_id)
+            if val is None or not val.storage_relation.aliases:
+                break
+            root_id = val.storage_relation.aliases[0]
+        root_kinds = binding_kinds_by_val.get(root_id)
+        if not root_kinds:
+            return True
+        return bool(root_kinds & {"input", "state", "output"})
+
     boundary_slots = tuple(
         index
         for index, argument in enumerate(tensor_arguments)
-        if argument.kind in _DYNAMIC_BINDING_KINDS and argument.layout is not None
+        if _is_dynamic_argument(argument)
     )
     # Resolved entries of per-call slots change with them, so the kernel
     # prologue writes them from the dynamic-address ring too.
@@ -3027,7 +3067,7 @@ def _emit_table_module(
                     else (
                         f_choice is not None
                         and getattr(f_choice, "swap_qk", False)
-                        and f_choice.split_mode == 0
+                        and f_choice.split_mode in (0, 1)
                     )
                 )
                 and spec["query_heads"] // spec["kv_heads"] <= 8

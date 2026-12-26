@@ -587,6 +587,8 @@ def _attention_config(
         # (decode_item_units).
         visible = min(kv_capacity, decode_window(attention) or kv_capacity)
         per_warp = (1 + attention.grouping.head_dim) * 4
+        if attention.grouping.batch == 1 and attention.grouping.head_dim in {64, 128}:
+            scratch_bytes = max(scratch_bytes, (512 + 8 * attention.grouping.head_dim) * 4)
         scratch_bytes = max(
             scratch_bytes,
             *(
@@ -2367,9 +2369,29 @@ def _split_decode_attention_body(
         units //= 2
     unit_threads, unit_workers = threads // units, workers * units
     unit_scratch = scratch_bytes // units // 16 * 16
+    from .runtime_ops import attention_staged_enabled
+
+    fast_short_eligible = (
+        os.environ.get("MEGABAKE_ATTN_FAST_SHORT", "1") == "1"
+        and allow_staging
+        and attention_staged_enabled()
+        and batch == 1
+        and kv_write is not None
+        and units == 1
+        and threads == 256
+        and window == 0
+        and head_dim in {64, 128}
+        and (attention is None or (attention.score_mod_expr is None and attention.mask_mod_expr is None))
+        and scratch_bytes >= (512 + 8 * head_dim) * 4
+        and bool(prologues)
+        and "attention:q" in (prologues or {})
+        and "attention:new_k" in (prologues or {})
+        and "attention:new_v" in loads
+    )
     kv_group_unit_bytes = -(-_DecodeScratch(1, 1, head_dim).bytes(visible_limit) // 16) * 16
     kv_group_units = (
         units == 1
+        and not fast_short_eligible
         and visible_limit < DECODE_STAGED_MIN_KEYS
         and batch * kv_heads < workers
         and group_size > 1
@@ -2383,6 +2405,7 @@ def _split_decode_attention_body(
         unit_scratch = kv_group_unit_bytes
     single_warp_cta = (
         units == 1
+        and not fast_short_eligible
         and not kv_group_units
         and threads > 32
         and visible_limit < DECODE_STAGED_MIN_KEYS
@@ -2391,7 +2414,6 @@ def _split_decode_attention_body(
     )
     if single_warp_cta:
         unit_threads = 32
-    from .runtime_ops import attention_staged_enabled
 
     variants = [
         _decode_variant(
@@ -2490,24 +2512,7 @@ def _split_decode_attention_body(
     #   Q/K-RoPE + single-CTA-per-KV-head cache scatter + SMEM-only Q.K,
     #   softmax, and P.V with a single warp-0 output write + head release.
     fast_short_code = ""
-    if (
-        os.environ.get("MEGABAKE_ATTN_FAST_SHORT", "1") == "1"
-        and batch == 1
-        and kv_write is not None
-        and staged
-        and units == 1
-        and not kv_group_units
-        and not single_warp_cta
-        and threads == 256
-        and window == 0
-        and head_dim in {64, 128}
-        and (attention is None or (attention.score_mod_expr is None and attention.mask_mod_expr is None))
-        and scratch_bytes >= (512 + 8 * head_dim) * 4
-        and prologues
-        and "attention:q" in prologues
-        and "attention:new_k" in prologues
-        and "attention:new_v" in loads
-    ):
+    if fast_short_eligible and not kv_group_units and not single_warp_cta:
         from .sm90.flash_attention import _extract_rope_bindings
 
         q_rope = _extract_rope_bindings(prologues["attention:q"], program, head_dim)
@@ -2583,7 +2588,7 @@ def _split_decode_attention_body(
                 "    _fast_short = False\n"
                 "    if cutlass.const_expr(_fast_ok):\n"
                 f"        _fast_misaligned = cute.arch.make_warp_uniform(({align_expr}) & cutlass.Int64(15))\n"
-                f"        _fast_short = visible <= cutlass.Int32({fast_max_keys}) and write_pos == keys - cutlass.Int32(1) and _fast_misaligned == cutlass.Int64(0)\n"
+                f"        _fast_short = visible <= cutlass.Int32({fast_max_keys}) and write_pos >= cutlass.Int32(0) and write_pos < keys and _fast_misaligned == cutlass.Int64(0)\n"
                 "    if _fast_short:\n"
                 f"        if block < cutlass.Int32({query_heads_f}):\n"
                 "            _head = block\n"
@@ -2594,10 +2599,13 @@ def _split_decode_attention_body(
                 f"            _sv_base = _sk_base + cutlass.Int32({fast_max_keys * head_dim * 2})\n"
                 f"            _d_vec = thread % {d_vecs}\n"
                 f"            _r_slot = thread // {d_vecs}\n"
-                "            _hist_keys = keys - cutlass.Int32(1)\n"
-                f"            for _kr in cutlass.range(_r_slot, _hist_keys, {rows_per_iter}, unroll=1):\n"
+                f"            for _kr in cutlass.range(_r_slot, write_pos, {rows_per_iter}, unroll=1):\n"
                 f"                cp_async_16(_sk_base + _kr * {head_dim * 2} + _d_vec * 16, _k_hist_base + cutlass.Int64(_kr) * {k_st[2] * 2} + cutlass.Int64(_d_vec * 16), cutlass.Boolean(True), cutlass.BFloat16)\n"
                 f"                cp_async_16(_sv_base + _kr * {head_dim * 2} + _d_vec * 16, _v_hist_base + cutlass.Int64(_kr) * {v_st[2] * 2} + cutlass.Int64(_d_vec * 16), cutlass.Boolean(True), cutlass.BFloat16)\n"
+                "            if write_pos + cutlass.Int32(1) < keys:\n"
+                f"                for _kr in cutlass.range(write_pos + cutlass.Int32(1) + _r_slot, keys, {rows_per_iter}, unroll=1):\n"
+                f"                    cp_async_16(_sk_base + _kr * {head_dim * 2} + _d_vec * 16, _k_hist_base + cutlass.Int64(_kr) * {k_st[2] * 2} + cutlass.Int64(_d_vec * 16), cutlass.Boolean(True), cutlass.BFloat16)\n"
+                f"                    cp_async_16(_sv_base + _kr * {head_dim * 2} + _d_vec * 16, _v_hist_base + cutlass.Int64(_kr) * {v_st[2] * 2} + cutlass.Int64(_d_vec * 16), cutlass.Boolean(True), cutlass.BFloat16)\n"
                 "            cute.arch.cp_async_commit_group()\n"
                 f"{ts_wait_fast}"
                 f"            if thread < {vecs_per_half}:\n"
@@ -2705,6 +2713,8 @@ def _split_decode_attention_body(
                 "                cute.arch.sync_warp()\n"
                 f"{pub_stmt}"
             )
+    need_staging = staged or bool(fast_short_code)
+    fallback_tiles = max(variant.tile_count for variant in variants)
     ts_wait_fallback = (
         "    if ts_wait_epoch != cutlass.Int32(0):\n"
         "        if thread == 0:\n"
@@ -2742,7 +2752,7 @@ def run(
     block, _, _ = cute.arch.block_idx()
     thread, _, _ = cute.arch.thread_idx()
     workers, _, _ = cute.arch.grid_dim()
-    floats, counters, float_base, counter_base{", publish_base" if publish_heads else ""}{", staging_memory" if staged else ""}{ts_epilogue_unpack} = epilogue
+    floats, counters, float_base, counter_base{", publish_base" if publish_heads else ""}{", staging_memory" if need_staging else ""}{ts_epilogue_unpack} = epilogue
 {_split_length_preamble(program, length_index, kv_length, valid_length_offset)}
 {_write_position_preamble(program, loads, kv_write, kv_length) if kv_write is not None else ""}    first = cutlass.Int32(0)
 {window_lines}    visible = keys - first
@@ -2752,11 +2762,11 @@ def run(
     return GeneratedAttentionBody(
         source=source,
         threads_per_cta=threads,
-        tile_count=max(variant.tile_count for variant in variants),
+        tile_count=fallback_tiles,
         work_iterator_encoding="one (row, key chunk) item per CTA tile",
         phase_floats=max(variant.phase_floats for variant in variants),
         phase_counters=max(variant.phase_counters for variant in variants),
-        staging=staged,
+        staging=need_staging,
         internal_turnstile=turnstile_wait,
     )
 

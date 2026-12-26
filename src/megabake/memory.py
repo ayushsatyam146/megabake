@@ -659,17 +659,25 @@ def _boundary_bindings(
     bindings: list[TensorBinding] = []
 
     for value_id in graph.inputs:
+        value = graph.values[value_id]
+        if value.binding_name in parameter_names:
+            kind = "parameter"
+        elif value_id in state_value_ids:
+            kind = "state"
+        else:
+            kind = "input"
         bindings.append(
             _make_boundary_binding(
                 value_id,
                 selection,
                 layouts,
-                "state" if value_id in state_value_ids else "input",
+                kind,
             )
         )
 
+    bound_param_ids = {binding.value_id for binding in bindings if binding.kind == "parameter"}
     for value_id, value in graph.values.items():
-        if value.binding_name in parameter_names:
+        if value.binding_name in parameter_names and value_id not in bound_param_ids:
             bindings.append(_make_boundary_binding(value_id, selection, layouts, "parameter"))
 
     for value_id in graph.outputs:

@@ -851,9 +851,9 @@ def _representative_candidates(
                     )
                     cands.append((f"flash:m{fc.split_mode}:tn{fc.tile_n}:st{fc.num_stages}:s{fc.q_lo}{sq_tag}:shared", (fc, wc), t))
         cands.sort(key=lambda x: x[2])
-        # Probe diverse regimes: swap_qk (free_cta), nonflash (CUDA-core decode),
-        # Split-KV flash (free_cta), and best shared/remaining candidates.
-        limit = min(max_probes, 4)
+        # Probe diverse regimes: swap_qk Split-KV across distinct split counts
+        # (e.g. s=2, s=4, s=8), swap_qk unsplit, and nonflash.
+        limit = min(max_probes, 6)
         picked: list[tuple[str, tuple[FlashDecodeChoice, WarpRowChoice], float]] = []
         picked_names: set[str] = set()
 
@@ -866,11 +866,28 @@ def _representative_candidates(
                     picked_names.add(item[0])
                     return
 
-        _take([x for x in cands if getattr(x[1][0], "swap_qk", False) and x[1][0].tile_n == 64 and "free" in x[0]])
-        _take([x for x in cands if getattr(x[1][0], "swap_qk", False) and x[1][0].tile_n == 128 and "free" in x[0]])
+        sq_splits_free = [
+            x for x in cands if getattr(x[1][0], "swap_qk", False) and x[1][0].split_mode == 1 and "free" in x[0]
+        ]
+        sq_splits_shared = [
+            x for x in cands if getattr(x[1][0], "swap_qk", False) and x[1][0].split_mode == 1 and "shared" in x[0]
+        ]
+        # Take up to 2 distinct split counts (free_cta) + m0 + nonflash so
+        # max_probes=4 always compares Split-KV swap_qk against unsplit swap_qk.
+        target_splits = (4, 8, 2) if valid_k >= 2048 else (4, 2, 8)
+        seen_s: set[int] = set()
+        for target_s in target_splits:
+            if len(seen_s) >= 2:
+                break
+            cand_s = [x for x in sq_splits_free if x[1][0].q_lo == target_s]
+            if cand_s:
+                _take(cand_s)
+                seen_s.add(target_s)
+        _take([x for x in cands if getattr(x[1][0], "swap_qk", False) and x[1][0].split_mode == 0 and x[1][0].tile_n == 128 and "free" in x[0]])
         _take([x for x in cands if not x[1][0].use_flash])
-        _take([x for x in cands if x[1][0].use_flash and x[1][0].split_mode == 1 and "free" in x[0]])
-        _take([x for x in cands if "shared" in x[0] and x[1][0].use_flash])
+        _take([x for x in cands if getattr(x[1][0], "swap_qk", False) and x[1][0].split_mode == 0 and x[1][0].tile_n == 64 and "free" in x[0]])
+        if sq_splits_shared:
+            _take(sq_splits_shared)
         for item in cands:
             if len(picked) >= limit:
                 break

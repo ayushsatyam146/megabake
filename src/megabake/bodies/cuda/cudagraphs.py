@@ -9,6 +9,8 @@ through the same code as an Inductor call compiled with its own CUDA graphs.
 
 from __future__ import annotations
 
+import operator
+import os
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -131,6 +133,34 @@ def wrap_cudagraph_trees(
         mutated_input_idxs=state_positions,
     )
     do_cudagraphs = BoxedBool(True)
+    fast_static_cg = os.environ.get("MEGABAKE_FAST_STATIC_CG", "1") == "1"
+    static_idxs = tuple(sorted(parameter_positions | state_positions))
+    copy_idxs = tuple(i for i in range(input_count) if i not in (parameter_positions | state_positions))
+    static_getter = operator.itemgetter(*static_idxs) if len(static_idxs) >= 2 else None
+    tensor_data_ptr = torch.Tensor.data_ptr
+    direct: dict[str, Any] = {
+        "ready": False,
+        "failed": False,
+        "warmed": 0,
+        "static_ptrs": None,
+        "copy_meta": None,
+        "copy_bufs": None,
+        "graph": None,
+        "outputs": None,
+    }
+
+    def _can_use_direct(args: tuple[Any, ...]) -> bool:
+        if not fast_static_cg or direct["failed"] or torch.cuda.is_current_stream_capturing():
+            return False
+        for i in static_idxs:
+            t = args[i]
+            if not isinstance(t, torch.Tensor) or not t.is_cuda:
+                return False
+        for i in copy_idxs:
+            t = args[i]
+            if not isinstance(t, torch.Tensor) or not t.is_cuda:
+                return False
+        return True
 
     def wrapped(*args: Any) -> Any:
         if not do_cudagraphs or len(args) != input_count:
@@ -142,6 +172,62 @@ def wrap_cudagraph_trees(
             # persistent runtime state is allocated here, before the first call.
             forward.megabake_prepare_runtime(*args)
             state = inner_compiled.megabake_runtime_state
+        if direct["ready"] and fast_static_cg and not torch.cuda.is_current_stream_capturing():
+            s_ptrs = (
+                tuple(map(tensor_data_ptr, static_getter(args)))
+                if static_getter is not None
+                else tuple(args[i].data_ptr() for i in static_idxs)
+            )
+            if s_ptrs == direct["static_ptrs"]:
+                copy_bufs = direct["copy_bufs"]
+                c_meta = direct["copy_meta"]
+                ok = True
+                for pos, idx in enumerate(copy_idxs):
+                    t = args[idx]
+                    if not isinstance(t, torch.Tensor) or not t.is_cuda or (t.shape, t.dtype) != c_meta[pos]:
+                        ok = False
+                        break
+                if ok:
+                    for pos, idx in enumerate(copy_idxs):
+                        t = args[idx]
+                        buf = copy_bufs[pos]
+                        if t.data_ptr() != buf.data_ptr():
+                            buf.copy_(t, non_blocking=True)
+                    calls_before = state.begin_external_call()
+                    direct["graph"].replay()
+                    state.end_external_call(calls_before)
+                    return direct["outputs"]
+        if not direct["ready"] and _can_use_direct(args):
+            if direct["warmed"] == 0:
+                direct["warmed"] = 1
+                return forward(*args)
+            try:
+                copy_bufs = tuple(args[i].detach().clone() for i in copy_idxs)
+                cap_args = list(args)
+                for pos, idx in enumerate(copy_idxs):
+                    cap_args[idx] = copy_bufs[pos]
+                cap_stream = torch.cuda.Stream()
+                cap_stream.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(cap_stream):
+                    # One warmup on the capture stream so cublas/driver state is ready
+                    # without mutating user KV state (skip warmup — already warmed on default stream;
+                    # only record the single megakernel launch into the graph).
+                    g = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g):
+                        cap_out = forward(*cap_args)
+                torch.cuda.current_stream().wait_stream(cap_stream)
+                direct["static_ptrs"] = tuple(args[i].data_ptr() for i in static_idxs)
+                direct["copy_meta"] = tuple((args[i].shape, args[i].dtype) for i in copy_idxs)
+                direct["copy_bufs"] = copy_bufs
+                direct["graph"] = g
+                direct["outputs"] = cap_out
+                direct["ready"] = True
+                calls_before = state.begin_external_call()
+                g.replay()
+                state.end_external_call(calls_before)
+                return cap_out
+            except Exception:  # noqa: BLE001 - fall back seamlessly to cudagraph_trees
+                direct["failed"] = True
         # Keeps the host call counter in step with the device's (end_external_call).
         calls_before = state.begin_external_call()
         outputs = cg_runner(list(args))
