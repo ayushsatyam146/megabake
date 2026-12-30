@@ -1,17 +1,18 @@
-from .bodies import BodyConfig, SelectionPolicy, TargetFacts, get_candidates
+"""MegaBake clean-room target-agnostic megakernel compiler."""
+
+from .backends import BodyConfig, SelectionPolicy, TargetDescriptor, get_candidates
 from .cache import PlanCache, PlanCacheEntry, PlanCacheResult, make_plan_key
-from .codegen import emit_cute
+from .canonicalize import canonicalize_graph
+from .codegen import GeneratedKernelModule, emit_kernel
 from .compiler import (
     CallableTrace,
     CompiledKernel,
     CompiledResources,
-    CompilerError,
-    GraphedCall,
     bind_callable,
     compile_plan,
     compile_post_grad,
-    graphed,
 )
+from .diagnostics import CompilerDiagnostic, CompilerError
 from .frontend import (
     CaptureCache,
     CaptureContext,
@@ -22,12 +23,7 @@ from .frontend import (
     register_dynamo_backend,
 )
 from .graph import ComputeGraph, import_fx
-from .lowering import (
-    canonicalize_semantics,
-    dump_lowering_graph,
-    lower_semantics,
-    semantic_coverage,
-)
+from .lowering import dump_lowering_graph, lower_semantics
 from .memory import assign_storage, verify_plan
 from .plan import (
     BodySelectionPlan,
@@ -38,26 +34,14 @@ from .plan import (
     SearchBudget,
     search_plans,
 )
-from .planner import make_tile_maps, select_bodies
+from .planner import select_bodies
 from .regions import dump_region_graph, form_regions
-from .runtime import (
-    admit_event_runtime,
-    admit_runtime,
-    execute_event_plan,
-    execute_phase_plan,
-)
-from .schedule import (
-    DependencyPlan,
-    EventSchedule,
-    EventScheduleSimulation,
-    derive_dependencies,
-    make_event_schedule,
-    make_phase_schedule,
-    simulate_event_schedule,
-    simulate_phase_schedule,
-)
+from .runtime import admit_runtime, execute_phase_plan
+from .safety import BarrierElisionSpec, verify_barrier_elisions
+from .schedule import DependencyPlan, derive_dependencies, make_phase_schedule
 
 __all__ = [
+    "BarrierElisionSpec",
     "BodyConfig",
     "BodySelectionPlan",
     "CallableTrace",
@@ -65,12 +49,11 @@ __all__ = [
     "CaptureContext",
     "CompiledKernel",
     "CompiledResources",
+    "CompilerDiagnostic",
     "CompilerError",
     "ComputeGraph",
     "DependencyPlan",
-    "EventSchedule",
-    "EventScheduleSimulation",
-    "GraphedCall",
+    "GeneratedKernelModule",
     "KernelPlan",
     "PlanCache",
     "PlanCacheEntry",
@@ -81,39 +64,32 @@ __all__ = [
     "PreparedFX",
     "SearchBudget",
     "SelectionPolicy",
-    "TargetFacts",
-    "admit_event_runtime",
+    "TargetDescriptor",
     "admit_runtime",
     "assign_storage",
     "bind_callable",
-    "canonicalize_semantics",
+    "canonicalize_graph",
     "compile_plan",
     "compile_post_grad",
     "default_backend",
     "derive_dependencies",
     "dump_lowering_graph",
     "dump_region_graph",
-    "emit_cute",
-    "execute_event_plan",
+    "emit_kernel",
     "execute_phase_plan",
     "form_regions",
     "get_candidates",
-    "graphed",
     "import_fx",
     "lower_semantics",
     "make_backend",
-    "make_event_schedule",
     "make_phase_schedule",
     "make_plan_key",
-    "make_tile_maps",
     "prepare_fx_graph",
     "register_dynamo_backend",
     "search_plans",
     "select_bodies",
-    "semantic_coverage",
-    "simulate_event_schedule",
-    "simulate_phase_schedule",
+    "verify_barrier_elisions",
     "verify_plan",
 ]
 
-register_dynamo_backend()
+register_dynamo_backend("megabake")

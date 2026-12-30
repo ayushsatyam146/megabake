@@ -1,19 +1,29 @@
+"""Multi-space O(W log W) sweep-line storage allocation, launch requirement
+derivation, and core plan/barrier-elision verification."""
+
 from __future__ import annotations
 
+import bisect
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
-from .bodies.interface import TargetFacts
-from .graph import DTYPE_BYTES, ComputeGraph
+from .backends.interface import TargetSpec
+from .graph import (
+    DTYPE_BYTES,
+    ComputeGraph,
+    op_written_values,
+    root_storage_id,
+    storage_roots,
+)
 from .ir import Accumulator, Binary, Cast, Load
 from .plan import (
     BodySelectionPlan,
-    TensorBufferLayout,
     KernelPlan,
-    TileMap,
+    TensorBufferLayout,
 )
-from .planner import make_tile_maps
+from .planner import region_layouts
+from .safety import barrier_intervals, verify_barrier_elisions
 from .schedule import PhaseSchedule, ScheduledPhase
 
 
@@ -26,7 +36,6 @@ class StorageLifetime:
     start_phase: int
     end_phase: int
     reader_region_ids: tuple[str, ...]
-    release_kind: str
 
 
 @dataclass(frozen=True)
@@ -40,6 +49,7 @@ class GlobalStorageAssignment:
     alignment_bytes: int
     layout: TensorBufferLayout
     lifetime: StorageLifetime
+    memory_space: str = "hbm"
 
 
 @dataclass(frozen=True)
@@ -51,6 +61,7 @@ class TensorBinding:
     region_ids: tuple[str, ...] = ()
     binding_name: str | None = None
     aliases: tuple[str, ...] = ()
+    memory_space: str = "hbm"
 
     @property
     def boundary(self) -> bool:
@@ -66,13 +77,11 @@ class WorkerScratchPhase:
     body_data_offset_bytes: int
     barrier_offsets: Mapping[str, int]
     descriptor_offsets: Mapping[str, int]
-    phase_initialization: Mapping[str, int]
     lifetime: StorageLifetime
 
 
 @dataclass(frozen=True)
-class WorkerScratch:
-    worker_id: int
+class WorkerScratchPlan:
     offset_bytes: int
     size_bytes: int
     alignment_bytes: int
@@ -83,53 +92,74 @@ class WorkerScratch:
 class StoragePlan:
     workspace: tuple[GlobalStorageAssignment, ...]
     bindings: tuple[TensorBinding, ...]
-    worker_scratch: tuple[WorkerScratch, ...]
+    worker_scratch: WorkerScratchPlan
 
     @property
     def workspace_bytes(self) -> int:
-        return max(
-            (assignment.offset_bytes + assignment.size_bytes for assignment in self.workspace),
-            default=0,
-        )
+        return self.bytes_for_space("hbm")
 
-    @property
-    def worker_scratch_bytes(self) -> int:
-        return max((scratch.size_bytes for scratch in self.worker_scratch), default=0)
-
-    @property
-    def peak_live_workspace_bytes(self) -> int:
-        phase_count = max(
-            (assignment.lifetime.end_phase for assignment in self.workspace),
-            default=0,
-        )
+    def bytes_for_space(self, space: str) -> int:
         return max(
             (
-                sum(
-                    assignment.size_bytes
-                    for assignment in self.workspace
-                    if assignment.lifetime.start_phase <= phase < assignment.lifetime.end_phase
-                )
-                for phase in range(phase_count)
+                assignment.offset_bytes + assignment.size_bytes
+                for assignment in self.workspace
+                if assignment.memory_space == space
             ),
             default=0,
         )
 
+    @property
+    def spaces(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(assignment.memory_space for assignment in self.workspace))
+
+    @property
+    def worker_scratch_bytes(self) -> int:
+        return self.worker_scratch.size_bytes
+
+    def peak_live_bytes_for_space(self, memory_space: str | None) -> int:
+        deltas: dict[int, int] = {}
+        for assignment in self.workspace:
+            if memory_space is not None and assignment.memory_space != memory_space:
+                continue
+            start = assignment.lifetime.start_phase
+            end = assignment.lifetime.end_phase
+            if start < end and assignment.size_bytes:
+                deltas[start] = deltas.get(start, 0) + assignment.size_bytes
+                deltas[end] = deltas.get(end, 0) - assignment.size_bytes
+        live = 0
+        peak = 0
+        for phase in sorted(deltas):
+            live += deltas[phase]
+            peak = max(peak, live)
+        return peak
+
+    @property
+    def peak_live_workspace_bytes(self) -> int:
+        return self.peak_live_bytes_for_space(None)
+
 
 @dataclass(frozen=True)
 class LaunchRequirements:
-    architecture: str
+    worker_count: int
+    threads_per_worker: int
     cooperative: bool
-    grid_size: int
-    threads_per_block: int
-    dynamic_shared_memory_bytes: int
-    registers_per_thread: int
-    max_active_blocks_per_sm: int | None
-    required_active_blocks: int
+    dynamic_scratch_bytes: int
+    private_state_per_thread: int
+    architecture: str
+    required_active_workers: int
+    max_active_workers_per_unit: int | None
+    required_scratch_bytes: int
+    required_workspace_bytes: int
 
 
 def assign_storage(plan: PhaseSchedule, *, reuse_workspace: bool = True) -> KernelPlan:
-    """Assign storage to every value; ``reuse_workspace=False`` keeps each
-    intermediate in its own slice so diagnostics can read it after the call."""
+    """Assign multi-space storage to every value in O(W log W).
+
+    ``reuse_workspace=False`` keeps each intermediate in its own slice so
+    diagnostics can inspect every value after execution. Does not invoke
+    target execution planning; targets populate ``plan.target_execution`` and
+    ``plan.barrier_elisions`` once via ``TargetBackend``.
+    """
     if not isinstance(plan, PhaseSchedule):
         raise InvalidStorage("assign_storage expects a PhaseSchedule")
     if plan.selection is None:
@@ -144,15 +174,21 @@ def assign_storage(plan: PhaseSchedule, *, reuse_workspace: bool = True) -> Kern
     if plan.dependency_plan is None:
         raise InvalidStorage("phase schedule is missing its dependency plan")
 
-    tile_maps = {tile_map.region_id: tile_map for tile_map in _tile_maps(selection)}
+    layouts = {selected.region_id: region_layouts(selected) for selected in selection.selections}
     min_alignment = selection.target.min_buffer_alignment_bytes
     workspace_requests: list[_WorkspaceRequest] = []
     bindings: list[TensorBinding] = []
 
-    consumers = _consumers(selection)
+    consumers = _build_consumers(selection)
     output_roots = _output_storage_roots(selection.graph)
     boundary_ids = _direct_boundary_ids(selection.graph)
-    alias_pairs = _residual_alias_pairs(selection, boundary_ids)
+    alias_pairs = _residual_alias_pairs(
+        selection,
+        boundary_ids,
+        phases=plan.phases,
+        consumers=consumers,
+        output_roots=output_roots,
+    )
 
     def alias_root(value_id: str) -> str:
         seen: set[str] = set()
@@ -165,64 +201,68 @@ def assign_storage(plan: PhaseSchedule, *, reuse_workspace: bool = True) -> Kern
     alias_readers: dict[str, list[str]] = {}
     for output, root in alias_roots.items():
         alias_readers.setdefault(root, []).extend(consumers.get(output, ()))
+    phase_by_region = {phase.region_id: phase for phase in plan.phases}
+    interval_end_by_phase = {
+        phase.index: iv.end_pos + 1
+        for iv in barrier_intervals(plan.phases)
+        for phase in iv.phases
+    }
+    persistent_spaces = {
+        space.name: space for space in selection.target.persistent_on_chip_spaces()
+    }
+
     for selected in selection.selections:
         for value_id in selected.outputs:
+            out_contract = selected.body.layouts.outputs.get(value_id)
+            out_base_layout = (
+                TensorBufferLayout.from_contract(out_contract)
+                if out_contract is not None
+                else layouts[selected.region_id][0]
+            )
             if value_id in selection.graph.outputs or _aliases_boundary(
                 value_id, selection.graph, boundary_ids
             ):
                 continue
-            if value_id in alias_roots:
-                # The GEMM output is D = A @ B + residual, and residual's
-                # workspace dies at this phase. Write D with the TMA reduce-add
-                # atom into the residual's bytes; no extra copy or buffer.
-                bindings.append(
-                    TensorBinding(
-                        value_id=value_id,
-                        storage_id=alias_roots[value_id],
-                        kind="workspace",
-                        layout=_value_shaped(
-                            tile_maps[selected.region_id].output_layout,
-                            selection.graph.values[value_id],
-                        ),
-                        region_ids=(selected.region_id, *consumers.get(value_id, ())),
-                    )
-                )
-                continue
             if value_id in output_roots:
-                # A graph output views this value, so it must not share
-                # reusable workspace; give it per-call output storage.
                 bindings.append(
                     TensorBinding(
                         value_id=value_id,
                         storage_id=value_id,
                         kind="output",
-                        layout=_value_shaped(
-                            tile_maps[selected.region_id].output_layout,
-                            selection.graph.values[value_id],
-                        ),
+                        layout=_value_shaped(out_base_layout, selection.graph.values[value_id]),
+                        region_ids=(selected.region_id, *consumers.get(value_id, ())),
+                    )
+                )
+                continue
+            if value_id in alias_roots:
+                bindings.append(
+                    TensorBinding(
+                        value_id=value_id,
+                        storage_id=alias_roots[value_id],
+                        kind="workspace",
+                        layout=_value_shaped(out_base_layout, selection.graph.values[value_id]),
                         region_ids=(selected.region_id, *consumers.get(value_id, ())),
                     )
                 )
                 continue
 
-            source_layout = _value_shaped(
-                tile_maps[selected.region_id].output_layout,
-                selection.graph.values[value_id],
+            source_layout = _value_shaped(out_base_layout, selection.graph.values[value_id])
+            aliased_values = tuple(
+                vid for vid, root_id in alias_roots.items() if root_id == value_id
             )
-            conversions = tuple(
-                conversion
-                for conversion in selection.conversions
-                if conversion.value_id == value_id
+            consumer_layouts = tuple(
+                layout
+                for vid in (value_id, *aliased_values)
+                for region_id in consumers.get(vid, ())
+                for candidate_id, layout in layouts[region_id][1]
+                if candidate_id == vid
             )
-            consumer_layouts = (
-                ()
-                if conversions
-                else tuple(
-                    layout
-                    for region_id in consumers.get(value_id, ())
-                    for candidate_id, layout in tile_maps[region_id].input_layouts
-                    if candidate_id == value_id
-                )
+            preferred_space = selected.body.memory.preferred_output_space
+            target_space = preferred_space if preferred_space in persistent_spaces else "hbm"
+            space_align = (
+                persistent_spaces[target_space].alignment_bytes
+                if target_space in persistent_spaces
+                else min_alignment
             )
             readers = (*consumers.get(value_id, ()), *alias_readers.get(value_id, ()))
             workspace_requests.append(
@@ -233,53 +273,45 @@ def assign_storage(plan: PhaseSchedule, *, reuse_workspace: bool = True) -> Kern
                     (source_layout, *consumer_layouts),
                     readers,
                     plan.phases,
-                    min_alignment,
+                    space_align,
+                    memory_space=target_space,
+                    phase_by_region=phase_by_region,
+                    interval_end_by_phase=interval_end_by_phase,
                 )
             )
-            region_ids = (selected.region_id, *consumers.get(value_id, ()))
-            if conversions:
-                region_ids = (selected.region_id,)
             bindings.append(
                 TensorBinding(
                     value_id=value_id,
                     storage_id=value_id,
                     kind="workspace",
                     layout=source_layout,
-                    region_ids=region_ids,
+                    region_ids=(selected.region_id, *consumers.get(value_id, ())),
+                    memory_space=target_space,
                 )
             )
 
-            for conversion in conversions:
-                converted_id = f"{value_id}:converted:{conversion.target_region_id}"
-                workspace_requests.append(
-                    _make_workspace_request(
-                        converted_id,
-                        value_id,
-                        conversion.source_region_id,
-                        (conversion.target_layout,),
-                        (conversion.target_region_id,),
-                        plan.phases,
-                        min_alignment,
-                    )
-                )
-                bindings.append(
-                    TensorBinding(
-                        value_id=value_id,
-                        storage_id=converted_id,
-                        kind="conversion",
-                        layout=conversion.target_layout,
-                        region_ids=(conversion.target_region_id,),
-                    )
-                )
-
-    bindings.extend(_boundary_bindings(selection, tile_maps))
+    bindings.extend(_boundary_bindings(selection, layouts, consumers_map=consumers))
     bindings = _deduplicate_bindings(bindings)
     worker_scratch = _worker_scratch(plan)
-    offsets, _workspace_bytes = (
-        _allocate_workspace(workspace_requests, min_alignment)
-        if reuse_workspace
-        else _allocate_distinct_workspace(workspace_requests)
+    scratch_by_space = _worker_scratch_bytes_by_space(plan.phases, worker_scratch)
+    persistent_limits = {
+        space.name: (
+            max(0, space.capacity_bytes - scratch_by_space.get(space.name, 0))
+            if space.capacity_bytes is not None
+            else None
+        )
+        for space in selection.target.persistent_on_chip_spaces()
+    }
+    offsets, assigned_spaces = _allocate_multi_space_workspace(
+        workspace_requests,
+        min_alignment=min_alignment,
+        reuse_workspace=reuse_workspace,
+        space_capacities=persistent_limits,
     )
+    bindings = [
+        replace(binding, memory_space=assigned_spaces.get(binding.storage_id, binding.memory_space))
+        for binding in bindings
+    ]
     workspace = tuple(
         GlobalStorageAssignment(
             request.storage_id,
@@ -291,6 +323,7 @@ def assign_storage(plan: PhaseSchedule, *, reuse_workspace: bool = True) -> Kern
             request.alignment_bytes,
             request.layout,
             request.lifetime,
+            assigned_spaces[request.storage_id],
         )
         for request in workspace_requests
     )
@@ -300,25 +333,71 @@ def assign_storage(plan: PhaseSchedule, *, reuse_workspace: bool = True) -> Kern
         selection=selection,
         dependencies=plan.dependency_plan,
         phases=plan.phases,
-        tile_maps=tuple(tile_maps.values()),
         storage=storage,
         launch=launch,
     )
 
 
-def distinct_workspace(plan: KernelPlan) -> KernelPlan:
-    """The same plan with every workspace value in its own slice.
+def _worker_scratch_bytes_by_space(
+    phases: Sequence[ScheduledPhase],
+    worker_scratch: WorkerScratchPlan,
+) -> dict[str, int]:
+    """Peak worker-scratch bytes per memory space across all scheduled phases."""
+    scratch_by_space: dict[str, int] = {}
+    for phase_layout, phase in zip(worker_scratch.phases, phases, strict=True):
+        space_name = phase.body.scratch.memory_space
+        if phase_layout.size_bytes > scratch_by_space.get(space_name, 0):
+            scratch_by_space[space_name] = phase_layout.size_bytes
+    return scratch_by_space
 
-    Table launches read workspace addresses from the device address table, so
-    the compiled kernel runs unchanged on this storage, and every intermediate
-    is still readable after the call."""
+
+def distinct_workspace(plan: KernelPlan) -> KernelPlan:
+    """The same plan with every workspace value in its own slice per memory space."""
+    target = plan.selection.target
+    min_alignment = target.min_buffer_alignment_bytes if target is not None else 128
+    scratch_by_space = _worker_scratch_bytes_by_space(plan.phases, plan.storage.worker_scratch)
+    space_caps = (
+        {
+            space.name: max(0, space.capacity_bytes - scratch_by_space.get(space.name, 0))
+            for space in target.persistent_on_chip_spaces()
+            if space.capacity_bytes is not None
+        }
+        if target is not None
+        else {}
+    )
     workspace = []
-    end = 0
+    assigned_spaces: dict[str, str] = {}
+    ends: dict[str, int] = {}
     for assignment in plan.storage.workspace:
-        offset = _round_up(end, assignment.alignment_bytes)
-        workspace.append(replace(assignment, offset_bytes=offset))
-        end = offset + assignment.size_bytes
-    distinct = replace(plan, storage=replace(plan.storage, workspace=tuple(workspace)))
+        space_name = assignment.memory_space
+        align = max(min_alignment, assignment.alignment_bytes)
+        end = ends.get(space_name, 0)
+        offset = _round_up(end, align)
+        cap = space_caps.get(space_name)
+        if cap is not None and offset + assignment.size_bytes > cap:
+            space_name = "hbm"
+            end = ends.get(space_name, 0)
+            offset = _round_up(end, align)
+        assigned_spaces[assignment.storage_id] = space_name
+        workspace.append(
+            replace(
+                assignment,
+                offset_bytes=offset,
+                alignment_bytes=align,
+                memory_space=space_name,
+            )
+        )
+        ends[space_name] = offset + assignment.size_bytes
+    bindings = tuple(
+        replace(binding, memory_space=assigned_spaces.get(binding.storage_id, binding.memory_space))
+        for binding in plan.storage.bindings
+    )
+    new_storage = replace(plan.storage, workspace=tuple(workspace), bindings=bindings)
+    distinct = replace(
+        plan,
+        storage=new_storage,
+        launch=replace(plan.launch, required_workspace_bytes=new_storage.workspace_bytes),
+    )
     verify_plan(distinct)
     return distinct
 
@@ -335,50 +414,81 @@ def verify_plan(plan: KernelPlan) -> None:
     selected_regions = tuple(selected.region_id for selected in plan.selection.selections)
     if phase_regions != selected_regions:
         raise InvalidStorage("scheduled phases do not cover the selected bodies")
-    if tuple(tile_map.region_id for tile_map in plan.tile_maps) != selected_regions:
-        raise InvalidStorage("tile maps do not cover the selected bodies")
     if plan.dependencies is None:
         raise InvalidStorage("kernel plan is missing its dependency plan")
 
+    output_binding_ids = {
+        binding.value_id for binding in plan.storage.bindings if binding.kind == "output"
+    }
     for value_id in plan.selection.graph.outputs:
-        if not any(
-            binding.value_id == value_id and binding.kind == "output"
-            for binding in plan.storage.bindings
-        ):
+        if value_id not in output_binding_ids:
             raise InvalidStorage(f"missing output binding for {value_id}")
 
-    completed_regions: set[str] = set()
+    completed_before_barrier: set[str] = set()
+    completed_in_interval: set[str] = set()
+    phase_by_region = {phase.region_id: phase for phase in plan.phases}
     for phase in plan.phases:
         expected = tuple(sorted(plan.dependencies.prerequisites_for(phase.region_id)))
         if phase.dependencies != expected:
             raise InvalidStorage(f"{phase.region_id} phase dependencies are inconsistent")
-        if any(prerequisite not in completed_regions for prerequisite in phase.dependencies):
+        for prerequisite in phase.dependencies:
+            if prerequisite in completed_before_barrier:
+                continue
+            if prerequisite in completed_in_interval:
+                if prerequisite in phase.counted or phase_by_region[prerequisite].recompute:
+                    continue
+                raise InvalidStorage(
+                    f"{phase.region_id} depends on same-interval phase {prerequisite} "
+                    "without a barrier, recompute, or counted wait"
+                )
             raise InvalidStorage(f"{phase.region_id} has a prerequisite in a later phase")
-        completed_regions.add(phase.region_id)
+        completed_in_interval.add(phase.region_id)
+        if phase.barrier is not None:
+            completed_before_barrier.update(completed_in_interval)
+            completed_in_interval.clear()
 
     binding_by_region_value = {
         (region_id, binding.value_id): binding
         for binding in plan.storage.bindings
         for region_id in binding.region_ids
     }
+    selected_by_region = {selected.region_id: selected for selected in plan.selection.selections}
     for phase in plan.phases:
-        for value_id in _phase_values(phase, plan.selection):
+        for value_id in _phase_values(phase, plan.selection, selected_by_region):
             if (phase.region_id, value_id) not in binding_by_region_value:
                 raise InvalidStorage(f"{phase.region_id} has no storage binding for {value_id}")
 
     workspace_ids = {assignment.storage_id for assignment in plan.storage.workspace}
+    boundary_storage_ids = {
+        binding.storage_id for binding in plan.storage.bindings if binding.boundary
+    }
     for binding in plan.storage.bindings:
         if binding.boundary and binding.storage_id in workspace_ids:
             raise InvalidStorage(f"boundary binding {binding.value_id} uses workspace storage")
 
-    phase_by_region = {phase.region_id: phase for phase in plan.phases}
+    space_sizes: dict[str, int] = {}
+    workspace_space_by_id: dict[str, str] = {}
+    for assignment in plan.storage.workspace:
+        workspace_space_by_id[assignment.storage_id] = assignment.memory_space
+        end_byte = assignment.offset_bytes + assignment.size_bytes
+        if end_byte > space_sizes.get(assignment.memory_space, 0):
+            space_sizes[assignment.memory_space] = end_byte
+
+    scratch_by_space = _worker_scratch_bytes_by_space(plan.phases, plan.storage.worker_scratch)
+    for space in plan.selection.target.persistent_on_chip_spaces():
+        used = space_sizes.get(space.name, 0) + scratch_by_space.get(space.name, 0)
+        if space.capacity_bytes is not None and used > space.capacity_bytes:
+            raise InvalidStorage(
+                f"workspace space {space.name!r} uses {used} bytes "
+                f"(workspace {space_sizes.get(space.name, 0)} + scratch "
+                f"{scratch_by_space.get(space.name, 0)}), exceeding capacity {space.capacity_bytes}"
+            )
+
     for assignment in plan.storage.workspace:
         if assignment.offset_bytes % assignment.alignment_bytes:
             raise InvalidStorage(f"workspace slice {assignment.storage_id} is misaligned")
         if assignment.size_bytes < assignment.required_bytes:
             raise InvalidStorage(f"workspace slice {assignment.storage_id} is undersized")
-        if assignment.offset_bytes + assignment.size_bytes > plan.storage.workspace_bytes:
-            raise InvalidStorage(f"workspace slice {assignment.storage_id} exceeds workspace")
 
         lifetime = assignment.lifetime
         if lifetime.start_phase < 0 or lifetime.end_phase > len(plan.phases):
@@ -395,89 +505,104 @@ def verify_plan(plan: KernelPlan) -> None:
                     f"workspace slice {assignment.storage_id} has an invalid reader"
                 )
 
-    for index, left in enumerate(plan.storage.workspace):
-        for right in plan.storage.workspace[index + 1 :]:
-            lifetime_overlap = (
-                left.lifetime.start_phase < right.lifetime.end_phase
-                and right.lifetime.start_phase < left.lifetime.end_phase
+    for binding in plan.storage.bindings:
+        if (
+            not binding.boundary
+            and binding.storage_id not in workspace_ids
+            and binding.storage_id not in boundary_storage_ids
+        ):
+            raise InvalidStorage(
+                f"internal binding {binding.value_id} references unknown storage {binding.storage_id}"
             )
-            byte_overlap = (
-                left.offset_bytes < right.offset_bytes + right.size_bytes
-                and right.offset_bytes < left.offset_bytes + left.size_bytes
+        assigned_space = workspace_space_by_id.get(binding.storage_id)
+        if assigned_space is not None and binding.memory_space != assigned_space:
+            raise InvalidStorage(
+                f"binding {binding.value_id} targets memory_space {binding.memory_space!r} "
+                f"but storage {binding.storage_id} lives in {assigned_space!r}"
             )
-            if lifetime_overlap and byte_overlap:
-                raise InvalidStorage(
-                    f"workspace slice {left.storage_id} overlaps {right.storage_id}"
-                )
 
+    _verify_workspace_non_overlap(plan.storage.workspace)
     _verify_worker_scratch(plan)
     _verify_launch(plan)
     _verify_collective_participation(plan)
     _verify_state_bindings(plan)
+    verify_barrier_elisions(plan, plan.barrier_elisions)
 
 
-def _tile_maps(selection: BodySelectionPlan) -> tuple[TileMap, ...]:
-    return make_tile_maps(selection)
-
-
-def _consumers(selection: BodySelectionPlan) -> dict[str, tuple[str, ...]]:
-    # Boundary bindings ask once per value; build the map once per selection.
-    cached = _CONSUMERS_CACHE.get(id(selection))
-    if cached is not None and cached[0] is selection:
-        return cached[1]
-    result = _build_consumers(selection)
-    _CONSUMERS_CACHE.clear()
-    _CONSUMERS_CACHE[id(selection)] = (selection, result)
-    return result
-
-
-_CONSUMERS_CACHE: dict[int, tuple[BodySelectionPlan, dict[str, tuple[str, ...]]]] = {}
+def _verify_workspace_non_overlap(workspace: Sequence[GlobalStorageAssignment]) -> None:
+    """O(W log W) sweep-line verification that no two workspace slices in the
+    same memory space overlap in both lifetime and byte range."""
+    by_space: dict[str, list[GlobalStorageAssignment]] = {}
+    for assignment in workspace:
+        if assignment.size_bytes > 0:
+            by_space.setdefault(assignment.memory_space, []).append(assignment)
+    for assignments in by_space.values():
+        if len(assignments) < 2:
+            continue
+        events: list[tuple[int, int, int, int, str]] = []
+        for a in assignments:
+            end_byte = a.offset_bytes + a.size_bytes
+            events.append((a.lifetime.start_phase, 1, a.offset_bytes, end_byte, a.storage_id))
+            events.append((a.lifetime.end_phase, 0, a.offset_bytes, end_byte, a.storage_id))
+        events.sort()
+        active: list[tuple[int, int, str]] = []
+        for _, kind, offset, end_byte, storage_id in events:
+            item = (offset, end_byte, storage_id)
+            if kind == 0:
+                pos = bisect.bisect_left(active, item)
+                if pos < len(active) and active[pos] == item:
+                    active.pop(pos)
+                continue
+            pos = bisect.bisect_left(active, item)
+            if pos > 0 and active[pos - 1][1] > offset:
+                raise InvalidStorage(f"workspace slice {active[pos - 1][2]} overlaps {storage_id}")
+            if pos < len(active) and active[pos][0] < end_byte:
+                raise InvalidStorage(f"workspace slice {storage_id} overlaps {active[pos][2]}")
+            active.insert(pos, item)
 
 
 def _build_consumers(selection: BodySelectionPlan) -> dict[str, tuple[str, ...]]:
     consumers: dict[str, list[str]] = {}
     graph = selection.graph
+    assert graph is not None
     for selected in selection.selections:
         for value_id in selected.inputs:
-            for consumer_id in _storage_value_ids(value_id, graph):
+            related = {value_id, *storage_roots(graph.values, value_id)}
+            # Walk direct alias chains so intermediate alias value IDs also record consumers.
+            pending = [value_id]
+            seen = {value_id}
+            while pending:
+                cur = pending.pop()
+                val = graph.values.get(cur)
+                if val is None:
+                    continue
+                for nxt in (val.storage_relation.storage_id, *val.storage_relation.aliases):
+                    if nxt is not None and nxt not in seen:
+                        seen.add(nxt)
+                        related.add(nxt)
+                        pending.append(nxt)
+            for consumer_id in related:
                 consumers.setdefault(consumer_id, []).append(selected.region_id)
-    return {value_id: tuple(region_ids) for value_id, region_ids in consumers.items()}
-
-
-def _storage_value_ids(
-    value_id: str, graph: ComputeGraph, seen: set[str] | None = None
-) -> tuple[str, ...]:
-    seen = seen or set()
-    if value_id in seen:
-        return ()
-    seen.add(value_id)
-    value = graph.values.get(value_id)
-    if value is None:
-        return (value_id,)
-    relation = value.storage_relation
-    related_ids = (value_id, relation.storage_id, *relation.aliases)
-    return tuple(
-        dict.fromkeys(
-            related_id
-            for related_id in related_ids
-            if related_id is not None
-            for related_id in (related_id, *_storage_value_ids(related_id, graph, seen))
-        )
-    )
+    return {value_id: tuple(dict.fromkeys(rids)) for value_id, rids in consumers.items()}
 
 
 def _output_storage_roots(graph: ComputeGraph) -> frozenset[str]:
     roots: set[str] = set()
-    pending = list(graph.outputs)
-    while pending:
-        value = graph.values.get(pending.pop())
-        if value is None:
-            continue
-        relation = value.storage_relation
-        for related in (*relation.aliases, relation.storage_id):
-            if related is not None and related != value.id and related not in roots:
-                roots.add(related)
-                pending.append(related)
+    for out_id in graph.outputs:
+        for root_id in storage_roots(graph.values, out_id):
+            if root_id != out_id:
+                roots.add(root_id)
+        pending = [out_id]
+        seen = {out_id}
+        while pending:
+            val = graph.values.get(pending.pop())
+            if val is None:
+                continue
+            for rel in (*val.storage_relation.aliases, val.storage_relation.storage_id):
+                if rel is not None and rel != out_id and rel not in seen:
+                    seen.add(rel)
+                    roots.add(rel)
+                    pending.append(rel)
     return frozenset(roots)
 
 
@@ -493,24 +618,32 @@ def _direct_boundary_ids(graph: ComputeGraph) -> frozenset[str]:
 
 
 def _aliases_boundary(
-    value_id: str, graph: ComputeGraph, boundary_ids: frozenset[str], seen: set[str] | None = None
+    value_id: str, graph: ComputeGraph, boundary_ids: frozenset[str]
 ) -> bool:
-    seen = seen or set()
-    if value_id in boundary_ids or value_id in seen:
-        return value_id in boundary_ids
-    seen.add(value_id)
-    value = graph.values.get(value_id)
-    if value is None:
-        return False
-    return any(
-        _aliases_boundary(alias, graph, boundary_ids, seen)
-        for alias in value.storage_relation.aliases
-    )
+    if value_id in boundary_ids:
+        return True
+    if storage_roots(graph.values, value_id) & boundary_ids:
+        return True
+    pending = [value_id]
+    seen = {value_id}
+    while pending:
+        val = graph.values.get(pending.pop())
+        if val is None:
+            continue
+        for alias in val.storage_relation.aliases:
+            if alias in boundary_ids:
+                return True
+            if alias not in seen:
+                seen.add(alias)
+                pending.append(alias)
+    return False
 
 
-def _pure_residual_add(program: Any) -> str | None:
-    """The input value of a ``residual + acc`` post expression, else None."""
-    post = program.post
+def _pure_residual_add_load(program: Any) -> tuple[str, str] | None:
+    """``(load_id, value_id)`` of a ``residual + acc`` post expression, else None."""
+    post = getattr(program, "post", None)
+    if isinstance(post, Cast):
+        post = post.operand
     if not isinstance(post, Binary) or post.operator != "add":
         return None
 
@@ -519,39 +652,117 @@ def _pure_residual_add(program: Any) -> str | None:
             isinstance(expr, Cast) and isinstance(expr.operand, Accumulator)
         )
 
-    if accumulator(post.lhs) and isinstance(post.rhs, Load):
-        load_id = post.rhs.load_id
-    elif accumulator(post.rhs) and isinstance(post.lhs, Load):
-        load_id = post.lhs.load_id
+    def load_id_of(expr: Any) -> str | None:
+        if isinstance(expr, Load):
+            return expr.load_id
+        if isinstance(expr, Cast) and isinstance(expr.operand, Load):
+            return expr.operand.load_id
+        return None
+
+    if accumulator(post.lhs) and load_id_of(post.rhs) is not None:
+        load_id = load_id_of(post.rhs)
+    elif accumulator(post.rhs) and load_id_of(post.lhs) is not None:
+        load_id = load_id_of(post.lhs)
     else:
         return None
     for load in program.loads:
         if load.id == load_id:
-            return load.value_id
+            return (load.id, load.value_id)
     return None
 
 
 def _residual_alias_pairs(
-    selection: BodySelectionPlan, boundary_ids: frozenset[str]
+    selection: BodySelectionPlan,
+    boundary_ids: frozenset[str],
+    *,
+    phases: Sequence[ScheduledPhase] = (),
+    consumers: Mapping[str, tuple[str, ...]] | None = None,
+    output_roots: frozenset[str] = frozenset(),
 ) -> dict[str, str]:
-    """{GEMM output -> residual workspace} for a pure residual-add epilogue
-    whose body accumulates into its output in place
-    (``MemoryContract.inplace_output_accumulation``)."""
+    """{contraction output -> residual workspace} for an in-place residual-add
+    epilogue when ``MemoryContract.inplace_output_accumulation`` is enabled."""
     graph = selection.graph
+    assert graph is not None
+    if consumers is None:
+        consumers = _build_consumers(selection)
+    interval_by_region = {
+        phase.region_id: iv.index
+        for iv in barrier_intervals(phases)
+        for phase in iv.phases
+    }
+    consumers_by_root: dict[str, set[str]] = {}
+    for value_id, rids in consumers.items():
+        consumers_by_root.setdefault(root_storage_id(graph.values, value_id), set()).update(rids)
+    producers_by_root: dict[str, set[str]] = {}
+    for selected in selection.selections:
+        for output_id in selected.outputs:
+            producers_by_root.setdefault(root_storage_id(graph.values, output_id), set()).add(
+                selected.region_id
+            )
+
     pairs: dict[str, str] = {}
+    claimed_roots: set[str] = set()
     for selected in selection.selections:
         program = selected.program
         if program.family != "contraction" or not selected.body.memory.inplace_output_accumulation:
             continue
         output = program.store.value_id
-        residual = _pure_residual_add(program)
-        if residual is None or output in graph.outputs or residual in graph.outputs:
+        res_info = _pure_residual_add_load(program)
+        if res_info is None:
+            continue
+        res_load_id, residual = res_info
+        res_root = root_storage_id(graph.values, residual)
+        if any(
+            load.id != res_load_id and root_storage_id(graph.values, load.value_id) == res_root
+            for load in program.loads
+        ):
+            continue
+        if (
+            res_root in claimed_roots
+            or output in graph.outputs
+            or residual in graph.outputs
+            or res_root in graph.outputs
+            or output in output_roots
+            or residual in output_roots
+            or res_root in output_roots
+        ):
             continue
         if output in boundary_ids or _aliases_boundary(output, graph, boundary_ids):
             continue
-        if _aliases_boundary(residual, graph, boundary_ids):
+        if res_root in boundary_ids or _aliases_boundary(residual, graph, boundary_ids):
             continue
-        pairs[output] = residual
+        out_val = graph.values.get(output)
+        res_val = graph.values.get(residual)
+        if (
+            out_val is None
+            or res_val is None
+            or out_val.dtype != res_val.dtype
+            or out_val.shape is None
+            or res_val.shape is None
+            or out_val.strides is None
+            or res_val.strides is None
+        ):
+            continue
+        out_layout = TensorBufferLayout(out_val.dtype, tuple(out_val.shape), tuple(out_val.strides), 1)
+        res_layout = TensorBufferLayout(res_val.dtype, tuple(res_val.shape), tuple(res_val.strides), 1)
+        if not out_layout.same_dense_memory(res_layout):
+            continue
+        if interval_by_region:
+            my_iv = interval_by_region.get(selected.region_id)
+            if my_iv is None:
+                continue
+            other_consumers = [
+                rid for rid in consumers_by_root.get(res_root, ()) if rid != selected.region_id
+            ]
+            if any(interval_by_region.get(rid, my_iv) >= my_iv for rid in other_consumers):
+                continue
+            other_producers = [
+                rid for rid in producers_by_root.get(res_root, ()) if rid != selected.region_id
+            ]
+            if any(interval_by_region.get(rid, my_iv) >= my_iv for rid in other_producers):
+                continue
+        pairs[output] = res_root
+        claimed_roots.add(res_root)
     return pairs
 
 
@@ -565,6 +776,7 @@ class _WorkspaceRequest:
     alignment_bytes: int
     layout: TensorBufferLayout
     lifetime: StorageLifetime
+    memory_space: str = "hbm"
 
 
 def _make_workspace_request(
@@ -575,13 +787,18 @@ def _make_workspace_request(
     reader_region_ids: tuple[str, ...],
     phases: tuple[ScheduledPhase, ...],
     min_alignment: int = 128,
+    *,
+    memory_space: str = "hbm",
+    phase_by_region: Mapping[str, ScheduledPhase] | None = None,
+    interval_end_by_phase: Mapping[int, int] | None = None,
 ) -> _WorkspaceRequest:
     if not layouts:
         raise InvalidStorage(f"workspace value {value_id} has no layout")
     required_bytes = max(_layout_size_bytes(layout) for layout in layouts)
     alignment_bytes = max(min_alignment, *(layout.alignment_bytes for layout in layouts))
     size = _round_up(required_bytes, min_alignment)
-    phase_by_region = {phase.region_id: phase for phase in phases}
+    if phase_by_region is None:
+        phase_by_region = {phase.region_id: phase for phase in phases}
     producer = phase_by_region.get(producer_region_id)
     if producer is None:
         raise InvalidStorage(f"workspace value {value_id} has no producer phase")
@@ -593,14 +810,13 @@ def _make_workspace_request(
     )
     last_use = max((reader.index for reader in readers), default=producer.index)
     last_use = max(last_use, producer.index)
-    # Phases between grid barriers may run concurrently on different CTAs, so
-    # storage is released at the barrier that closes its last use, not after
-    # the using phase.
-    end_index = last_use
-    while end_index + 1 < len(phases) and phases[end_index].barrier is None:
-        end_index += 1
-    end_phase = end_index + 1
-    release_phase = phases[end_index]
+    if interval_end_by_phase is not None and last_use in interval_end_by_phase:
+        end_phase = interval_end_by_phase[last_use]
+    else:
+        end_phase = next(
+            (iv.end_pos + 1 for iv in barrier_intervals(phases) if iv.start_pos <= last_use <= iv.end_pos),
+            last_use + 1,
+        )
     return _WorkspaceRequest(
         storage_id,
         value_id,
@@ -613,170 +829,266 @@ def _make_workspace_request(
             producer.index,
             end_phase,
             tuple(dict.fromkeys(reader_region_ids)),
-            "phase_barrier" if release_phase.barrier is not None else "body_completion",
         ),
+        memory_space,
     )
 
 
-def _allocate_distinct_workspace(
+def _allocate_multi_space_workspace(
     requests: Sequence[_WorkspaceRequest],
-) -> tuple[Mapping[str, int], int]:
-    offsets: dict[str, int] = {}
-    end = 0
-    for request in requests:
-        offsets[request.storage_id] = _round_up(end, request.alignment_bytes)
-        end = offsets[request.storage_id] + request.size_bytes
-    return offsets, end
-
-
-def _allocate_workspace(
-    requests: Sequence[_WorkspaceRequest],
+    *,
     min_alignment: int = 128,
-) -> tuple[Mapping[str, int], int]:
-    events: list[tuple[int, int, str]] = []
-    for request in requests:
-        events.extend(
-            (
-                (request.lifetime.start_phase, 1, request.storage_id),
-                (request.lifetime.end_phase, 0, request.storage_id),
-            )
+    reuse_workspace: bool = True,
+    space_capacities: Mapping[str, int | None] = (),
+    spill_space: str = "hbm",
+) -> tuple[dict[str, int], dict[str, str]]:
+    """Allocate each memory space independently in O(W log W); spill on-chip
+    persistent allocations to ``spill_space`` when a space exceeds its capacity."""
+    by_space: dict[str, list[_WorkspaceRequest]] = {}
+    for req in requests:
+        by_space.setdefault(req.memory_space, []).append(req)
+    offsets: dict[str, int] = {}
+    assigned_spaces: dict[str, str] = {}
+    spilled: list[_WorkspaceRequest] = []
+    caps = dict(space_capacities)
+    for space, space_reqs in list(by_space.items()):
+        if space == spill_space:
+            continue
+        kept_offsets, _, space_spilled = _allocate_space_workspace(
+            space_reqs,
+            capacity=caps.get(space),
+            min_alignment=min_alignment,
+            reuse_workspace=reuse_workspace,
         )
-    events.sort()
+        for sid, off in kept_offsets.items():
+            offsets[sid] = off
+            assigned_spaces[sid] = space
+        for req in space_spilled:
+            spilled.append(replace(req, memory_space=spill_space))
+    backing_reqs = [*by_space.get(spill_space, ()), *spilled]
+    if backing_reqs:
+        backing_offsets, _, _ = _allocate_space_workspace(
+            backing_reqs,
+            capacity=None,
+            min_alignment=min_alignment,
+            reuse_workspace=reuse_workspace,
+        )
+        for req in backing_reqs:
+            offsets[req.storage_id] = backing_offsets[req.storage_id]
+            assigned_spaces[req.storage_id] = spill_space
+    return offsets, assigned_spaces
+
+
+def _allocate_space_workspace(
+    requests: Sequence[_WorkspaceRequest],
+    *,
+    capacity: int | None = None,
+    min_alignment: int = 128,
+    reuse_workspace: bool = True,
+) -> tuple[dict[str, int], int, list[_WorkspaceRequest]]:
+    """O(W log W) sweep-line interval allocator with optional ``capacity`` cap."""
+    if not reuse_workspace:
+        offsets: dict[str, int] = {}
+        spilled: list[_WorkspaceRequest] = []
+        end = 0
+        for request in requests:
+            align = max(min_alignment, request.alignment_bytes)
+            start = _round_up(end, align)
+            if capacity is not None and start + request.size_bytes > capacity:
+                spilled.append(request)
+                continue
+            offsets[request.storage_id] = start
+            end = start + request.size_bytes
+        return offsets, _round_up(end, min_alignment), spilled
 
     request_by_id = {request.storage_id: request for request in requests}
-    offsets: dict[str, int] = {}
+    events: list[tuple[int, int, int, str]] = []
+    for request in requests:
+        events.append((request.lifetime.start_phase, 1, -request.size_bytes, request.storage_id))
+        events.append((request.lifetime.end_phase, 0, 0, request.storage_id))
+    events.sort()
+
+    offsets = {}
+    spilled = []
     free_ranges: list[tuple[int, int]] = []
     peak = 0
-    for _, event_kind, storage_id in events:
+    for _, event_kind, _, storage_id in events:
         request = request_by_id[storage_id]
         if event_kind == 0:
-            free_ranges.append((offsets[storage_id], offsets[storage_id] + request.size_bytes))
-            free_ranges.sort()
-            merged: list[tuple[int, int]] = []
-            for start, end in free_ranges:
-                if merged and start <= merged[-1][1]:
-                    merged[-1] = (merged[-1][0], max(merged[-1][1], end))
-                else:
-                    merged.append((start, end))
-            free_ranges = merged
+            if storage_id not in offsets:
+                continue
+            start = offsets[storage_id]
+            end = start + request.size_bytes
+            pos = bisect.bisect_left(free_ranges, (start, end))
+            if pos > 0 and free_ranges[pos - 1][1] >= start:
+                pos -= 1
+                start = free_ranges[pos][0]
+                end = max(free_ranges[pos][1], end)
+                free_ranges[pos] = (start, end)
+            else:
+                free_ranges.insert(pos, (start, end))
+            while pos + 1 < len(free_ranges) and free_ranges[pos + 1][0] <= end:
+                end = max(end, free_ranges[pos + 1][1])
+                free_ranges[pos] = (start, end)
+                free_ranges.pop(pos + 1)
             continue
 
-        candidates = []
+        align = max(min_alignment, request.alignment_bytes)
+        best_waste = -1
+        best_offset = 0
+        best_index = -1
         for range_index, (start, end) in enumerate(free_ranges):
-            offset = _round_up(start, request.alignment_bytes)
-            if offset + request.size_bytes <= end:
-                candidates.append((end - offset - request.size_bytes, offset, range_index))
-        if candidates:
-            _, offset, range_index = min(candidates)
-            start, end = free_ranges.pop(range_index)
+            offset = _round_up(start, align)
+            rem = end - offset - request.size_bytes
+            if rem >= 0 and (
+                best_index < 0 or rem < best_waste or (rem == best_waste and offset < best_offset)
+            ):
+                best_waste = rem
+                best_offset = offset
+                best_index = range_index
+        if best_index >= 0:
+            start, end = free_ranges.pop(best_index)
+            offset = best_offset
+            insert_at = best_index
             if start < offset:
-                free_ranges.append((start, offset))
+                free_ranges.insert(insert_at, (start, offset))
+                insert_at += 1
             if offset + request.size_bytes < end:
-                free_ranges.append((offset + request.size_bytes, end))
-            free_ranges.sort()
+                free_ranges.insert(insert_at, (offset + request.size_bytes, end))
         else:
-            offset = _round_up(peak, request.alignment_bytes)
+            offset = _round_up(peak, align)
+            if capacity is not None and offset + request.size_bytes > capacity:
+                spilled.append(request)
+                continue
             peak = offset + request.size_bytes
         offsets[storage_id] = offset
-    return offsets, _round_up(peak, min_alignment)
+    return offsets, _round_up(peak, min_alignment), spilled
 
 
 def _boundary_bindings(
-    selection: BodySelectionPlan, tile_maps: Mapping[str, TileMap]
+    selection: BodySelectionPlan,
+    layouts: Mapping[str, tuple[TensorBufferLayout, tuple[tuple[str, TensorBufferLayout], ...]]],
+    *,
+    consumers_map: Mapping[str, tuple[str, ...]] | None = None,
 ) -> list[TensorBinding]:
     graph = selection.graph
+    assert graph is not None
     parameter_names = set(getattr(graph.runtime_context, "parameter_names", None) or ())
     state_value_ids = _state_value_ids(graph)
-    bindings: list[TensorBinding] = []
+    if consumers_map is None:
+        consumers_map = _build_consumers(selection)
+    first_input_layout: dict[str, TensorBufferLayout] = {}
+    output_regions_by_value: dict[str, list[str]] = {}
+    for selected in selection.selections:
+        for candidate_id, candidate_layout in layouts[selected.region_id][1]:
+            first_input_layout.setdefault(candidate_id, candidate_layout)
+        for output_id in selected.outputs:
+            output_regions_by_value.setdefault(output_id, []).append(selected.region_id)
 
-    for value_id in graph.inputs:
+    bindings: list[TensorBinding] = []
+    bound: set[str] = set()
+
+    def add_binding(value_id: str, kind: str) -> None:
         bindings.append(
             _make_boundary_binding(
                 value_id,
                 selection,
-                tile_maps,
-                "state" if value_id in state_value_ids else "input",
+                layouts,
+                kind,
+                first_input_layout=first_input_layout,
+                output_regions_by_value=output_regions_by_value,
+                consumers_map=consumers_map,
             )
         )
+        bound.add(value_id)
 
-    for value_id, value in graph.values.items():
+    for value_id in graph.inputs:
+        value = graph.values[value_id]
         if value.binding_name in parameter_names:
-            bindings.append(_make_boundary_binding(value_id, selection, tile_maps, "parameter"))
+            kind = "parameter"
+        elif value_id in state_value_ids:
+            kind = "state"
+        else:
+            kind = "input"
+        add_binding(value_id, kind)
+
+    bound_param_ids = {binding.value_id for binding in bindings if binding.kind == "parameter"}
+    for value_id, value in graph.values.items():
+        if value.binding_name in parameter_names and value_id not in bound_param_ids:
+            add_binding(value_id, "parameter")
 
     for value_id in graph.outputs:
-        bindings.append(_make_boundary_binding(value_id, selection, tile_maps, "output"))
+        add_binding(value_id, "output")
 
-    selected_outputs = {
-        value_id for selected in selection.selections for value_id in selected.outputs
-    }
+    selected_outputs = set(output_regions_by_value)
     for selected in selection.selections:
         for value_id in selected.inputs:
-            if value_id not in selected_outputs and not any(
-                binding.value_id == value_id for binding in bindings
-            ):
-                bindings.append(
-                    _make_boundary_binding(
-                        value_id,
-                        selection,
-                        tile_maps,
-                        "state" if value_id in state_value_ids else "alias",
-                    )
-                )
-    # A region output that aliases a boundary tensor and has no reader, such
-    # as the result of an in-place state write, still needs its binding.
+            if value_id not in selected_outputs and value_id not in bound:
+                add_binding(value_id, "state" if value_id in state_value_ids else "alias")
     direct_boundary_ids = _direct_boundary_ids(graph)
-    bound = {binding.value_id for binding in bindings}
     for selected in selection.selections:
         for value_id in selected.outputs:
             if value_id not in bound and _aliases_boundary(value_id, graph, direct_boundary_ids):
-                bindings.append(_make_boundary_binding(value_id, selection, tile_maps, "alias"))
-                bound.add(value_id)
+                add_binding(value_id, "alias")
     return bindings
 
 
 def _state_value_ids(graph: ComputeGraph) -> frozenset[str]:
+    graph_inputs = set(graph.inputs)
     state_ids: set[str] = set()
     for operation in graph.ops.values():
-        if not (
-            operation.effects.get("mutates_inputs") or operation.effects.get("may_mutate_inputs")
-        ):
+        if not (operation.effects.mutates_inputs or operation.effects.may_mutate_inputs):
             continue
-        written = operation.effects.get("mutated_operands", operation.operands)
-        state_ids.update(value_id for value_id in written if value_id in graph.inputs)
+        for value_id in op_written_values(operation):
+            if value_id in graph_inputs:
+                state_ids.add(value_id)
+            state_ids.update(storage_roots(graph.values, value_id) & graph_inputs)
     return frozenset(state_ids)
 
 
 def _verify_state_bindings(plan: KernelPlan) -> None:
-    """Every input a region writes in place (an absorbed scatter's target)
-    is a ``state`` binding, never workspace."""
+    """Every input a region writes in place is a state binding, never workspace."""
     workspace_ids = {assignment.storage_id for assignment in plan.storage.workspace}
     kinds = {binding.value_id: binding.kind for binding in plan.storage.bindings}
     for selected in plan.selection.selections:
-        for scatter in selected.program.absorbed_scatters:
+        for scatter in getattr(selected.program, "absorbed_scatters", ()):
             if scatter.target_value_id in workspace_ids or kinds.get(scatter.target_value_id) != "state":
                 raise InvalidStorage(
                     f"scatter target {scatter.target_value_id} is not a state binding"
+                )
+        for _alias_id, target_id in getattr(selected.program, "inplace_targets", ()):
+            if target_id in workspace_ids:
+                raise InvalidStorage(
+                    f"in-place target {target_id} cannot live in reusable workspace"
                 )
 
 
 def _make_boundary_binding(
     value_id: str,
     selection: BodySelectionPlan,
-    tile_maps: Mapping[str, TileMap],
+    layouts: Mapping[str, tuple[TensorBufferLayout, tuple[tuple[str, TensorBufferLayout], ...]]],
     kind: str,
+    *,
+    first_input_layout: Mapping[str, TensorBufferLayout] | None = None,
+    output_regions_by_value: Mapping[str, Sequence[str]] | None = None,
+    consumers_map: Mapping[str, tuple[str, ...]] | None = None,
 ) -> TensorBinding:
     graph = selection.graph
+    assert graph is not None
     value = graph.values[value_id]
-    layout = None
-    for selected in selection.selections:
-        if value_id not in selected.inputs:
-            continue
-        for candidate_id, candidate_layout in tile_maps[selected.region_id].input_layouts:
-            if candidate_id == value_id:
-                layout = candidate_layout
+    if first_input_layout is not None:
+        layout = first_input_layout.get(value_id)
+    else:
+        layout = None
+        for selected in selection.selections:
+            if value_id not in selected.inputs:
+                continue
+            for candidate_id, candidate_layout in layouts[selected.region_id][1]:
+                if candidate_id == value_id:
+                    layout = candidate_layout
+                    break
+            if layout is not None:
                 break
-        if layout is not None:
-            break
     if layout is None and value.shape is not None and value.strides is not None:
         layout = TensorBufferLayout(
             dtype=value.dtype or "unknown",
@@ -784,32 +1096,28 @@ def _make_boundary_binding(
             strides=value.strides,
             alignment_bytes=DTYPE_BYTES.get(value.dtype or "", 1),
         )
+    consumers = consumers_map if consumers_map is not None else _build_consumers(selection)
+    output_regions = (
+        output_regions_by_value.get(value_id, ())
+        if output_regions_by_value is not None
+        else tuple(
+            selected.region_id
+            for selected in selection.selections
+            if value_id in selected.outputs
+        )
+    )
     return TensorBinding(
         value_id=value_id,
         storage_id=value_id,
         kind=kind,
         layout=layout,
-        region_ids=tuple(
-            dict.fromkeys(
-                (
-                    *_consumers(selection).get(value_id, ()),
-                    *(
-                        selected.region_id
-                        for selected in selection.selections
-                        if value_id in selected.outputs
-                    ),
-                )
-            )
-        ),
+        region_ids=tuple(dict.fromkeys((*consumers.get(value_id, ()), *output_regions))),
         binding_name=value.binding_name,
         aliases=value.storage_relation.aliases,
     )
 
 
 def _value_shaped(layout: TensorBufferLayout, value: Any) -> TensorBufferLayout:
-    """``layout`` in ``value``'s own shape when it is a dense reshape of it:
-    a GEMM with a fused epilogue writes its consumer's result as the 2-D GEMM
-    output, while other regions index the value in its graph shape."""
     if value.shape is None or value.strides is None or tuple(value.shape) == layout.shape:
         return layout
     shaped = TensorBufferLayout(
@@ -833,14 +1141,11 @@ def _deduplicate_bindings(bindings: list[TensorBinding]) -> list[TensorBinding]:
     return list(unique.values())
 
 
-def _worker_scratch(schedule: PhaseSchedule) -> tuple[WorkerScratch, ...]:
+def _worker_scratch(schedule: PhaseSchedule) -> WorkerScratchPlan:
     phase_layouts = tuple(_scratch_phase(phase) for phase in schedule.phases)
     size = max((phase.size_bytes for phase in phase_layouts), default=0)
     alignment = max((phase.alignment_bytes for phase in phase_layouts), default=1)
-    return tuple(
-        WorkerScratch(worker_id, 0, size, alignment, phase_layouts)
-        for worker_id in range(schedule.worker_count)
-    )
+    return WorkerScratchPlan(0, size, alignment, phase_layouts)
 
 
 def _scratch_phase(phase: ScheduledPhase) -> WorkerScratchPhase:
@@ -869,82 +1174,72 @@ def _scratch_phase(phase: ScheduledPhase) -> WorkerScratchPhase:
         body_data_offset_bytes=body_offset,
         barrier_offsets=barrier_offsets,
         descriptor_offsets=descriptor_offsets,
-        phase_initialization={barrier_name: 0 for barrier_name in body.pipeline.barriers},
-        lifetime=StorageLifetime(
-            phase.index,
-            phase.index + 1,
-            (),
-            "phase_barrier" if phase.barrier is not None else "body_completion",
-        ),
+        lifetime=StorageLifetime(phase.index, phase.index + 1, ()),
     )
 
 
 def _launch_requirements(
-    schedule: PhaseSchedule, target: TargetFacts, storage: StoragePlan
+    schedule: PhaseSchedule, target: TargetSpec, storage: StoragePlan
 ) -> LaunchRequirements:
     threads = max(
         (phase.participants.participating_threads for phase in schedule.phases), default=1
     )
-    registers = max(
-        (phase.participants.registers_per_thread for phase in schedule.phases), default=1
+    private_state = max(
+        (phase.participants.private_state_per_thread for phase in schedule.phases), default=0
     )
-    active_blocks = min(
+    active_workers = min(
         (
-            block_limit
-            for block_limit in (phase.resources.maximum_active_blocks for phase in schedule.phases)
-            if block_limit is not None
+            limit
+            for limit in (phase.resources.maximum_active_workers for phase in schedule.phases)
+            if limit is not None
         ),
         default=None,
     )
     return LaunchRequirements(
-        architecture=target.architecture,
+        worker_count=schedule.worker_count,
+        threads_per_worker=threads,
         cooperative=True,
-        grid_size=schedule.worker_count,
-        threads_per_block=threads,
-        dynamic_shared_memory_bytes=storage.worker_scratch_bytes,
-        registers_per_thread=registers,
-        max_active_blocks_per_sm=active_blocks,
-        required_active_blocks=schedule.worker_count,
+        dynamic_scratch_bytes=storage.worker_scratch_bytes,
+        private_state_per_thread=private_state,
+        architecture=target.architecture,
+        required_active_workers=schedule.worker_count,
+        max_active_workers_per_unit=active_workers,
+        required_scratch_bytes=storage.worker_scratch_bytes,
+        required_workspace_bytes=storage.workspace_bytes,
     )
 
 
 def _verify_worker_scratch(plan: KernelPlan) -> None:
     target = plan.selection.target
-    scratch_by_worker = {scratch.worker_id: scratch for scratch in plan.storage.worker_scratch}
-    if tuple(sorted(scratch_by_worker)) != tuple(range(plan.launch.grid_size)):
-        raise InvalidStorage("worker scratch assignments do not cover every worker")
-    for worker in plan.storage.worker_scratch:
-        if worker.offset_bytes != 0:
-            raise InvalidStorage(f"worker {worker.worker_id} scratch is not CTA-local")
-        if len(worker.phases) != len(plan.phases):
-            raise InvalidStorage(f"worker {worker.worker_id} lacks a phase scratch layout")
-        for phase_layout, phase in zip(worker.phases, plan.phases, strict=True):
-            if phase_layout.region_id != phase.region_id:
-                raise InvalidStorage(f"worker {worker.worker_id} scratch phase order is invalid")
-            if worker.size_bytes < phase_layout.size_bytes:
-                raise InvalidStorage(f"worker {worker.worker_id} scratch is undersized")
-            if worker.alignment_bytes % phase_layout.alignment_bytes:
-                raise InvalidStorage(f"worker {worker.worker_id} scratch alignment is incompatible")
-            if tuple(phase_layout.barrier_offsets) != phase.body.pipeline.barriers:
-                raise InvalidStorage(
-                    f"{phase.region_id} scratch barrier assignment is incompatible"
-                )
-            if tuple(phase_layout.descriptor_offsets) != tuple(phase.body.pipeline.descriptors):
-                raise InvalidStorage(
-                    f"{phase.region_id} scratch descriptor assignment is incompatible"
-                )
-            lifetime = phase_layout.lifetime
-            if (
-                lifetime.start_phase != phase.index
-                or lifetime.end_phase != phase.index + 1
-                or lifetime.reader_region_ids
-                or lifetime.release_kind not in {"phase_barrier", "body_completion"}
-            ):
-                raise InvalidStorage(f"{phase.region_id} scratch lifetime is invalid")
-        if target is not None and worker.size_bytes > target.max_shared_memory_per_cta:
+    worker = plan.storage.worker_scratch
+    if worker.offset_bytes != 0:
+        raise InvalidStorage("worker scratch is not worker-local")
+    if len(worker.phases) != len(plan.phases):
+        raise InvalidStorage("worker scratch lacks a phase scratch layout")
+    for phase_layout, phase in zip(worker.phases, plan.phases, strict=True):
+        if phase_layout.region_id != phase.region_id:
+            raise InvalidStorage("worker scratch phase order is invalid")
+        if worker.size_bytes < phase_layout.size_bytes:
+            raise InvalidStorage("worker scratch is undersized")
+        if worker.alignment_bytes % phase_layout.alignment_bytes:
+            raise InvalidStorage("worker scratch alignment is incompatible")
+        if tuple(phase_layout.barrier_offsets) != phase.body.pipeline.barriers:
             raise InvalidStorage(
-                f"worker {worker.worker_id} scratch exceeds shared-memory capacity"
+                f"{phase.region_id} scratch barrier assignment is incompatible"
             )
+        if tuple(phase_layout.descriptor_offsets) != tuple(phase.body.pipeline.descriptors):
+            raise InvalidStorage(
+                f"{phase.region_id} scratch descriptor assignment is incompatible"
+            )
+        lifetime = phase_layout.lifetime
+        if (
+            lifetime.start_phase != phase.index
+            or lifetime.end_phase != phase.index + 1
+            or lifetime.reader_region_ids
+        ):
+            raise InvalidStorage(f"{phase.region_id} scratch lifetime is invalid")
+    if target is not None and target.leaf_capacity_bytes and worker.size_bytes > target.leaf_capacity_bytes:
+        raise InvalidStorage("worker scratch exceeds on-chip memory capacity")
 
 
 def _verify_launch(plan: KernelPlan) -> None:
@@ -954,37 +1249,24 @@ def _verify_launch(plan: KernelPlan) -> None:
         return
     if launch.architecture != target.architecture or not launch.cooperative:
         raise InvalidStorage("launch requirements do not match the target")
-    if launch.grid_size != len(plan.storage.worker_scratch):
-        raise InvalidStorage("launch grid does not match worker scratch")
-    if launch.threads_per_block > target.max_threads_per_cta:
-        raise InvalidStorage("launch requires too many threads per CTA")
-    if launch.registers_per_thread > target.max_registers_per_thread:
-        raise InvalidStorage("launch requires too many registers per thread")
-    if launch.dynamic_shared_memory_bytes != plan.storage.worker_scratch_bytes:
-        raise InvalidStorage("launch shared-memory size does not match worker scratch")
-    capacity = launch.max_active_blocks_per_sm
-    if (
-        capacity is not None
-        and launch.required_active_blocks > capacity * target.multiprocessor_count
-    ):
+    if launch.threads_per_worker > target.max_threads_per_worker:
+        raise InvalidStorage("launch requires too many threads per worker")
+    target_validator = getattr(target, "validate_launch", None)
+    if target_validator is not None:
+        target_validator(launch)
+    if launch.dynamic_scratch_bytes != plan.storage.worker_scratch_bytes:
+        raise InvalidStorage("launch scratch size does not match worker scratch")
+    if target.leaf_capacity_bytes and launch.dynamic_scratch_bytes > target.leaf_capacity_bytes:
+        raise InvalidStorage("launch scratch size exceeds target capacity")
+    capacity = launch.max_active_workers_per_unit
+    if capacity is not None and launch.required_active_workers > capacity * target.worker_count:
         raise InvalidStorage("launch cannot sustain the required resident workers")
 
 
 def _verify_collective_participation(plan: KernelPlan) -> None:
-    all_workers = tuple(range(plan.launch.grid_size))
+    all_workers = tuple(range(plan.launch.worker_count))
     for phase in plan.phases:
-        worker_ids = tuple(worker.worker_id for worker in phase.workers)
-        if len(set(worker_ids)) != len(worker_ids) or any(
-            worker_id not in all_workers for worker_id in worker_ids
-        ):
-            raise InvalidStorage(f"{phase.region_id} has invalid worker participation")
-        participating_ids = tuple(
-            worker.worker_id for worker in phase.workers if worker.participates_in_barrier
-        )
-        if phase.barrier is None:
-            if participating_ids not in ((), all_workers):
-                raise InvalidStorage(f"{phase.region_id} has invalid terminal barrier membership")
-        elif phase.barrier.participating_workers != all_workers or participating_ids != all_workers:
+        if phase.barrier is not None and phase.barrier.participating_workers != all_workers:
             raise InvalidStorage(f"{phase.region_id} barrier does not include every worker")
         if (
             phase.participants.waiting_threads < 0
@@ -993,10 +1275,17 @@ def _verify_collective_participation(plan: KernelPlan) -> None:
             raise InvalidStorage(f"{phase.region_id} has invalid thread participation")
 
 
-def _phase_values(phase: ScheduledPhase, selection: BodySelectionPlan) -> tuple[str, ...]:
-    selected = next(
-        selected for selected in selection.selections if selected.region_id == phase.region_id
-    )
+def _phase_values(
+    phase: ScheduledPhase,
+    selection: BodySelectionPlan,
+    selected_by_region: Mapping[str, Any] | None = None,
+) -> tuple[str, ...]:
+    if selected_by_region is not None:
+        selected = selected_by_region[phase.region_id]
+    else:
+        selected = next(
+            selected for selected in selection.selections if selected.region_id == phase.region_id
+        )
     return tuple(dict.fromkeys((*selected.inputs, *selected.outputs)))
 
 

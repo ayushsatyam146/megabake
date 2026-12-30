@@ -1,7 +1,9 @@
+"""ComputeGraph IR, FX import, typed side-effect/lowering metadata, and
+canonical storage-root / mutation-target resolution."""
+
 from __future__ import annotations
 
-import os
-
+import copy
 import operator
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
@@ -9,16 +11,23 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import torch
-from torch.fx.operator_schemas import normalize_function
 from torch.utils._pytree import tree_flatten, tree_unflatten
 
+from .fx_aliases import (
+    fx_nodes_in as _nodes_in,
+)
+from .fx_aliases import (
+    schema_alias_sources as _fx_schema_alias_sources,
+)
+from .fx_aliases import (
+    schema_mutated_inputs as _fx_schema_mutated_inputs,
+)
+
 if TYPE_CHECKING:
+    from .ir import LoweredProgram
     from .ops import Semantics
 
 
-_MISSING = object()
-
-# Bytes per element of each supported dtype, by its ``str(torch.dtype)``.
 DTYPE_BYTES = {
     "torch.bool": 1,
     "torch.uint8": 1,
@@ -41,6 +50,29 @@ class StorageRelation:
 
 
 @dataclass(frozen=True)
+class OpEffects:
+    """Typed side-effect and in-place mutation summary for one ``Op``."""
+
+    unknown: bool = False
+    mutates_inputs: bool = False
+    may_mutate_inputs: bool = False
+    mutated_operands: tuple[str, ...] = ()
+    inplace_scatter: bool = False
+
+    @property
+    def has_side_effects(self) -> bool:
+        return self.unknown or self.mutates_inputs or self.may_mutate_inputs
+
+
+@dataclass(frozen=True)
+class LoweringStatus:
+    """Typed lowering status for one ``Op``."""
+
+    known: bool = False
+    reason: str = "not yet lowered"
+
+
+@dataclass(frozen=True)
 class Value:
     id: str
     name: str
@@ -52,7 +84,6 @@ class Value:
     storage_relation: StorageRelation
     kind: str
     binding_name: str | None = None
-    type_name: str | None = None
     producer: str | None = None
     users: tuple[str, ...] = ()
     storage_offset: int = 0
@@ -65,11 +96,10 @@ class Op:
     operands: tuple[str, ...]
     results: tuple[str, ...]
     attributes: dict[str, Any]
-    tensor_program: Any | None
-    effects: dict[str, Any]
-    numerical_rules: dict[str, Any]
-    source_location: str | None
-    result_reconstruction: Any
+    tensor_program: LoweredProgram | None
+    effects: OpEffects
+    lowering: LoweringStatus
+    source_location: str | None = None
 
 
 @dataclass(frozen=True)
@@ -80,7 +110,7 @@ class Region:
     live_outputs: tuple[str, ...]
     semantics: Semantics | None = None
     tensor_programs: tuple[Any, ...] = ()
-    fusion_candidates: tuple[Any, ...] = ()
+    fusion_candidates: tuple[RegionCandidate, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -91,7 +121,6 @@ class RegionCandidate:
     live_outputs: tuple[str, ...]
     tensor_program: Any | None
     semantics: Semantics | None = None
-    cost_bytes: int = 0
     rejections: tuple[str, ...] = ()
 
     @property
@@ -112,6 +141,85 @@ class ComputeGraph:
     source_nodes: dict[str, torch.fx.Node]
 
 
+# ---------------------------------------------------------------------------
+# Canonical storage-root & mutation analysis (single source of truth across core)
+# ---------------------------------------------------------------------------
+
+
+def root_storage_id(values: Mapping[str, Value], value_id: str) -> str:
+    """Resolve ``value_id`` transitively to its single canonical storage root ID."""
+    seen: set[str] = set()
+    cur = value_id
+    while cur not in seen:
+        seen.add(cur)
+        val = values.get(cur)
+        if val is None:
+            return cur
+        rel = val.storage_relation
+        if rel.storage_id and rel.storage_id != cur and rel.storage_id in values:
+            cur = rel.storage_id
+            continue
+        if rel.storage_id:
+            return rel.storage_id
+        if len(rel.aliases) == 1 and rel.aliases[0] in values:
+            cur = rel.aliases[0]
+            continue
+        return cur
+    return cur
+
+
+def storage_roots(values: Mapping[str, Value], value_id: str) -> frozenset[str]:
+    """All storage root IDs transitively aliased by ``value_id``."""
+    roots: set[str] = set()
+    stack = [value_id]
+    seen: set[str] = set()
+    while stack:
+        cur = stack.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        val = values.get(cur)
+        if val is None:
+            roots.add(cur)
+            continue
+        rel = val.storage_relation
+        if rel.storage_id is not None:
+            if rel.storage_id != cur and rel.storage_id in values:
+                stack.append(rel.storage_id)
+            else:
+                roots.add(rel.storage_id)
+        if rel.aliases:
+            stack.extend(rel.aliases)
+        elif rel.storage_id is None:
+            roots.add(cur)
+    return frozenset(roots)
+
+
+def op_written_values(op: Op) -> tuple[str, ...]:
+    """Canonical operand value IDs mutated in-place by ``op``."""
+    eff = op.effects
+    if not eff.has_side_effects:
+        return ()
+    if eff.mutated_operands:
+        return eff.mutated_operands
+    if eff.mutates_inputs or eff.may_mutate_inputs or eff.unknown:
+        return op.operands
+    return ()
+
+
+def op_written_storages(values: Mapping[str, Value], op: Op) -> frozenset[str]:
+    """All storage root IDs written in-place by ``op``."""
+    written: set[str] = set()
+    for vid in op_written_values(op):
+        written.update(storage_roots(values, vid))
+    return frozenset(written)
+
+
+# ---------------------------------------------------------------------------
+# FX GraphModule -> ComputeGraph import
+# ---------------------------------------------------------------------------
+
+
 def _source_id(node: torch.fx.Node) -> str:
     return f"fx:{node.name}"
 
@@ -121,59 +229,34 @@ def _value_id(node: torch.fx.Node, result_index: int, result_count: int) -> str:
     return f"value:{node.name}{suffix}"
 
 
-def _nodes_in(value: Any) -> list[torch.fx.Node]:
-    if isinstance(value, torch.fx.Node):
-        return [value]
-    if isinstance(value, (tuple, list)):
-        nodes: list[torch.fx.Node] = []
-        for item in value:
-            nodes.extend(_nodes_in(item))
-        return nodes
-    if isinstance(value, Mapping):
-        nodes = []
-        for item in value.values():
-            nodes.extend(_nodes_in(item))
-        return nodes
-    return []
-
-
-def _tensor_metadata(value: Any) -> dict[str, Any]:
-    if isinstance(value, torch.Tensor):
-        shape = _static_dimensions(value.shape, "tensor shape")
-        strides = _static_dimensions(value.stride(), "tensor strides")
-        return {
-            "shape": shape,
-            "dtype": str(value.dtype),
-            "device": str(value.device),
-            "strides": strides,
-            "storage_offset": int(value.storage_offset()),
-            "type_name": "Tensor",
-        }
-    return {
-        "shape": None,
-        "dtype": None,
-        "device": None,
-        "strides": None,
-        "type_name": type(value).__name__,
-    }
-
-
-def _spec_metadata(spec: Any) -> dict[str, Any]:
-    shape = _static_dimensions(spec.shape, "input shape") if spec.shape is not None else None
-    strides = _static_dimensions(spec.stride, "input strides") if spec.stride is not None else None
-    return {
-        "shape": shape,
-        "dtype": spec.dtype,
-        "device": spec.device,
-        "strides": strides,
-        "type_name": "Tensor" if spec.shape is not None else None,
-    }
-
-
 def _static_dimensions(dimensions: Any, description: str) -> tuple[int, ...]:
     if any(not isinstance(dimension, int) for dimension in dimensions):
         raise ValueError(f"Symbolic {description} is unsupported")
     return tuple(int(dimension) for dimension in dimensions)
+
+
+def _tensor_metadata(value: Any) -> dict[str, Any]:
+    if isinstance(value, torch.Tensor):
+        return {
+            "shape": _static_dimensions(value.shape, "tensor shape"),
+            "dtype": str(value.dtype),
+            "device": str(value.device),
+            "strides": _static_dimensions(value.stride(), "tensor strides"),
+            "storage_offset": int(value.storage_offset()),
+        }
+    return {"shape": None, "dtype": None, "device": None, "strides": None, "storage_offset": 0}
+
+
+def _spec_metadata(spec: Any) -> dict[str, Any]:
+    return {
+        "shape": _static_dimensions(spec.shape, "input shape") if spec.shape is not None else None,
+        "dtype": spec.dtype,
+        "device": spec.device,
+        "strides": (
+            _static_dimensions(spec.stride, "input strides") if spec.stride is not None else None
+        ),
+        "storage_offset": 0,
+    }
 
 
 def _metadata(node: torch.fx.Node, graph: torch.fx.GraphModule, spec: Any) -> Any:
@@ -199,47 +282,28 @@ def _placeholder_metadata(
     return _tensor_metadata(None)
 
 
+def _is_functional_higher_order_op(target: Any) -> bool:
+    flex = getattr(getattr(torch.ops, "higher_order", None), "flex_attention", None)
+    return flex is not None and target is flex
+
+
 def _schema_alias_sources(
     node: torch.fx.Node, node_values: Mapping[torch.fx.Node, tuple[str, ...]]
 ) -> list[tuple[frozenset[str], tuple[str, ...]]] | None:
-    schema = getattr(node.target, "_schema", None)
-    if schema is None:
+    raw_sources = _fx_schema_alias_sources(node)
+    if raw_sources is None:
         return None
-    try:
-        normalized = normalize_function(
-            node.target,
-            node.args,
-            node.kwargs,
-            normalize_to_only_use_kwargs=True,
+    return [
+        (
+            symbols,
+            tuple(
+                vid
+                for operand_node in operand_nodes
+                for vid in node_values[operand_node]
+            ),
         )
-    except (TypeError, ValueError):
-        return None
-    if normalized is None:
-        return None
-    sources: list[tuple[frozenset[str], tuple[str, ...]]] = []
-    for argument in schema.arguments:
-        if argument.alias_info is None:
-            continue
-        argument_name = "input" if argument.name == "self" else argument.name
-        value = normalized.kwargs.get(argument_name, _MISSING)
-        if value is _MISSING:
-            continue
-        operand_nodes = _nodes_in(value)
-        if not operand_nodes:
-            continue
-        operand_values = tuple(
-            value_id for operand_node in operand_nodes for value_id in node_values[operand_node]
-        )
-        sources.append((frozenset(argument.alias_info.before_set), operand_values))
-    return sources
-
-
-def _is_functional_higher_order_op(target: Any) -> bool:
-    """HigherOrderOperators with no ATen ``_schema`` that neither mutate nor
-    alias their inputs: ``flex_attention`` returns fresh output and logsumexp
-    tensors."""
-    flex = getattr(getattr(torch.ops, "higher_order", None), "flex_attention", None)
-    return flex is not None and target is flex
+        for symbols, operand_nodes in raw_sources
+    ]
 
 
 def _storage_relation(
@@ -250,8 +314,8 @@ def _storage_relation(
     value_id: str,
 ) -> StorageRelation:
     if node.target is operator.getitem:
-        source_node, result_index = node.args
-        source_id = node_values[source_node][result_index]
+        source_node, item_idx = node.args
+        source_id = node_values[source_node][item_idx]
         source = values[source_id].storage_relation
         return StorageRelation(
             storage_id=source.storage_id or source_id,
@@ -263,9 +327,9 @@ def _storage_relation(
     schema = getattr(node.target, "_schema", None)
     if schema is None:
         operand_ids = tuple(
-            value_id
+            vid
             for operand_node in _nodes_in((node.args, node.kwargs))
-            for value_id in node_values[operand_node]
+            for vid in node_values[operand_node]
         )
         return StorageRelation(storage_id=None, aliases=operand_ids, unknown=True)
     if result_index >= len(schema.returns):
@@ -276,10 +340,10 @@ def _storage_relation(
     return_symbols = frozenset(return_alias.before_set)
     alias_sources = _schema_alias_sources(node, node_values) or []
     aliases = tuple(
-        source_value_id
-        for source_symbols, source_value_ids in alias_sources
+        source_vid
+        for source_symbols, source_vids in alias_sources
         if source_symbols & return_symbols
-        for source_value_id in source_value_ids
+        for source_vid in source_vids
     )
     if not aliases:
         return StorageRelation(storage_id=value_id)
@@ -287,56 +351,39 @@ def _storage_relation(
         source = values[aliases[0]].storage_relation
         if source.unknown:
             return StorageRelation(storage_id=None, aliases=aliases, unknown=True)
-        return StorageRelation(
-            storage_id=source.storage_id or aliases[0],
-            aliases=aliases,
-        )
+        return StorageRelation(storage_id=source.storage_id or aliases[0], aliases=aliases)
     return StorageRelation(storage_id=None, aliases=aliases, unknown=True)
 
 
-def _effects(node: torch.fx.Node) -> dict[str, Any]:
-    if node.op == "get_attr":
-        return {"unknown": False, "mutates_inputs": False}
-    if node.target is operator.getitem:
-        return {"unknown": False, "mutates_inputs": False}
-    if _is_functional_higher_order_op(node.target):
-        return {"unknown": False, "mutates_inputs": False}
+def _node_effects(
+    node: torch.fx.Node, node_values: Mapping[torch.fx.Node, tuple[str, ...]]
+) -> OpEffects:
+    if node.op == "get_attr" or node.target is operator.getitem or _is_functional_higher_order_op(node.target):
+        return OpEffects()
     schema = getattr(node.target, "_schema", None)
     if schema is None:
-        return {"unknown": True, "may_mutate_inputs": True}
-    return {"unknown": False, "mutates_inputs": bool(schema.is_mutable)}
-
-
-def _with_mutated_operands(
-    effects: dict[str, Any],
-    node: torch.fx.Node,
-    node_values: Mapping[torch.fx.Node, tuple[str, ...]],
-) -> dict[str, Any]:
-    """Add ``mutated_operands``, the values a mutable op's schema says it
-    writes (``index_put_(cache, indices, values)`` writes ``cache`` only; its
-    indices and values stay read-only)."""
-    schema = getattr(node.target, "_schema", None)
-    if not effects.get("mutates_inputs") or schema is None:
-        return effects
-    mutated: list[str] = []
-    for index, argument in enumerate(schema.arguments):
-        if argument.alias_info is None or not argument.alias_info.is_write:
-            continue
-        value = node.args[index] if index < len(node.args) else node.kwargs.get(argument.name)
-        if isinstance(value, torch.fx.Node):
-            mutated.extend(item for item in node_values[value] if item not in mutated)
-    return {**effects, "mutated_operands": tuple(mutated)}
+        return OpEffects(unknown=True, may_mutate_inputs=True)
+    if not schema.is_mutable:
+        return OpEffects()
+    mutated = tuple(
+        dict.fromkeys(
+            item
+            for written_node in _fx_schema_mutated_inputs(node)
+            if written_node in node_values
+            for item in node_values[written_node]
+        )
+    )
+    return OpEffects(mutates_inputs=True, mutated_operands=mutated)
 
 
 def _operand_ids(
     node: torch.fx.Node, node_values: Mapping[torch.fx.Node, tuple[str, ...]]
 ) -> tuple[str, ...]:
-    operand_ids: list[str] = []
+    seen: dict[str, None] = {}
     for operand_node in _nodes_in((node.args, node.kwargs)):
-        for value_id in node_values[operand_node]:
-            if value_id not in operand_ids:
-                operand_ids.append(value_id)
-    return tuple(operand_ids)
+        for vid in node_values[operand_node]:
+            seen.setdefault(vid, None)
+    return tuple(seen)
 
 
 def _output_value_ids(
@@ -349,23 +396,22 @@ def _output_value_ids(
         if isinstance(leaf, torch.fx.Node):
             output_ids.extend(node_values[leaf])
             continue
-        value_id = f"value:output:{len(values)}"
-        while value_id in values:
-            value_id += ".constant"
-        metadata = _tensor_metadata(leaf)
-        values[value_id] = Value(
-            id=value_id,
-            name=value_id,
+        vid = f"value:output:{len(values)}"
+        while vid in values:
+            vid += ".constant"
+        meta = _tensor_metadata(leaf)
+        values[vid] = Value(
+            id=vid,
+            name=vid,
             source_fx_id="fx:output",
-            shape=metadata["shape"],
-            dtype=metadata["dtype"],
-            device=metadata["device"],
-            strides=metadata["strides"],
-            storage_relation=StorageRelation(storage_id=value_id),
+            shape=meta["shape"],
+            dtype=meta["dtype"],
+            device=meta["device"],
+            strides=meta["strides"],
+            storage_relation=StorageRelation(storage_id=vid),
             kind="constant",
-            type_name=metadata["type_name"],
         )
-        output_ids.append(value_id)
+        output_ids.append(vid)
     return tuple(output_ids)
 
 
@@ -388,10 +434,6 @@ _INDEX_PUT_TARGETS = frozenset(
     }
     - {None}
 )
-
-
-# Functional scatters AOT pairs with ``copy_(base, scatter(base, ...))`` when
-# the source mutated an input in place, and their in-place forms.
 _FUNCTIONAL_SCATTER_TARGETS = _INDEX_PUT_TARGETS | frozenset(
     {
         torch.ops.aten.index_copy.default,
@@ -409,19 +451,12 @@ _INPLACE_SCATTER_TARGETS = frozenset(
 
 
 def _scatter_accumulates(node: torch.fx.Node) -> bool:
-    """Whether a scatter combines with the values it overwrites
-    (``index_put(..., accumulate=True)``); the others only overwrite."""
     if node.target in _INDEX_PUT_TARGETS or node.target is torch.ops.aten.index_put_.default:
         return bool(node.args[3] if len(node.args) > 3 else node.kwargs.get("accumulate", False))
     return bool(node.kwargs.get("reduce"))
 
 
 def _is_inplace_index_put_copy(node: torch.fx.Node) -> bool:
-    """Detect AOTAutograd's ``scattered = scatter(base, ...); copy_(base, scattered)``
-    idiom on a placeholder input, for a non-accumulating ``index_put``,
-    ``index_copy``, ``scatter.src`` or ``slice_scatter``. Folding ``copy_`` into
-    the scatter lets it mutate ``base`` directly at its source's size instead
-    of copying the entire base twice."""
     if (
         node.op != "call_function"
         or node.target is not torch.ops.aten.copy_.default
@@ -444,9 +479,6 @@ def _is_inplace_index_put_copy(node: torch.fx.Node) -> bool:
 
 
 def _is_inplace_index_put(node: torch.fx.Node) -> bool:
-    """An in-place scatter without accumulation: ``index_put_`` (Inductor's
-    reinplacing pass turns StaticCache's ``index_put`` + ``copy_`` into it),
-    or ``index_copy_`` / ``scatter_.src`` of a graph input."""
     if (
         node.op != "call_function"
         or node.target not in _INPLACE_SCATTER_TARGETS
@@ -460,21 +492,7 @@ def _is_inplace_index_put(node: torch.fx.Node) -> bool:
 
 
 def _decompose_var_mean(graph: torch.fx.GraphModule) -> None:
-    """``var_mean(x, dims, correction=c, keepdim=True)`` (LayerNorm's
-    statistics) as ops the lowering has rules for; the tuple's ``getitem``
-    users read them directly.
-
-    One pass (default): ``mean(x)`` and ``mean(x * x)`` both read ``x``
-    alone, so they run side by side in one barrier interval, and the
-    variance is ``max(mean(x * x) - mean(x) ** 2, 0) * n / (n - c)`` in FP32
-    (LayerNorm statistics are FP32 for 16-bit inputs). That drops a grid
-    barrier and a pass over ``x`` per norm. MEGABAKE_LAYERNORM_TWO_PASS=1
-    keeps the exact two-pass form, ``mean((x - mean) ** 2)``, which needs
-    the mean first."""
-    import operator
-
     target = torch.ops.aten.var_mean.correction
-    two_pass = os.environ.get("MEGABAKE_LAYERNORM_TWO_PASS") == "1"
     rewritten = False
     for node in list(graph.graph.nodes):
         if node.op != "call_function" or node.target is not target:
@@ -499,28 +517,15 @@ def _decompose_var_mean(graph: torch.fx.GraphModule) -> None:
         with graph.graph.inserting_before(node):
             mean = graph.graph.call_function(torch.ops.aten.mean.dim, (source, dims, True))
             mean.meta["val"] = mean_meta
-            if two_pass:
-                deviation = graph.graph.call_function(torch.ops.aten.sub.Tensor, (source, mean))
-                deviation.meta["val"] = source_meta
-                square = graph.graph.call_function(torch.ops.aten.mul.Tensor, (deviation, deviation))
-                square.meta["val"] = source_meta
-                variance = graph.graph.call_function(torch.ops.aten.mean.dim, (square, dims, True))
-                variance.meta["val"] = variance_meta
-            else:
-                square = graph.graph.call_function(torch.ops.aten.mul.Tensor, (source, source))
-                square.meta["val"] = source_meta
-                second = graph.graph.call_function(torch.ops.aten.mean.dim, (square, dims, True))
-                second.meta["val"] = variance_meta
-                mean_square = graph.graph.call_function(torch.ops.aten.mul.Tensor, (mean, mean))
-                mean_square.meta["val"] = mean_meta
-                difference = graph.graph.call_function(torch.ops.aten.sub.Tensor, (second, mean_square))
-                difference.meta["val"] = variance_meta
-                variance = graph.graph.call_function(torch.ops.aten.clamp_min.default, (difference, 0.0))
-                variance.meta["val"] = variance_meta
+            deviation = graph.graph.call_function(torch.ops.aten.sub.Tensor, (source, mean))
+            deviation.meta["val"] = source_meta
+            square = graph.graph.call_function(torch.ops.aten.mul.Tensor, (deviation, deviation))
+            square.meta["val"] = source_meta
+            variance = graph.graph.call_function(torch.ops.aten.mean.dim, (square, dims, True))
+            variance.meta["val"] = variance_meta
             if correction:
-                variance = graph.graph.call_function(
-                    torch.ops.aten.mul.Tensor, (variance, count / (count - correction))
-                )
+                scale = float("nan") if count <= correction else count / (count - correction)
+                variance = graph.graph.call_function(torch.ops.aten.mul.Tensor, (variance, scale))
                 variance.meta["val"] = variance_meta
         for user in list(node.users):
             user.replace_all_uses_with(variance if user.args[1] == 0 else mean)
@@ -532,8 +537,14 @@ def _decompose_var_mean(graph: torch.fx.GraphModule) -> None:
 
 
 def import_fx(graph: torch.fx.GraphModule, context: Any) -> ComputeGraph:
-    _decompose_var_mean(graph)
+    if any(
+        node.op == "call_function" and node.target is torch.ops.aten.var_mean.correction
+        for node in graph.graph.nodes
+    ):
+        graph = copy.deepcopy(graph)
+        _decompose_var_mean(graph)
     graph.graph.lint()
+
     values: dict[str, Value] = {}
     ops: dict[str, Op] = {}
     node_values: dict[torch.fx.Node, tuple[str, ...]] = {}
@@ -555,52 +566,46 @@ def import_fx(graph: torch.fx.GraphModule, context: Any) -> ComputeGraph:
         source_nodes[source_id] = node
 
         if node.op == "placeholder":
-            input_index = len(inputs)
-            spec = input_specs[input_index] if input_index < len(input_specs) else None
-            metadata = _placeholder_metadata(node, graph, spec)
+            idx = len(inputs)
+            spec = input_specs[idx] if idx < len(input_specs) else None
+            meta = _placeholder_metadata(node, graph, spec)
             kind = getattr(spec, "kind", None) or "runtime"
-            value_id = _value_id(node, 0, 1)
-            binding_name = input_order[input_index] if input_index < len(input_order) else node.name
-            value = Value(
-                id=value_id,
+            vid = _value_id(node, 0, 1)
+            binding_name = input_order[idx] if idx < len(input_order) else node.name
+            values[vid] = Value(
+                id=vid,
                 name=node.name,
                 source_fx_id=source_id,
-                shape=metadata["shape"],
-                dtype=metadata["dtype"],
-                device=metadata["device"],
-                strides=metadata["strides"],
-                storage_relation=StorageRelation(storage_id=value_id),
+                shape=meta["shape"],
+                dtype=meta["dtype"],
+                device=meta["device"],
+                strides=meta["strides"],
+                storage_relation=StorageRelation(storage_id=vid),
                 kind=kind,
                 binding_name=binding_name,
-                type_name=metadata["type_name"],
             )
-            values[value_id] = value
-            node_values[node] = (value_id,)
-            inputs.append(value_id)
+            node_values[node] = (vid,)
+            inputs.append(vid)
             continue
 
         if node.op == "output":
             continue
 
         if _is_self_copy(node) or _is_inplace_index_put_copy(node):
-            # Reinplacing leaves copy_(x, x) after an in-place state update,
-            # and copy_(cache, index_put(cache, ...)) is performed in place by
-            # the scatter itself.
             node_values[node] = node_values[
                 node.args[1] if _is_inplace_index_put_copy(node) else node.args[0]
             ]
             continue
 
-        metadata = _metadata(node, graph, None)
-        result_leaves, result_spec = tree_flatten(metadata)
+        meta = _metadata(node, graph, None)
+        result_leaves, _ = tree_flatten(meta)
         result_count = len(result_leaves)
-        result_ids = tuple(_value_id(node, index, result_count) for index in range(result_count))
-        result_reconstruction = tree_unflatten(result_ids, result_spec)
+        result_ids = tuple(_value_id(node, i, result_count) for i in range(result_count))
         node_values[node] = result_ids
         operand_ids = _operand_ids(node, node_values)
 
-        for index, (value_id, result) in enumerate(zip(result_ids, result_leaves)):
-            result_metadata = _tensor_metadata(result)
+        for i, (vid, leaf) in enumerate(zip(result_ids, result_leaves)):
+            rmeta = _tensor_metadata(leaf)
             if node in inplace_scatter_nodes:
                 dest_id = node_values[inplace_scatter_nodes[node]][0]
                 dest_storage = values[dest_id].storage_relation
@@ -609,33 +614,32 @@ def import_fx(graph: torch.fx.GraphModule, context: Any) -> ComputeGraph:
                     aliases=(dest_id,),
                 )
             else:
-                relation = _storage_relation(node, index, values, node_values, value_id)
-            values[value_id] = Value(
-                id=value_id,
-                name=f"{node.name}{'' if result_count == 1 else f'.{index}'}",
+                relation = _storage_relation(node, i, values, node_values, vid)
+            values[vid] = Value(
+                id=vid,
+                name=f"{node.name}{'' if result_count == 1 else f'.{i}'}",
                 source_fx_id=source_id,
-                shape=result_metadata["shape"],
-                dtype=result_metadata["dtype"],
-                device=result_metadata["device"],
-                strides=result_metadata["strides"],
+                shape=rmeta["shape"],
+                dtype=rmeta["dtype"],
+                device=rmeta["device"],
+                strides=rmeta["strides"],
                 storage_relation=relation,
                 kind="attribute" if node.op == "get_attr" else "result",
                 binding_name=node.target if node.op == "get_attr" else None,
-                type_name=result_metadata["type_name"],
                 producer=f"op:{node.name}",
-                storage_offset=result_metadata.get("storage_offset", 0),
+                storage_offset=rmeta["storage_offset"],
             )
 
         op_id = f"op:{node.name}"
-        op_effects = _with_mutated_operands(_effects(node), node, node_values)
         if node in inplace_scatter_nodes:
             dest_id = node_values[inplace_scatter_nodes[node]][0]
-            op_effects = {
-                "unknown": False,
-                "mutates_inputs": True,
-                "mutated_operands": (dest_id,),
-                "inplace_scatter": True,
-            }
+            effects = OpEffects(
+                mutates_inputs=True,
+                mutated_operands=(dest_id,),
+                inplace_scatter=True,
+            )
+        else:
+            effects = _node_effects(node, node_values)
         ops[op_id] = Op(
             id=op_id,
             source_fx_ids=(source_id,),
@@ -647,10 +651,9 @@ def import_fx(graph: torch.fx.GraphModule, context: Any) -> ComputeGraph:
                 "fx_kwargs": node.kwargs,
             },
             tensor_program=None,
-            effects=op_effects,
-            numerical_rules={"known": False, "reason": "task-03 lowering pending"},
+            effects=effects,
+            lowering=LoweringStatus(),
             source_location=getattr(node, "stack_trace", None),
-            result_reconstruction=result_reconstruction,
         )
         for operand_id in operand_ids:
             operand = values[operand_id]
@@ -670,10 +673,10 @@ def import_fx(graph: torch.fx.GraphModule, context: Any) -> ComputeGraph:
         flat_strides = list(boundary_strides)
         if len(flat_strides) != len(outputs):
             raise ValueError("Boundary stride inventory does not match outputs")
-        for value_id, strides in zip(outputs, flat_strides):
-            value = values[value_id]
-            if strides is not None and value.shape is not None:
-                values[value_id] = replace(value, strides=tuple(int(stride) for stride in strides))
+        for vid, strides in zip(outputs, flat_strides):
+            val = values[vid]
+            if strides is not None and val.shape is not None:
+                values[vid] = replace(val, strides=tuple(int(s) for s in strides))
 
     result = ComputeGraph(
         values=values,
@@ -693,10 +696,7 @@ def import_fx(graph: torch.fx.GraphModule, context: Any) -> ComputeGraph:
 def dump_compute_graph(graph: ComputeGraph, path: str | Path) -> Path:
     lines = [
         "# ComputeGraph",
-        (
-            f"values={len(graph.values)} operations={len(graph.ops)} "
-            f"inputs={len(graph.inputs)} outputs={len(graph.outputs)}"
-        ),
+        f"values={len(graph.values)} operations={len(graph.ops)} inputs={len(graph.inputs)} outputs={len(graph.outputs)}",
         "",
         "## Values",
     ]
@@ -709,26 +709,22 @@ def dump_compute_graph(graph: ComputeGraph, path: str | Path) -> Path:
             f"aliases={storage.aliases} storage_unknown={storage.unknown} "
             f"producer={value.producer} users={list(value.users)}"
         )
-
     lines.extend(["", "## Operations"])
     for operation in graph.ops.values():
         lines.append(
             f"{operation.id} source={list(operation.source_fx_ids)} "
-            f"operands={list(operation.operands)} "
-            f"results={list(operation.results)} "
-            f"target={operation.attributes.get('target')} "
-            f"effects={operation.effects} "
+            f"operands={list(operation.operands)} results={list(operation.results)} "
+            f"target={operation.attributes.get('target')} effects={operation.effects} "
             f"tensor_program={operation.tensor_program!r}"
         )
-
     lines.extend(
         [
             "",
             "## Inputs",
-            *[str(value_id) for value_id in graph.inputs],
+            *graph.inputs,
             "",
             "## Outputs",
-            *[str(value_id) for value_id in graph.outputs],
+            *graph.outputs,
             "",
             "## Output Reconstruction",
             repr(graph.output_reconstruction),
@@ -742,13 +738,14 @@ def dump_compute_graph(graph: ComputeGraph, path: str | Path) -> Path:
 
 
 def _check_cycle(ops: Mapping[str, Op], values: Mapping[str, Value]) -> None:
-    adjacency: dict[str, set[str]] = {}
-    for op_id, op in ops.items():
-        adjacency[op_id] = {
+    adjacency = {
+        op_id: {
             values[operand_id].producer
             for operand_id in op.operands
             if values[operand_id].producer is not None
         }
+        for op_id, op in ops.items()
+    }
     state: dict[str, int] = {}
 
     def visit(op_id: str) -> None:
@@ -758,8 +755,8 @@ def _check_cycle(ops: Mapping[str, Op], values: Mapping[str, Value]) -> None:
         if mark == 2:
             return
         state[op_id] = 1
-        for dependency in adjacency[op_id]:
-            visit(dependency)
+        for dep in adjacency[op_id]:
+            visit(dep)
         state[op_id] = 2
 
     for op_id in ops:
@@ -767,32 +764,27 @@ def _check_cycle(ops: Mapping[str, Op], values: Mapping[str, Value]) -> None:
 
 
 def verify_compute_graph(graph: ComputeGraph) -> None:
-    for value_id, value in graph.values.items():
-        if value.id != value_id:
-            raise ValueError(f"Value ID mismatch for {value_id}")
-        tensor_fields = (
-            value.shape,
-            value.dtype,
-            value.device,
-            value.strides,
-        )
+    for vid, value in graph.values.items():
+        if value.id != vid:
+            raise ValueError(f"Value ID mismatch for {vid}")
+        tensor_fields = (value.shape, value.dtype, value.device, value.strides)
         if any(field is not None for field in tensor_fields):
             if any(field is None for field in tensor_fields):
-                raise ValueError(f"Incomplete tensor metadata for {value_id}")
+                raise ValueError(f"Incomplete tensor metadata for {vid}")
             if len(value.shape) != len(value.strides):
-                raise ValueError(f"Shape and stride rank mismatch for {value_id}")
+                raise ValueError(f"Shape and stride rank mismatch for {vid}")
             if any(dim < 0 for dim in value.shape):
-                raise ValueError(f"Negative dimension for {value_id}")
+                raise ValueError(f"Negative dimension for {vid}")
         if value.producer is not None:
             producer = graph.ops.get(value.producer)
-            if producer is None or value_id not in producer.results:
-                raise ValueError(f"Invalid producer for {value_id}")
+            if producer is None or vid not in producer.results:
+                raise ValueError(f"Invalid producer for {vid}")
         for user in value.users:
             user_op = graph.ops.get(user)
-            if user_op is None or value_id not in user_op.operands:
-                raise ValueError(f"Invalid user {user} for {value_id}")
+            if user_op is None or vid not in user_op.operands:
+                raise ValueError(f"Invalid user {user} for {vid}")
         if value.kind == "parameter" and value.binding_name is None:
-            raise ValueError(f"Parameter {value_id} has no live binding")
+            raise ValueError(f"Parameter {vid} has no live binding")
 
     for op_id, op in graph.ops.items():
         if op.id != op_id:
@@ -800,12 +792,11 @@ def verify_compute_graph(graph: ComputeGraph) -> None:
         for operand_id in op.operands:
             if operand_id not in graph.values:
                 raise ValueError(f"Missing operand {operand_id} in {op_id}")
+            if op_id not in graph.values[operand_id].users:
+                raise ValueError(f"Missing user {op_id} for {operand_id}")
         for result_id in op.results:
             if result_id not in graph.values:
                 raise ValueError(f"Missing result {result_id} in {op_id}")
-        for operand_id in op.operands:
-            if op_id not in graph.values[operand_id].users:
-                raise ValueError(f"Missing user {op_id} for {operand_id}")
         for source_id in op.source_fx_ids:
             if source_id not in graph.source_nodes:
                 raise ValueError(f"Missing source FX node {source_id}")
@@ -816,16 +807,15 @@ def verify_compute_graph(graph: ComputeGraph) -> None:
     for output_id in graph.outputs:
         if output_id not in graph.values:
             raise ValueError(f"Invalid graph output {output_id}")
-    reconstructed = tree_unflatten(list(graph.outputs), graph.output_tree_spec)
-    if reconstructed != graph.output_reconstruction:
+    if tree_unflatten(list(graph.outputs), graph.output_tree_spec) != graph.output_reconstruction:
         raise ValueError("Output reconstruction does not match flattened outputs")
 
     input_bindings = tuple(graph.values[input_id].binding_name for input_id in graph.inputs)
-    if input_bindings != tuple(getattr(graph.runtime_context, "input_order", ())):
+    expected_order = tuple(getattr(graph.runtime_context, "input_order", ()))
+    if expected_order and input_bindings != expected_order:
         raise ValueError("Input order does not match the capture context")
-    operation_source_ids = {
-        source_id for op in graph.ops.values() for source_id in op.source_fx_ids
-    }
+
+    operation_source_ids = {sid for op in graph.ops.values() for sid in op.source_fx_ids}
     for source_id, node in graph.source_nodes.items():
         if node.op in {"get_attr", "call_function", "call_method", "call_module"}:
             if (

@@ -37,9 +37,8 @@ if ! command -v uv >/dev/null; then
   export PATH="$HOME/.local/bin:$PATH"
 fi
 
-step "Create .venv and install pinned requirements (torch 2.14 cu130, CuTe DSL 4.8)"
-[ -x .venv/bin/python ] || uv venv --python 3.13 .venv
-uv pip install --python .venv/bin/python -r requirements.txt
+step "Create .venv and install pinned dependencies (torch 2.14 cu130, CuTe DSL 4.8)"
+uv sync --locked --extra dev --python 3.13
 
 step "Download checkpoints in the background while the smoke test runs"
 .venv/bin/python - "$MODEL" HuggingFaceTB/SmolLM-135M > "/tmp/megabake_download.log" 2>&1 <<'EOF' &
@@ -68,11 +67,8 @@ fi
 
 [ "${SKIP_BENCH:-0}" = 1 ] && { step "Setup done (SKIP_BENCH=1)"; exit 0; }
 
-step "Correctness: 64 greedy tokens against Hugging Face generate"
+step "Benchmark & 16-step FP32 decode check: torch.compile Inductor vs MegaBake"
 mkdir -p "$OUT"
-.venv/bin/python tools/greedy_check.py --model "$MODEL" --tokens 64 --capacity 256 | tee "$OUT/greedy.out"
-
-step "Benchmark: decode, torch.compile Inductor vs MegaBake"
 .venv/bin/python benchmarks/backend_compare.py --model "$MODEL" --modes decode --out "$OUT/bench/report.json"
 
 step "Done. Results in $OUT"

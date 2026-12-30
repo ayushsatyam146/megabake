@@ -11,14 +11,12 @@ GPU_TESTS = Path(__file__).resolve().parent / "gpu"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from megabake.bodies.cuda.platform import HAS_CUDA, HAS_CUTLASS
-
-
 def pytest_ignore_collect(collection_path: Path, *args, **kwargs) -> bool | None:
-    if collection_path.is_relative_to(GPU_TESTS) and (
-        not HAS_CUDA or not HAS_CUTLASS or not torch.cuda.is_available()
-    ):
-        return True
+    if collection_path.is_relative_to(GPU_TESTS):
+        from megabake.backends.cuda.platform import HAS_CUDA, HAS_CUTLASS
+
+        if not HAS_CUDA or not HAS_CUTLASS or not torch.cuda.is_available():
+            return True
     return None
 
 

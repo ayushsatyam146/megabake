@@ -1,30 +1,23 @@
-"""Bytes and FLOPs each scheduled phase must move (X0.1).
+"""Bytes and FLOPs each scheduled phase must move.
 
-This is the numerator of a speed-of-light time: what the phase cannot avoid
-moving through HBM, with every byte counted once. It is derived from the
-plan only, so the same numbers can rank plans (X2.3) before anything runs.
-
-Rules:
-
+Derived strictly from the plan so analytical cost models can rank plans before
+any code runs:
 - Every distinct input value is read once, every output written once.
-- A bounded slice read (``TensorProgram.bounded_reads``, a decode's K/V) is
-  read only up to its bound, not at its capacity, and an absorbed scatter
-  (``TensorProgram.absorbed_scatters``) writes only the rows of its source.
-- A gather (embedding lookup) reads as many table bytes as it writes.
-- A contraction costs two FLOPs per iteration point of its einsum and
-  accumulator (``2·M·N·K`` for a GEMM, twice that for a paired one);
-  everything else is counted as bandwidth only (decode-sized elementwise
-  FLOPs are negligible next to their bytes).
+- Bounded slice reads (decode K/V) count only up to ``kv_valid_length``.
+- Absorbed scatters write only their active rows.
+- Gather reads at most as many table bytes as it writes.
+- Contractions count ``2 * prod(iteration_domains) * accumulators`` FLOPs.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
+from collections.abc import Mapping
+from dataclasses import dataclass
 
-import torch
-
-from .plan import KernelPlan
+from .graph import DTYPE_BYTES, storage_roots
+from .ir import Accumulator, RegionProgram, TensorProgram, iter_expr
+from .plan import KernelPlan, SelectedBody
 from .schedule import ScheduledPhase
 
 
@@ -33,8 +26,7 @@ class PhaseTraffic:
     bytes_read: int
     bytes_written: int
     flops: int
-    weight_bytes: int  # the part of bytes_read that is parameters
-    kv_bytes: int  # the part of bytes_read/written that is KV cache
+    weight_bytes: int
 
     @property
     def bytes_moved(self) -> int:
@@ -44,47 +36,95 @@ class PhaseTraffic:
 def _itemsize(dtype: str | None) -> int:
     if dtype is None:
         return 0
-    name = dtype.removeprefix("torch.")
-    return torch.empty((), dtype=getattr(torch, name)).element_size()
+    return DTYPE_BYTES.get(dtype, 0)
 
 
 def _value_bytes(plan: KernelPlan, value_id: str) -> int:
-    value = plan.graph.values[value_id]
-    if value.shape is None:
+    if plan.graph is None:
+        return 0
+    value = plan.graph.values.get(value_id)
+    if value is None or value.shape is None:
         return 0
     return math.prod(value.shape) * _itemsize(value.dtype)
 
 
-def _is_parameter(plan: KernelPlan, value_id: str, depth: int = 0) -> bool:
-    """A parameter, or a view (permute/view/expand) of one."""
+def _is_parameter(plan: KernelPlan, value_id: str) -> bool:
+    """True when ``value_id`` is a model parameter or aliases/views one."""
     graph = plan.graph
-    value = graph.values[value_id]
+    if graph is None:
+        return False
+    values = graph.values
+    value = values.get(value_id)
+    if value is None:
+        return False
     if value.kind == "parameter":
         return True
-    if depth > 8 or value.producer is None or value.producer not in graph.ops:
-        return False
-    op = graph.ops[value.producer]
-    view_like = op.attributes.get("target", "") if isinstance(op.attributes, dict) else ""
-    operands = [operand for operand in op.operands if operand in graph.values]
-    if len(operands) != 1:
-        return False
-    if view_like and not any(name in str(view_like) for name in ("permute", "view", "expand", "t.", "transpose", "reshape", "alias")):
-        return False
-    return _is_parameter(plan, operands[0], depth + 1)
+    for root_id in storage_roots(values, value_id):
+        root = values.get(root_id)
+        if root is not None and root.kind == "parameter":
+            return True
+    cur_id = value_id
+    seen: set[str] = set()
+    while cur_id not in seen:
+        seen.add(cur_id)
+        cur = values.get(cur_id)
+        if cur is None or cur.producer is None:
+            return False
+        op = graph.ops.get(cur.producer)
+        if (
+            op is None
+            or not op.operands
+            or not isinstance(op.tensor_program, TensorProgram)
+            or op.tensor_program.family != "view"
+        ):
+            return False
+        cur_id = op.operands[0]
+        parent = values.get(cur_id)
+        if parent is not None and parent.kind == "parameter":
+            return True
+        for root_id in storage_roots(values, cur_id):
+            root = values.get(root_id)
+            if root is not None and root.kind == "parameter":
+                return True
+    return False
+
+
+def _contraction_flops(program: RegionProgram) -> int:
+    if program.family != "contraction":
+        return 0
+    points = math.prod(domain.size for domain in program.iteration_domains)
+    if isinstance(program, TensorProgram):
+        acc_indices = {
+            node.index
+            for root in (program.post, program.combine)
+            if root is not None
+            for node in iter_expr(root)
+            if isinstance(node, Accumulator)
+        }
+        accumulators = max(1, len(acc_indices))
+    else:
+        accumulators = 1
+    return 2 * points * accumulators
 
 
 def phase_traffic(
-    plan: KernelPlan, phase: ScheduledPhase, kv_valid_length: int | None = None
+    plan: KernelPlan,
+    phase: ScheduledPhase,
+    kv_valid_length: int | None = None,
+    *,
+    selection_by_region: Mapping[str, SelectedBody] | None = None,
 ) -> PhaseTraffic:
-    """Bytes and FLOPs of one phase. ``kv_valid_length`` is the number of
-    cached keys the call attends over (None: the full capacity)."""
-    selection = next(s for s in plan.selection.selections if s.region_id == phase.region_id)
+    """Bytes and FLOPs of one phase. ``kv_valid_length`` caps bounded reads."""
+    if selection_by_region is not None:
+        selection = selection_by_region[phase.region_id]
+    else:
+        selection = next(s for s in plan.selection.selections if s.region_id == phase.region_id)
     program = selection.program
     inputs = list(dict.fromkeys(selection.inputs))
     outputs = list(dict.fromkeys(selection.outputs))
-    read = written = weights = kv = flops = 0
+    read = written = weights = flops = 0
 
-    kv_reads: dict[str, int] = {}
+    bounded_reads_bytes: dict[str, int] = {}
     loads = {load.id: load for load in getattr(program, "loads", ())}
     for bounded in getattr(program, "bounded_reads", ()) or ():
         load = loads.get(bounded.load_id)
@@ -95,16 +135,19 @@ def phase_traffic(
             if kv_valid_length is None
             else min(kv_valid_length, bounded.capacity)
         )
-        kv_reads[load.value_id] = _value_bytes(plan, load.value_id) // bounded.capacity * valid
-    for scatter in getattr(program, "absorbed_scatters", ()) or ():
-        target = plan.graph.values[scatter.target_value_id]
-        if target.shape is None:
-            continue
-        # The rows written, recorded at absorption: the source load may since
-        # be rebound to a fused prologue's leaf (a norm weight, a RoPE table).
-        kv_written = _value_bytes(plan, scatter.target_value_id) // target.shape[scatter.axis] * scatter.rows
-        written += kv_written
-        kv += kv_written
+        bounded_reads_bytes[load.value_id] = (
+            _value_bytes(plan, load.value_id) * valid // bounded.capacity
+        )
+    if plan.graph is not None:
+        for scatter in getattr(program, "absorbed_scatters", ()) or ():
+            target = plan.graph.values.get(scatter.target_value_id)
+            if target is None or target.shape is None:
+                continue
+            written += (
+                _value_bytes(plan, scatter.target_value_id)
+                * scatter.rows
+                // target.shape[scatter.axis]
+            )
 
     gather = (
         getattr(program, "family", "") == "gather"
@@ -112,9 +155,8 @@ def phase_traffic(
     )
     output_bytes = sum(_value_bytes(plan, value_id) for value_id in outputs)
     for value_id in inputs:
-        if value_id in kv_reads:
-            read += kv_reads[value_id]
-            kv += kv_reads[value_id]
+        if value_id in bounded_reads_bytes:
+            read += bounded_reads_bytes[value_id]
             continue
         size = _value_bytes(plan, value_id)
         is_weight = _is_parameter(plan, value_id)
@@ -126,13 +168,21 @@ def phase_traffic(
     written += output_bytes
 
     if getattr(program, "family", "") == "contraction":
-        # One multiply-add per iteration point and accumulator; a paired
-        # (gate·up) body keeps two accumulators.
-        from .einsum import einsum_view
-
-        flops = einsum_view(program).flops
-    return PhaseTraffic(read, written, flops, weights, kv)
+        flops = _contraction_flops(program)
+    elif getattr(program, "family", "") == "attention":
+        domains = {d.axis: d.size for d in getattr(program, "iteration_domains", ())}
+        batch_heads = domains.get("bh", domains.get("b", 1) * domains.get("h", 1))
+        q_len = domains.get("s", 1)
+        kv_cap = domains.get("k", 0)
+        head_dim = domains.get("d", 0)
+        visible_kv = kv_cap if kv_valid_length is None else min(kv_valid_length, kv_cap)
+        flops = 4 * batch_heads * q_len * visible_kv * head_dim
+    return PhaseTraffic(read, written, flops, weights)
 
 
 def plan_traffic(plan: KernelPlan, kv_valid_length: int | None = None) -> list[PhaseTraffic]:
-    return [phase_traffic(plan, phase, kv_valid_length) for phase in plan.phases]
+    selection_by_region = {s.region_id: s for s in plan.selection.selections}
+    return [
+        phase_traffic(plan, phase, kv_valid_length, selection_by_region=selection_by_region)
+        for phase in plan.phases
+    ]

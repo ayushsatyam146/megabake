@@ -1,24 +1,35 @@
-"""Graph queries shared by the family recognizers and region formation."""
+"""Graph queries shared by the semantic family matchers and region formation."""
 
 from __future__ import annotations
 
+import weakref
 from collections.abc import Mapping
-from dataclasses import replace
 from math import prod
 
 from ..graph import DTYPE_BYTES, ComputeGraph, Op
 from ..ir import (
-    Accumulator,
-    AxisIndex,
     Binary,
-    Cast,
-    Constant,
     Load,
     ScalarExpression,
     TensorProgram,
-    Unary,
-    Where,
+    map_expr,
 )
+
+_OP_POSITIONS_CACHE: dict[int, tuple[weakref.ReferenceType[ComputeGraph], dict[str, int]]] = {}
+
+
+def op_positions(graph: ComputeGraph) -> dict[str, int]:
+    """Cached ``{op_id: graph_order_index}`` map for O(1) topological ordering."""
+    graph_id = id(graph)
+    entry = _OP_POSITIONS_CACHE.get(graph_id)
+    if entry is not None and entry[0]() is graph:
+        return entry[1]
+    positions = {op_id: index for index, op_id in enumerate(graph.ops)}
+    _OP_POSITIONS_CACHE[graph_id] = (
+        weakref.ref(graph, lambda _ref, gid=graph_id: _OP_POSITIONS_CACHE.pop(gid, None)),
+        positions,
+    )
+    return positions
 
 
 def external_inputs_of(operations: tuple[Op, ...], graph: ComputeGraph) -> tuple[str, ...]:
@@ -49,11 +60,15 @@ def live_outputs_of(operations: tuple[Op, ...], graph: ComputeGraph) -> tuple[st
 
 
 def producer_of(value_id: str, graph: ComputeGraph) -> Op | None:
-    operation_id = graph.values[value_id].producer
-    return graph.ops.get(operation_id) if operation_id is not None else None
+    value = graph.values.get(value_id)
+    if value is None or value.producer is None:
+        return None
+    return graph.ops.get(value.producer)
 
 
 def sole_user(operation: Op, graph: ComputeGraph) -> Op | None:
+    if not operation.results:
+        return None
     users = graph.values[operation.results[0]].users
     if len(users) != 1:
         return None
@@ -82,24 +97,25 @@ def scalar_operand(operation: Op, index: int) -> object:
     return arguments[index] if index < len(arguments) else None
 
 
-def cast_rounding_for(dtype: str) -> str:
-    return "round_nearest_even" if dtype in {"torch.bfloat16", "torch.float16"} else "exact"
-
-
 def ordered_operations(operations: tuple[Op, ...], graph: ComputeGraph) -> tuple[Op, ...]:
-    by_id = {operation.id: operation for operation in operations}
-    return tuple(
-        operation for operation_id, operation in graph.ops.items() if operation_id in by_id
-    )
+    positions = op_positions(graph)
+    seen: dict[str, Op] = {}
+    for operation in operations:
+        if operation.id in positions and operation.id not in seen:
+            seen[operation.id] = operation
+    return tuple(sorted(seen.values(), key=lambda operation: positions[operation.id]))
 
 
 def value_bytes(value_id: str, graph: ComputeGraph) -> int:
     value = graph.values[value_id]
-    return prod(value.shape or ()) * DTYPE_BYTES.get(value.dtype or "", 0)
+    if value.shape is None or value.dtype is None:
+        return 0
+    return prod(value.shape) * DTYPE_BYTES.get(value.dtype, 0)
 
 
 def has_illegal_effects(operation: Op) -> bool:
-    return bool(operation.effects.get("unknown") or operation.effects.get("mutates_inputs"))
+    """True when ``operation`` has unknown, definite, or possible input-mutating side effects."""
+    return operation.effects.has_side_effects
 
 
 def is_contraction(operation: Op) -> bool:
@@ -129,27 +145,26 @@ def producing_view(value_id: str, graph: ComputeGraph) -> Op | None:
 def substitute_loads(
     expression: ScalarExpression, replacements: Mapping[str, ScalarExpression]
 ) -> ScalarExpression:
-    if isinstance(expression, Load):
-        return replacements[expression.load_id]
-    if isinstance(expression, Constant):
-        return expression
-    if isinstance(expression, Unary):
-        return replace(expression, operand=substitute_loads(expression.operand, replacements))
-    if isinstance(expression, Binary):
-        return replace(
-            expression,
-            lhs=substitute_loads(expression.lhs, replacements),
-            rhs=substitute_loads(expression.rhs, replacements),
-        )
-    if isinstance(expression, (AxisIndex, Accumulator)):
-        return expression
-    if isinstance(expression, Cast):
-        return replace(expression, operand=substitute_loads(expression.operand, replacements))
-    if isinstance(expression, Where):
-        return replace(
-            expression,
-            condition=substitute_loads(expression.condition, replacements),
-            true_value=substitute_loads(expression.true_value, replacements),
-            false_value=substitute_loads(expression.false_value, replacements),
-        )
-    raise ValueError(f"unsupported scalar expression {expression!r}")
+    return map_expr(
+        expression,
+        lambda node: replacements[node.load_id] if isinstance(node, Load) else None,
+    )
+
+
+__all__ = [
+    "binary_operator",
+    "external_inputs_of",
+    "has_illegal_effects",
+    "is_contraction",
+    "live_outputs_of",
+    "matches_target",
+    "op_positions",
+    "operation_target",
+    "ordered_operations",
+    "producer_of",
+    "producing_view",
+    "scalar_operand",
+    "sole_user",
+    "substitute_loads",
+    "value_bytes",
+]

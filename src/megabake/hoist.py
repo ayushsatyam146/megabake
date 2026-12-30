@@ -3,8 +3,7 @@
 A decode step recomputes, on every call, values that depend only on the
 model's parameters: Gemma's ``1 + weight`` RMSNorm scales and their casts,
 Qwen3.5's ``-exp(A_log)``, any ``weight.float()``. In a megakernel each of
-these is a phase of its own (Gemma-3-270m: 75 phases, about 80 us per
-token on a full H200). This pass moves them out of the graph: every
+these is a phase of its own. This pass moves them out of the graph: every
 parameter-only node whose result feeds runtime work and which computes
 something (not a pure view) becomes a new trailing placeholder, whose value
 an extracted subgraph computes from the parameters. The values are cached
@@ -12,57 +11,85 @@ and recomputed when a source parameter's storage or version changes.
 
 Generic by construction: it reads only the FX graph and which placeholders
 are ``nn.Parameter``s. It hoists nothing with side effects (in-place,
-random or copy targets) and stops at ``MEGABAKE_HOIST_MAX_BYTES`` of
-derived tensors. ``MEGABAKE_HOIST_PARAMS=0`` turns it off.
+random, cross-device transfer, or copy targets) and stops at
+``_DEFAULT_MAX_BYTES`` (256 MiB) of derived tensors. Pass
+``hoist_params=False`` to ``make_backend(...)`` to turn it off.
 
-A CUDA graph captured around the compiled step replays the cached values
-without calling back into Python, so parameters changed in place between
-replays are not seen there (as with Inductor's freezing).
+A captured device execution graph replays the cached values without calling
+back into Python, so parameters changed in place between replays are not
+seen there (as with Inductor's freezing).
 """
 
 from __future__ import annotations
 
-import os
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import torch
 import torch.fx
 
-# Targets that only reinterpret their input: hoisting them saves no work and
-# would copy the parameter.
-_VIEW_NAMES = frozenset(
+from .fx_aliases import ALIAS_VIEW_TARGET_NAMES
+from .fx_aliases import fx_target_name as _target_name
+from .fx_aliases import mutated_placeholders as _mutated_placeholders
+
+# Slicing/indexing views shrink or project tensors; stripping them when walking
+# back to a compute root would accidentally hoist an entire unsliced source
+# tensor into device memory. Pure shape/broadcast views derived from
+# ALIAS_VIEW_TARGET_NAMES only reinterpret storage and are stripped instead.
+_SLICING_VIEW_NAMES = frozenset(
     {
-        "view", "reshape", "permute", "transpose", "t", "expand", "expand_as", "unsqueeze",
-        "squeeze", "flatten", "unflatten", "select", "narrow", "contiguous", "view_as",
-        "detach", "__getitem__", "chunk", "split", "unbind", "movedim", "swapaxes",
-        "_unsafe_view", "slice", "alias", "as_strided", "clone", "split_with_sizes",
+        "slice",
+        "select",
+        "narrow",
+        "chunk",
+        "split",
+        "split_with_sizes",
+        "unbind",
+        "diagonal",
+        "getitem",
     }
 )
-# Targets with effects or nondeterminism, never hoisted.
+_PURE_VIEW_NAMES = ALIAS_VIEW_TARGET_NAMES - _SLICING_VIEW_NAMES
+
+# Targets with side effects, nondeterminism, host extraction, or uninitialized
+# allocation, never hoisted. Cross-device transfers are rejected target-neutrally
+# in ``_safe`` by comparing input and output tensor devices.
 _UNSAFE_NAMES = frozenset(
-    {"copy_", "set_", "dropout", "rand", "randn", "rand_like", "randn_like", "randint", "bernoulli",
-     "multinomial", "normal_", "uniform_", "manual_seed", "item", "tolist", "numpy", "cpu", "cuda", "to_dense"}
+    {
+        "copy_",
+        "set_",
+        "dropout",
+        "rand",
+        "randn",
+        "rand_like",
+        "randn_like",
+        "randint",
+        "bernoulli",
+        "multinomial",
+        "normal_",
+        "uniform_",
+        "manual_seed",
+        "item",
+        "tolist",
+        "numpy",
+        "to_dense",
+        "empty",
+        "empty_like",
+        "empty_strided",
+        "new_empty",
+        "new_empty_strided",
+        "randperm",
+        "poisson",
+        "philox_rand",
+    }
 )
 
-
-def hoisting_enabled() -> bool:
-    return os.environ.get("MEGABAKE_HOIST_PARAMS", "1") == "1"
+_DEFAULT_MAX_BYTES = 256 << 20
 
 
-def _max_bytes() -> int:
-    return int(os.environ.get("MEGABAKE_HOIST_MAX_BYTES", 256 << 20))
-
-
-def _target_name(node: torch.fx.Node) -> str:
-    target = node.target
-    if isinstance(target, str):
-        return target
-    packet = getattr(target, "overloadpacket", None)  # aten.add.Tensor -> add
-    if packet is not None:
-        return packet.__name__
-    return getattr(target, "__name__", str(target)).split(".")[-1]
+def _node_target_name(node: torch.fx.Node) -> str:
+    return _target_name(node.target)
 
 
 def _example(node: torch.fx.Node) -> Any:
@@ -72,19 +99,32 @@ def _example(node: torch.fx.Node) -> Any:
 def _safe(node: torch.fx.Node) -> bool:
     if node.op not in {"call_function", "call_method"}:
         return False
-    name = _target_name(node)
-    if name.endswith("_") and not name.startswith("__") or name in _UNSAFE_NAMES:
+    target = node.target
+    if isinstance(target, torch._ops.OpOverload):
+        schema = getattr(target, "_schema", None)
+        if schema is not None and schema.is_mutable:
+            return False
+        if torch.Tag.nondeterministic_seeded in target.tags:
+            return False
+    name = _node_target_name(node)
+    if (name.endswith("_") and not name.startswith("__")) or name in _UNSAFE_NAMES:
         return False
     if node.kwargs.get("out") is not None:
         return False
-    return isinstance(_example(node), torch.Tensor)
+    example = _example(node)
+    if not isinstance(example, torch.Tensor):
+        return False
+    # Reject any cross-device transfer target-neutrally without hardcoding
+    # accelerator names.
+    for inp in node.all_input_nodes:
+        inp_example = _example(inp)
+        if isinstance(inp_example, torch.Tensor) and inp_example.device != example.device:
+            return False
+    return True
 
 
 def _is_view(node: torch.fx.Node) -> bool:
-    name = _target_name(node)
-    if name in _VIEW_NAMES:
-        return True
-    return False
+    return _node_target_name(node) in _PURE_VIEW_NAMES
 
 
 @dataclass
@@ -112,10 +152,21 @@ def hoist_parameter_work(
     placeholders = [node for node in graph.graph.nodes if node.op == "placeholder"]
     if len(placeholders) != len(example_inputs):
         return None
+    # Never hoist work derived from a placeholder that is mutated in-place
+    # inside this graph, and never hoist direct graph outputs (which callers
+    # might mutate after returning, corrupting the cached derived tensors).
+    mutated = _mutated_placeholders(graph)
+    output_nodes: set[torch.fx.Node] = set()
+    for node in graph.graph.nodes:
+        if node.op == "output":
+            output_nodes.update(node.all_input_nodes)
+
     parameter_nodes = {
         node
         for node, value in zip(placeholders, example_inputs, strict=True)
-        if node.name in parameter_names and isinstance(value, torch.Tensor)
+        if node.name in parameter_names
+        and isinstance(value, torch.Tensor)
+        and node not in mutated
     }
     if not parameter_nodes:
         return None
@@ -129,57 +180,85 @@ def hoist_parameter_work(
         if inputs and all(item in constant for item in inputs):
             constant.add(node)
 
+    computes_memo: dict[torch.fx.Node, bool] = {}
+
     def computes(node: torch.fx.Node) -> bool:
         """Whether ``node``'s value is more than a view of a parameter."""
+        cached = computes_memo.get(node)
+        if cached is not None:
+            return cached
         if node in parameter_nodes:
-            return False
-        if not _is_view(node):
-            return True
-        return any(computes(item) for item in node.all_input_nodes)
+            result = False
+        elif not _is_view(node):
+            result = True
+        else:
+            result = any(computes(item) for item in node.all_input_nodes)
+        computes_memo[node] = result
+        return result
 
-    def absorbed_ancestor(node: torch.fx.Node) -> torch.fx.Node | None:
-        """The nearest absorbed RMSNorm weight under a view chain."""
-        pending = list(node.all_input_nodes)
+    def strip_trailing_views(node: torch.fx.Node) -> torch.fx.Node:
+        """Hoist the compute root before trailing expand/view ops so broadcasts
+        are never materialized in device memory."""
+        cur = node
+        while _is_view(cur):
+            tensor_inputs = [
+                inp for inp in cur.all_input_nodes if isinstance(_example(inp), torch.Tensor)
+            ]
+            if len(tensor_inputs) != 1 or tensor_inputs[0] not in constant:
+                break
+            cur = tensor_inputs[0]
+        return cur
+
+    def _source_param_bytes(root: torch.fx.Node) -> int:
         seen: set[torch.fx.Node] = set()
-        while pending:
-            parent = pending.pop()
-            if parent in seen:
+        stack = [root]
+        total = 0
+        while stack:
+            cur = stack.pop()
+            if cur in seen:
                 continue
-            seen.add(parent)
-            if parent.meta.get("megabake_absorbed_weight"):
-                return parent
-            if _is_view(parent):
-                pending.extend(parent.all_input_nodes)
-        return None
+            seen.add(cur)
+            if cur in parameter_nodes:
+                val = _example(cur)
+                if isinstance(val, torch.Tensor):
+                    total += val.numel() * val.element_size()
+            else:
+                stack.extend(cur.all_input_nodes)
+        return total
 
-    frontier = [
+    raw_frontier = [
         node
         for node in graph.graph.nodes
         if node in constant
         and node not in parameter_nodes
+        and node not in output_nodes
         and any(user not in constant for user in node.users)
         and computes(node)
-        and not (_is_view(node) and absorbed_ancestor(node) is not None)
     ]
-    # The absorbed compute feeds only a view; hoist it instead of the view so
-    # the rewritten graph keeps the view's own strides.
-    for node in graph.graph.nodes:
-        ancestor = absorbed_ancestor(node) if _is_view(node) else None
-        if ancestor is not None and ancestor not in frontier:
-            frontier.append(ancestor)
+    frontier: list[torch.fx.Node] = []
+    seen_frontier: set[torch.fx.Node] = set()
+    for node in raw_frontier:
+        root = strip_trailing_views(node)
+        if root not in parameter_nodes and root not in output_nodes and root not in seen_frontier:
+            seen_frontier.add(root)
+            frontier.append(root)
 
-    budget = _max_bytes()
+    budget = _DEFAULT_MAX_BYTES
     chosen: list[torch.fx.Node] = []
     for node in frontier:
         value = _example(node)
         size = value.numel() * value.element_size()
-        # Absorbed RMSNorm weights replace a parameter in the running graph;
-        # dropping them would leave the scaled-weight expression in the
-        # megakernel, so they are exempt from the derived-value budget.
-        if node.meta.get("megabake_absorbed_weight") or size <= budget:
+        # Do not hoist pure widening casts of >=2D weights (e.g. int8 -> bf16):
+        # that would increase per-token memory read traffic.
+        if (
+            value.ndim >= 2
+            and _node_target_name(node) in {"_to_copy", "convert_element_type", "to"}
+            and size > _source_param_bytes(node)
+        ):
+            continue
+        if size <= budget:
             chosen.append(node)
-            if not node.meta.get("megabake_absorbed_weight"):
-                budget -= size
+            budget -= size
     if not chosen:
         return None
 
@@ -237,7 +316,7 @@ class WithHoistedParameters:
         self._key = self._source_key(example_inputs)
         self._values: tuple[torch.Tensor, ...] = hoisted.examples
 
-    def _source_key(self, args: Sequence[Any]) -> tuple:
+    def _source_key(self, args: Sequence[Any]) -> tuple[tuple[int, int], ...]:
         return tuple(
             (args[position].data_ptr(), args[position]._version)
             for position in self.megabake_hoisted.parameter_positions
@@ -265,7 +344,7 @@ class WithHoistedParameters:
 
 
 def hoist_prepared(prepared: Any) -> tuple[Any, HoistedParameters | None]:
-    """``prepared`` (a frontend.PreparedFX) with its post-grad graph's
+    """``prepared`` (a ``frontend.PreparedFX``) with its post-grad graph's
     parameter-only work moved to trailing parameter inputs, and the hoisting
     record; ``prepared`` unchanged and None when nothing is worth hoisting.
 
@@ -273,26 +352,33 @@ def hoist_prepared(prepared: Any) -> tuple[Any, HoistedParameters | None]:
     with the capture context's input specs; the derived inputs are appended
     to both as parameters. The reference forward keeps running the original
     program on the original inputs."""
-    from dataclasses import replace
-
     from .frontend import TensorInputSpec
 
     context = prepared.context
     placeholders = [node for node in prepared.graph.graph.nodes if node.op == "placeholder"]
     parameter_names = {
         node.name
-        for index, (node, value) in enumerate(zip(placeholders, prepared.example_inputs, strict=False))
+        for index, (node, value) in enumerate(
+            zip(placeholders, prepared.example_inputs, strict=False)
+        )
         if isinstance(value, torch.nn.Parameter)
         or (index < len(context.input_specs) and context.input_specs[index].kind == "parameter")
     }
     hoisted = hoist_parameter_work(prepared.graph, prepared.example_inputs, parameter_names)
     if hoisted is None:
         return prepared, None
-    names = [node.name for node in hoisted.graph.graph.nodes if node.op == "placeholder"][len(placeholders):]
+    names = [node.name for node in hoisted.graph.graph.nodes if node.op == "placeholder"][
+        len(placeholders) :
+    ]
     specs = [
         TensorInputSpec(
-            name=name, kind="parameter", shape=tuple(value.shape), dtype=str(value.dtype),
-            device=str(value.device), stride=tuple(value.stride()), requires_grad=False,
+            name=name,
+            kind="parameter",
+            shape=tuple(value.shape),
+            dtype=str(value.dtype),
+            device=str(value.device),
+            stride=tuple(value.stride()),
+            requires_grad=False,
         )
         for name, value in zip(names, hoisted.examples, strict=True)
     ]
@@ -302,6 +388,7 @@ def hoist_prepared(prepared: Any) -> tuple[Any, HoistedParameters | None]:
         input_specs=[*context.input_specs, *specs],
         input_kinds={**context.input_kinds, **{name: "parameter" for name in names}},
         parameter_names={*context.parameter_names, *names},
+        hoisted_inputs=(*context.hoisted_inputs, *names),
     )
     original = prepared.forward
     count = len(placeholders)
@@ -319,3 +406,11 @@ def hoist_prepared(prepared: Any) -> tuple[Any, HoistedParameters | None]:
         ),
         hoisted,
     )
+
+
+__all__ = [
+    "HoistedParameters",
+    "WithHoistedParameters",
+    "hoist_parameter_work",
+    "hoist_prepared",
+]

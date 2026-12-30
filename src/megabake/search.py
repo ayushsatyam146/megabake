@@ -4,14 +4,12 @@ The planner's choices come in *shape classes*. A decoder repeats a few
 (body, shape) classes many times, so each class is decided once. A class
 offers ``Candidate``s; the kernel needs one per class.
 
-Classes are not independent: every body of one kernel shares the leaf's
-software-managed memory and its registers, so the fastest candidate of one
+Classes are not independent: every body of one kernel shares the target's
+on-chip scratch memory and private state, so the fastest candidate of one
 class can make the kernel illegal or force a slower choice elsewhere. The
 search therefore keeps, per class, the candidates no other candidate beats
 on time *and* on every shared reservation (a Pareto set), and joins classes
-with a small dynamic program that keeps Pareto-optimal partial kernels. This
-is the pruning rule of the Fast and Fusiest mapper (Andrulis et al., 2026);
-at this size it is exact.
+with a small dynamic program that keeps Pareto-optimal partial kernels.
 
 A candidate that is only slightly faster than the class's default is not
 taken: the model's error is larger than that (``MARGIN``).
@@ -21,17 +19,26 @@ from __future__ import annotations
 
 from collections.abc import Hashable, Mapping, Sequence
 from dataclasses import dataclass, field
+from typing import Protocol
 
 # A candidate must beat the default by this fraction of the default's time
 # to be chosen. The cost model ranks plans within about this error.
 MARGIN = 0.05
 
 
+class _TimedState(Protocol):
+    @property
+    def time_s(self) -> float: ...
+
+    @property
+    def reservations(self) -> Mapping[str, float]: ...
+
+
 @dataclass(frozen=True)
 class Candidate:
     choice: Hashable  # what the body is told, e.g. a split count
     time_s: float
-    # Shared reservations this choice needs at the leaf (bytes, registers):
+    # Shared reservations this choice needs on-chip (bytes, private state):
     # the kernel needs the largest any body asks for.
     reservations: Mapping[str, float] = field(default_factory=dict)
 
@@ -53,15 +60,17 @@ class Joined:
     choices: Mapping[Hashable, Hashable]  # class key -> chosen candidate
 
 
-def _dominates(a_time: float, a_res: Mapping[str, float], b_time: float, b_res: Mapping[str, float]) -> bool:
+def _dominates(
+    a_time: float, a_res: Mapping[str, float], b_time: float, b_res: Mapping[str, float]
+) -> bool:
     keys = set(a_res) | set(b_res)
     return a_time <= b_time and all(a_res.get(key, 0.0) <= b_res.get(key, 0.0) for key in keys)
 
 
-def pareto(candidates: Sequence[Candidate]) -> tuple[Candidate, ...]:
-    """Candidates that no other one beats on time and every reservation.
+def pareto[StateT: _TimedState](candidates: Sequence[StateT]) -> tuple[StateT, ...]:
+    """Items that no other item beats on time and every reservation.
     Among equals the earlier one stays."""
-    kept: list[Candidate] = []
+    kept: list[StateT] = []
     for index, candidate in enumerate(candidates):
         beaten = any(
             _dominates(other.time_s, other.reservations, candidate.time_s, candidate.reservations)
@@ -95,10 +104,27 @@ def join(
 ) -> Joined | None:
     """The fastest kernel that takes one candidate per class and keeps every
     shared reservation within ``capacity``. None if no combination fits."""
+    results = top_k_joins(classes, capacity, k=1, margin=margin)
+    return results[0] if results else None
+
+
+def top_k_joins(
+    classes: Sequence[ShapeClass],
+    capacity: Mapping[str, float] | None = None,
+    *,
+    k: int = 3,
+    margin: float = 0.0,
+) -> tuple[Joined, ...]:
+    """Up to ``k`` Pareto-optimal complete joins across ``classes``, sorted by
+    total time ascending."""
+    if k < 1:
+        raise ValueError("k must be positive")
     capacity = capacity or {}
     partial: list[Joined] = [Joined(0.0, {}, {})]
     for shape in classes:
-        options = pareto(_with_margin(shape, margin))
+        if not shape.candidates:
+            continue
+        options = pareto(_with_margin(shape, margin) if margin > 0 else shape.candidates)
         grown: list[Joined] = []
         for state in partial:
             for candidate in options:
@@ -115,20 +141,10 @@ def join(
                         {**state.choices, shape.key: candidate.choice},
                     )
                 )
-        # Keep the partial kernels nothing else beats on time and reservations.
-        partial = [
-            state
-            for index, state in enumerate(grown)
-            if not any(
-                _dominates(other.time_s, other.reservations, state.time_s, state.reservations)
-                and (other_index < index or other.time_s < state.time_s)
-                for other_index, other in enumerate(grown)
-                if other_index != index
-            )
-        ]
+        partial = list(pareto(grown))
         if not partial:
-            return None
-    return min(partial, key=lambda state: state.time_s)
+            return ()
+    return tuple(sorted(partial, key=lambda state: state.time_s)[:k])
 
 
 def best_of(alternatives: Mapping[Hashable, Joined | None], margin: float = MARGIN) -> Hashable:

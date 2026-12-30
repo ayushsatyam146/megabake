@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
-from ..graph import ComputeGraph, Op, RegionCandidate
+from ..graph import ComputeGraph, Op, RegionCandidate, storage_roots
 from ..ir import IndexedLoad, Load, ScalarExpression, TensorProgram
 from .matching import (
     external_inputs_of,
@@ -17,6 +17,7 @@ from .matching import (
     substitute_loads,
     value_bytes,
 )
+from .tile_block_builder import enforce_convexity, verify_inplace_mutation_safety
 
 
 @dataclass(frozen=True)
@@ -32,20 +33,27 @@ def candidates(
 ) -> tuple[RegionCandidate, ...]:
     """The maximal chain ending at each elementwise op: a chain inside a
     longer one is left out. ``reserved`` ops belong to other pattern
-    candidates (norms, RoPE); a chain that absorbs one also comes in a
-    variant that reads it as an external input, so the planner, which takes
-    the largest non-overlapping candidates first, can still fuse the rest
-    of the chain after the pattern claims its op."""
+    candidates (norms, RoPE, tile blocks); a chain that absorbs one also comes
+    in a variant that reads it as an external input, so the planner can still
+    fuse the rest of the chain after the pattern claims its op."""
     chains = [
         candidate
         for operation in graph.ops.values()
         if (candidate := _chain_candidate(operation, graph)) is not None
     ]
+    chain_sets = [frozenset(candidate.source_op_ids) for candidate in chains]
+    chains_by_op: dict[str, list[int]] = {}
+    for index, op_set in enumerate(chain_sets):
+        for op_id in op_set:
+            chains_by_op.setdefault(op_id, []).append(index)
     maximal = [
         candidate
-        for candidate in chains
+        for index, candidate in enumerate(chains)
         if not any(
-            set(candidate.source_op_ids) < set(other.source_op_ids) for other in chains
+            other_index != index
+            and len(chain_sets[index]) < len(chain_sets[other_index])
+            and chain_sets[index] < chain_sets[other_index]
+            for other_index in chains_by_op[candidate.source_op_ids[-1]]
         )
     ]
     variants = [
@@ -92,13 +100,25 @@ def _chain_candidate(
     ):
         rejections.append("source ownership or broadcast contract changes")
 
+    if inplace_tail:
+        if enforce_convexity(operation_ids, graph) != operation_ids:
+            rejections.append("in-place scalar chain is not convex")
+        elif tail.effects.mutated_operands and not verify_inplace_mutation_safety(
+            operation_ids,
+            tuple((tail.results[0], dst) for dst in tail.effects.mutated_operands),
+            graph,
+            allow_disjoint_mutators=True,
+        ):
+            rejections.append("in-place scalar chain has a storage hazard with an external op")
     fused_program = compose_scalar_chain(operations, graph)
-    if inplace_tail and fused_program is not None and not _reads_destination_in_place(
-        fused_program, graph
+    if (
+        inplace_tail
+        and fused_program is not None
+        and not _reads_destination_in_place(fused_program, graph)
     ):
         rejections.append("the chain reads its in-place destination through another index map")
     external_inputs = (
-        tuple(load.value_id for load in fused_program.loads)
+        tuple(dict.fromkeys(load.value_id for load in fused_program.loads))
         if fused_program is not None
         else external_inputs_of(operations, graph)
     )
@@ -110,7 +130,6 @@ def _chain_candidate(
         live_outputs=(tail.results[0],),
         tensor_program=fused_program,
         semantics=ScalarChain(saved_bytes),
-        cost_bytes=saved_bytes,
         rejections=tuple(rejections),
     )
 
@@ -119,12 +138,14 @@ def _inplace_copy_tail(tail: Op) -> bool:
     """An in-place state write (``copy_(state, src)`` into a graph input,
     lowered with ``owns_storage=False``) whose only effect is that write."""
     program = tail.tensor_program
+    eff = tail.effects
     return (
         isinstance(program, TensorProgram)
         and program.family in {"elementwise", "copy"}
         and not program.store.owns_storage
-        and bool(tail.effects.get("mutates_inputs"))
-        and not tail.effects.get("unknown")
+        and eff.mutates_inputs
+        and not eff.unknown
+        and not eff.may_mutate_inputs
         and not program.absorbed_scatters
     )
 
@@ -132,15 +153,13 @@ def _inplace_copy_tail(tail: Op) -> bool:
 def _reads_destination_in_place(program: TensorProgram, graph: ComputeGraph) -> bool:
     """Whether every load of the storage ``program`` writes in place uses
     the store's own index map, so each element is read before it is
-    overwritten and by the thread that overwrites it (StaticCache's
-    ``copy_(length, length + 1)``)."""
-    destination = graph.values[program.store.value_id].storage_relation.storage_id
+    overwritten and by the lane that overwrites it."""
+    dest_roots = storage_roots(graph.values, program.store.value_id)
     output_axes = tuple(domain.axis for domain in program.iteration_domains)
     if program.store.axes is not None and tuple(program.store.axes) != output_axes:
         return False
     for load in program.loads:
-        value = graph.values[load.value_id]
-        if destination not in {load.value_id, value.storage_relation.storage_id}:
+        if not (dest_roots & storage_roots(graph.values, load.value_id)):
             continue
         if not isinstance(load, IndexedLoad) or tuple(load.axes) != output_axes:
             return False
@@ -155,13 +174,9 @@ def scalar_fusion_operations(
     """``tail`` and the elementwise producers that can fold into it, in
     producer-first order.
 
-    A producer joins when its result has the tail's layout, is no graph
-    output, and every use of it is inside the chain; anything else is an
-    external input. Growing the chain only through such producers keeps it
-    local: following every elementwise producer instead let a chain run the
-    whole residual stream of a model (Gemma 3's residual adds connect every
-    layer through elementwise ops), which then failed its layout and
-    external-use checks as a whole, so nothing around it fused."""
+    A producer joins when its result has the tail's layout, is not a graph
+    output, has no illegal side effects, and every use of it is inside the
+    chain; anything else stays an external input."""
     members: set[str] = {tail.id}
     changed = True
     while changed:
@@ -215,6 +230,15 @@ def is_scalar_operation(operation: Op) -> bool:
     }
 
 
+def _is_identity_axes(axes: tuple[object, ...], domains: tuple[object, ...]) -> bool:
+    if len(axes) != len(domains):
+        return False
+    return all(
+        ax == domain.axis or (domain.size == 1 and ax == 0)
+        for ax, domain in zip(axes, domains, strict=True)
+    )
+
+
 def compose_scalar_chain(chain: tuple[Op, ...], graph: ComputeGraph) -> TensorProgram | None:
     tail = chain[-1]
     tail_program = tail.tensor_program
@@ -231,10 +255,10 @@ def compose_scalar_chain(chain: tuple[Op, ...], graph: ComputeGraph) -> TensorPr
         replacements: dict[str, ScalarExpression] = {}
         for load in program.loads:
             if load.value_id in expressions:
+                if not _is_identity_axes(tuple(load.axes), program.iteration_domains):
+                    return None
                 replacements[load.id] = expressions[load.value_id]
                 continue
-            # A value read through different index maps (a broadcast and a
-            # full read) needs one leaf load per map.
             leaf_key = (load.value_id, tuple(load.axes), tuple(load.strides))
             leaf_id = leaf_ids.get(leaf_key)
             if leaf_id is None:
@@ -264,3 +288,13 @@ def same_chain_layout(left_id: str, right_id: str, graph: ComputeGraph) -> bool:
     left = graph.values[left_id]
     right = graph.values[right_id]
     return left.shape == right.shape and left.strides == right.strides
+
+
+__all__ = [
+    "ScalarChain",
+    "candidates",
+    "compose_scalar_chain",
+    "is_scalar_operation",
+    "same_chain_layout",
+    "scalar_fusion_operations",
+]

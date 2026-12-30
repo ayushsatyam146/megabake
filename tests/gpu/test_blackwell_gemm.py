@@ -1,18 +1,88 @@
 from __future__ import annotations
 
+import importlib.util
+import sys
+
 import pytest
 import torch
 from cuda.bindings import driver as cuda
 from cutlass import cute
+from cutlass.cute.runtime import from_dlpack
 
-from megabake.bodies import SelectionPolicy
-from megabake.bodies.cuda.sm100.gemm import BlackwellGemmProvider, emit_blackwell_gemm
+from megabake.backends import SelectionPolicy
+from megabake.backends.cuda.bodies.sm100.gemm import (
+    BlackwellGemmBodyProvider as BlackwellGemmProvider,
+)
+from megabake.backends.cuda.bodies.sm100.gemm import emit_blackwell_gemm
+from megabake.canonicalize import canonicalize_graph
 from megabake.compiler import _target_facts
 from megabake.frontend import prepare_fx_graph
 from megabake.graph import import_fx
-from megabake.lowering import canonicalize_semantics
+from megabake.lowering import lower_semantics
 from megabake.regions import form_regions
-from tests.gpu.test_generic_contraction_body import _load_launcher, _load_module, _view
+
+
+def _load_module(path, name):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _load_launcher(body_name, tensor_count, tmp_path):
+    source = f"""import cutlass
+import cutlass.cute as cute
+import cuda.bindings.driver as cuda
+from {body_name} import run
+
+
+@cute.kernel
+def _kernel(
+{"".join(f"    tensor_{index}: cute.Tensor,\n" for index in range(tensor_count))}
+):
+    block, _, _ = cute.arch.block_idx()
+    thread, _, _ = cute.arch.thread_idx()
+    workers, _, _ = cute.arch.grid_dim()
+    run(
+        block,
+        thread,
+        workers,
+        ({", ".join(f"tensor_{index}" for index in range(tensor_count))},),
+        None,
+        None,
+    )
+
+
+@cute.jit
+def launch(
+    work_iterator: cute.Tensor,
+{"".join(f"    tensor_{index}: cute.Tensor,\n" for index in range(tensor_count))}
+    stream: cuda.CUstream,
+):
+    _kernel(
+{"".join(f"        tensor_{index},\n" for index in range(tensor_count))}
+    ).launch(
+        grid=[cute.size(work_iterator), 1, 1],
+        block=[128, 1, 1],
+        stream=stream,
+    )
+"""
+    module_name = f"megabake_{body_name}_launcher"
+    path = tmp_path / f"{module_name}.py"
+    path.write_text(source, encoding="utf-8")
+    return _load_module(path, module_name).launch
+
+
+def _view(tensor):
+    result = from_dlpack(tensor, assumed_align=16)
+    leading_dimension = next(
+        (index for index, stride in enumerate(tensor.stride()) if stride == 1),
+        None,
+    )
+    if leading_dimension is None:
+        return result
+    return result.mark_layout_dynamic(leading_dim=leading_dimension)
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] not in {10, 12},
@@ -38,7 +108,7 @@ def test_blackwell_mma_tails_and_rebinding(tmp_path, dtype, shape, strided_input
     )
     b = torch.randn((k, n) if strided_input else (n, k), device="cuda", dtype=dtype)
     prepared = prepare_fx_graph(torch.export.export(Gemm(), (a, b)).graph_module, (a, b))
-    graph = form_regions(canonicalize_semantics(import_fx(prepared.graph, prepared.context)))
+    graph = form_regions(canonicalize_graph(lower_semantics(import_fx(prepared.graph, prepared.context))))
     region = next(r for r in graph.regions if r.tensor_programs[0].family == "contraction")
     candidates = BlackwellGemmProvider().get_candidates(
         region, _target_facts(a.device), SelectionPolicy()
@@ -82,7 +152,7 @@ def test_sm100_matvec_tails_and_rebinding(tmp_path, dtype, n, k, monkeypatch):
     a = torch.randn(1, k, device="cuda", dtype=dtype) / k**0.5
     b = torch.randn(n, k, device="cuda", dtype=dtype) / k**0.5
     prepared = prepare_fx_graph(torch.export.export(Gemm(), (a, b)).graph_module, (a, b))
-    graph = form_regions(canonicalize_semantics(import_fx(prepared.graph, prepared.context)))
+    graph = form_regions(canonicalize_graph(lower_semantics(import_fx(prepared.graph, prepared.context))))
     region = next(r for r in graph.regions if r.tensor_programs[0].family == "contraction")
     candidates = BlackwellGemmProvider().get_candidates(
         region, _target_facts(a.device), SelectionPolicy()
@@ -122,7 +192,7 @@ def test_sm100_smallrows_tails_and_rebinding(tmp_path, dtype, rows, monkeypatch)
     a = torch.randn(rows, k, device="cuda", dtype=dtype) / k**0.5
     b = torch.randn(n, k, device="cuda", dtype=dtype) / k**0.5
     prepared = prepare_fx_graph(torch.export.export(Gemm(), (a, b)).graph_module, (a, b))
-    graph = form_regions(canonicalize_semantics(import_fx(prepared.graph, prepared.context)))
+    graph = form_regions(canonicalize_graph(lower_semantics(import_fx(prepared.graph, prepared.context))))
     region = next(r for r in graph.regions if r.tensor_programs[0].family == "contraction")
     candidates = BlackwellGemmProvider().get_candidates(
         region, _target_facts(a.device), SelectionPolicy()
@@ -168,7 +238,7 @@ def test_sm100_paired_matvec_fuses_gelu_and_rebinds(dtype, input_rank, monkeypat
         torch.randn(129, 70, device="cuda", dtype=dtype) / 8,
     )
     model = Paired().eval()
-    backend = make_backend(mode="decode", compile_kernel=True, scheduler="phase")
+    backend = make_backend(mode="decode", compile_kernel=True)
     compiled_model = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
     with torch.no_grad():
         for current in (args, tuple(value + 0.125 for value in args)):
@@ -184,8 +254,7 @@ def test_sm100_paired_matvec_fuses_gelu_and_rebinds(dtype, input_rank, monkeypat
         )
 
 
-@pytest.mark.parametrize("scheduler", ["phase", "region-events"])
-def test_blackwell_complete_mlp_one_kernel_and_private_isolated_state(tmp_path, scheduler):
+def test_blackwell_complete_mlp_one_kernel_and_private_isolated_state(tmp_path):
     from megabake import make_backend
     from tests.fixtures import _graph_ordered_inputs, _MegaBakeKernel, kernel_trace, mlp
 
@@ -196,7 +265,7 @@ def test_blackwell_complete_mlp_one_kernel_and_private_isolated_state(tmp_path, 
         torch.randn(33, 17, device="cuda", dtype=torch.bfloat16) / 4,
         torch.randn(17, 33, device="cuda", dtype=torch.bfloat16) / 6,
     )
-    backend = make_backend(compile_kernel=True, scheduler=scheduler, dump_dir=tmp_path)
+    backend = make_backend(compile_kernel=True, dump_dir=tmp_path)
     bound = torch.compile(mlp, backend=backend, fullgraph=True)
     with torch.no_grad():
         result = bound(*args)

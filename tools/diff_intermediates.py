@@ -23,10 +23,8 @@ from megabake import (
     make_phase_schedule,
     select_bodies,
 )
-from megabake.bodies import SelectionPolicy
-from megabake.bodies.cuda.sm90.gemm import HopperLaunchOptions
+from megabake.backends import SelectionPolicy, backend_for_target
 from megabake.compiler import (
-    _TABLE_LAUNCH_OPS,
     _current_parameter_tensors,
     _post_grad_graph,
     bind_callable,
@@ -64,13 +62,30 @@ def diff_intermediates(
     with torch.no_grad():
         Recorder(prepared.graph).run(*(_clone(value) for value in prepared.example_inputs))
 
+    from megabake.compiler import _infer_kv_valid_length
+
     graph, target = _post_grad_graph(prepared, None)
+    target_backend = backend_for_target(target)
+    profile = target_backend.device_profile(target)
+    kv_valid = _infer_kv_valid_length(graph, prepared.example_inputs, target_backend)
     policy = SelectionPolicy(
-        mode=mode, target_options=HopperLaunchOptions(tma_gemm=len(graph.ops) <= _TABLE_LAUNCH_OPS)
+        mode=mode,
+        table_launch=True,
+        target_options=target_backend.launch_options(
+            graph, target, True, profile, kv_valid_length=kv_valid
+        ),
+        device=profile,
+        kv_valid_length=kv_valid,
     )
     selection = select_bodies(graph, target, policy)
     plan = assign_storage(
-        make_phase_schedule(selection, derive_dependencies(selection)),
+        make_phase_schedule(
+            selection,
+            derive_dependencies(selection),
+            worker_count=target.worker_count,
+            fold_small_intervals=policy.table_launch,
+            device=profile,
+        ),
         reuse_workspace=False,
     )
     compiled = compile_plan(plan, prepared.example_inputs)
@@ -91,12 +106,13 @@ def diff_intermediates(
         for selected in compiled.plan.selection.selections
         for operation_id in selected.source_op_ids
     }
+    folded = set(getattr(compiled.generated.launch, "folded_regions", ()))
     rows = []
     for value_id, actual in executable.megabake_runtime_state.values.items():
         expected = eager.get(value_id.removeprefix("value:"))
         value = graph.values.get(value_id)
         region_id = region_of.get(value.producer) if value is not None else None
-        if expected is None or region_id is None:
+        if expected is None or region_id is None or region_id in folded:
             continue
         if actual.shape != expected.shape:
             error = float("inf")

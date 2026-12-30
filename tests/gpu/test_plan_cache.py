@@ -26,7 +26,7 @@ def test_task_21_reuses_compilation_with_private_runtime_state():
     old_weight = torch.nn.Parameter(torch.randn(1536, 576, dtype=torch.bfloat16, device="cuda"))
     new_weight = torch.nn.Parameter(torch.randn_like(old_weight))
     exported = torch.export.export(model, (source, old_weight))
-    backend = make_backend(scheduler="phase")
+    backend = make_backend()
 
     with torch.no_grad():
         first = backend(exported.graph_module, (source, old_weight))

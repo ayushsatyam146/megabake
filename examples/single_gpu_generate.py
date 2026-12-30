@@ -52,7 +52,7 @@ def main() -> None:
     )
     model.config.use_cache = False
     cache = StaticCache(config=model.config, max_cache_len=capacity)
-    backend = make_backend(mode="decode", compile_kernel=True, scheduler="phase")
+    backend = make_backend(mode="decode", compile_kernel=True)
     compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
     eos_ids = model.generation_config.eos_token_id
     eos_ids = set(eos_ids if isinstance(eos_ids, list) else [eos_ids])

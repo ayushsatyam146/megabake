@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import statistics
 import sys
 from dataclasses import replace
@@ -29,14 +30,14 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-import torch  # noqa: E402
+import torch
 
-from tools import phase_profile  # noqa: E402  (turns the phase timer on at import)
-from megabake.costmodel import interval_time, plan_bounds, plan_intervals  # noqa: E402
-from megabake.device import DeviceTree, device_tree, with_copy_latency  # noqa: E402
-from megabake.machine import cached_machine_model, save_machine_model  # noqa: E402
-from benchmarks.backend_compare import ATTENTIONS, PROMPT, _load, decode_setup  # noqa: E402
-from tests.fixtures import SMOLLM_MODEL_NAME, SMOLLM_REVISION  # noqa: E402
+from benchmarks.backend_compare import ATTENTIONS, PROMPT, _load, decode_setup
+from megabake.backends.cuda.hardware.device import DeviceTree, device_tree, with_copy_latency
+from megabake.backends.cuda.hardware.machine import cached_machine_model, save_machine_model
+from megabake.backends.cuda.planning.costmodel import interval_time, plan_bounds, plan_intervals
+from tests.fixtures import SMOLLM_MODEL_NAME, SMOLLM_REVISION
+from tools import phase_profile
 
 # The rates --fit adjusts: (body family, rate). "sync" is the tree's own.
 FITTED = (
@@ -72,8 +73,15 @@ def spearman(a: list[float], b: list[float]) -> float:
 
 def measured_intervals(callable_, compiled, run, calls: int) -> dict[int, float]:
     """{index of the phase that closes the interval: median span in seconds}."""
+    from megabake.backends.cuda.runtime.metadata import cuda_metadata
+
     phases = compiled.plan.phases
-    barriers = [row[1] != 0 for row in compiled.generated.launch.phase_table]
+    barriers = [row[1] != 0 for row in cuda_metadata(compiled.generated.launch).phase_table]
+    if len(barriers) != len(phases):
+        raise RuntimeError(
+            f"phase_table has {len(barriers)} rows for {len(phases)} phases; "
+            "run with MEGABAKE_PHASE_TIMER=1 so phases are not pruned"
+        )
     samples = []
     for _ in range(calls):
         run()
@@ -105,6 +113,10 @@ def with_rates(tree: DeviceTree, rates: dict[tuple[str, str], float]) -> DeviceT
 
 def rows_for(plan, tree: DeviceTree, spans: dict[int, float], kv_valid_length):
     """(kind, measured s, predicted s, planned interval) per timed interval."""
+    from megabake.backends.cuda.planning.scheduler import plan_cuda_execution
+
+    if plan.execution is None:
+        plan = plan_cuda_execution(plan, device_profile=tree)
     rows = []
     for planned in plan_intervals(plan, tree, kv_valid_length):
         closing = planned.phase_indices[-1]
@@ -126,13 +138,10 @@ def error(rows) -> float:
 def fit(
     plan, tree: DeviceTree, spans, kv_valid_length, sweeps: int = 3, only=None
 ) -> dict[tuple[str, str], float]:
-    """Coordinate descent on the fitted rates, each by golden-section search.
-    A kernel exercises one of the two GEMM start costs: the staged one with a
-    producer, the plain one without."""
-    staged = plan.mapping is not None and plan.mapping.staging.producer
+    """Coordinate descent on the fitted rates, each by golden-section search."""
     names = [
         key for key in FITTED + ON_REQUEST
-        if key != ("gemm", "start_s" if staged else "staged_start_s")
+        if key != ("gemm", "staged_start_s")
         and (".".join(key) in only if only else key in FITTED)
     ]
     rates = {
@@ -227,6 +236,7 @@ def main() -> None:
     )
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
+    os.environ["MEGABAKE_PHASE_TIMER"] = "1"
     revision = args.revision or (SMOLLM_REVISION if args.model == SMOLLM_MODEL_NAME else None)
     capacity = args.capacity or args.context + 156
     reset = None

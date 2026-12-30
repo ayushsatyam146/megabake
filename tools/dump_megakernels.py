@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
-import gc
 import json
 import sys
 import time
@@ -31,7 +30,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from megabake import make_backend
-from megabake.bodies.cuda.session import _RuntimeState
+from megabake.backends.cuda.runtime.session import CudaRuntimeSession
 from tests.fixtures import (
     SMOLLM_MODEL_NAME,
     SMOLLM_REVISION,
@@ -61,18 +60,14 @@ def _relative(actual: torch.Tensor, expected: torch.Tensor) -> float:
     return (actual.float() - expected.float()).norm().item() / scale
 
 
-def _runtime_state(compiled: Any) -> _RuntimeState:
-    # The bound callable keeps its runtime state private; the most recent
-    # instance bound to this compiled module is the one that just ran.
-    states = [
-        item
-        for item in gc.get_objects()
-        # type() rather than isinstance(): dead weak proxies raise on isinstance.
-        if type(item) is _RuntimeState and getattr(item, "generated", None) is compiled.generated
-    ]
-    if not states:
-        raise RuntimeError("no runtime state found for the compiled kernel")
-    return states[-1]
+def _runtime_state(backend: Any) -> CudaRuntimeSession:
+    forward = getattr(backend, "megabake_last_callable", None)
+    inner = getattr(forward, "megabake_eager_callable", forward)
+    inner = getattr(inner, "megabake_inner", inner)
+    state = getattr(inner, "megabake_runtime_state", None)
+    if state is None:
+        raise RuntimeError("no runtime state found on backend.megabake_last_callable")
+    return state
 
 
 def _tensor_label(argument: Any) -> str:
@@ -107,7 +102,7 @@ def _write_phases(path: Path, compiled: Any) -> None:
             f"[{phase.index:4d}] {phase.region_id}  "
             f"body={phase.body.provider}/{phase.body.name}"
             + (f" variant={emission.body_variant_id}" if emission else "")
-            + f" work_items={len(phase.work_items)}"
+            + f" work_items={phase.work_item_count}"
             + f" barrier={'yes' if phase.barrier else 'no'}"
         )
         lines.append(f"        fx: {', '.join(fx_nodes) or '-'}")
@@ -120,34 +115,47 @@ def _write_phases(path: Path, compiled: Any) -> None:
 
 
 def _write_phase_table(path: Path, compiled: Any) -> None:
+    from megabake.backends.cuda.backend import is_table_gemm
+    from megabake.backends.cuda.runtime.metadata import cuda_metadata
+
     launch = compiled.generated.launch
-    tensors = launch.tensors
+    meta = cuda_metadata(launch)
     lines = [
-        "columns: runner_id, barrier_after, cta_offset, kv_length_slot + 1 (0: none), then the tensor slots of the",
-        "phase's body calls (GEMM phases: their row in the GEMM table instead)",
+        (
+            "columns: [0]=runner_id, [1]=barrier, [2]=cta_offset, [3]=u1_batch_or_zero, "
+            "[4]=float_off_or_pub, [5]=counter_off_or_wait, [6..]=tensor_or_gemm_slots + trailing metadata"
+        ),
         "",
     ]
-    for index, row in enumerate(launch.phase_table):
-        runner, barrier, offset, length_publish, *slots = row
-        emission = launch.phases[index] if index < len(launch.phases) else None
+    row_sources = meta.phase_row_sources
+    for index, row in enumerate(meta.phase_table):
+        runner, barrier, offset, col3 = row[:4]
+        source_indices = row_sources[index] if index < len(row_sources) else (index,)
+        primary = source_indices[0]
+        emission = launch.phases[primary] if primary < len(launch.phases) else None
+        source_label = (
+            ",".join(str(i) for i in source_indices)
+            if len(source_indices) > 1
+            else str(primary)
+        )
         lines.append(
-            f"[{index:4d}] runner={runner} barrier={barrier} cta_offset={offset} "
-            f"length_publish={length_publish} "
+            f"[{index:4d}] src=[{source_label}] runner={runner} barrier={barrier} "
+            f"cta_offset={offset} col3={col3} "
             f"{emission.region_id if emission else ''} raw={list(row)}"
         )
-        if emission is not None and emission.provider == "g0_range":
-            variant, *slots = launch.gemm_table[slots[0]]
-            lines.append(f"        gemm row {row[4]} variant={variant} (A, B, C slots)")
-        for slot in slots:
-            if slot == 0 and tensors and tensors[0].layout is None:
-                continue
-            lines.append(f"        slot {slot:4d} -> {_tensor_label(tensors[slot])}")
+        if emission is not None and is_table_gemm(emission.provider) and len(row) > 6:
+            gemm_idx = row[6]
+            if 0 <= gemm_idx < len(meta.gemm_rows):
+                variant, *gemm_slots = meta.gemm_rows[gemm_idx]
+                lines.append(f"        gemm row {gemm_idx} variant={variant} slots={list(gemm_slots)}")
     path.write_text("\n".join(lines) + "\n")
 
 
-def _write_address_table(path: Path, compiled: Any, state: _RuntimeState) -> int:
+def _write_address_table(path: Path, compiled: Any, state: CudaRuntimeSession) -> int:
+    from megabake.backends.cuda.runtime.metadata import cuda_metadata
+
     launch = compiled.generated.launch
-    dynamic = set(launch.dynamic_slots)
+    dynamic = set(cuda_metadata(launch).dynamic_slots)
     device_table = state._address_table.cpu().tolist() if state._address_table is not None else []
     workspace = state.workspace_base.data_ptr() if state.workspace_base is not None else 0
     mismatches = 0
@@ -189,18 +197,18 @@ def _write_workspace(path: Path, compiled: Any) -> None:
             f"{item.value_id}  producer={item.producer_region_id}  "
             f"lifetime={lifetime}"
         )
-    for state in storage.state:
-        lines.append(
-            f"state K={state.key_cache_value_id} V={state.value_cache_value_id} "
-            f"len={state.valid_length_value_id} capacity={state.capacity} "
-            f"reads={state.read_range} writes={state.write_range}"
-        )
+    for binding in storage.bindings:
+        if binding.storage_id != binding.value_id:
+            lines.append(
+                f"alias {binding.value_id} -> {binding.storage_id} "
+                f"(space={binding.memory_space}, kind={binding.kind})"
+            )
     path.write_text("\n".join(lines) + "\n")
 
 
 def _dump(mode_dir: Path, backend: Any, extra: dict[str, Any]) -> dict[str, Any]:
     compiled = backend.megabake_last_compiled
-    state = _runtime_state(compiled)
+    state = _runtime_state(backend)
     _write_phases(mode_dir / "phases.txt", compiled)
     _write_phase_table(mode_dir / "phase_table.txt", compiled)
     mismatches = _write_address_table(mode_dir / "address_table.txt", compiled, state)
@@ -214,7 +222,7 @@ def _dump(mode_dir: Path, backend: Any, extra: dict[str, Any]) -> dict[str, Any]
         "graph_operations": len(compiled.plan.graph.ops),
         "address_table_mismatches": mismatches,
         "workload_kernel_launches": trace.workload_kernel_launches,
-        "recurring_gpu_operations": trace.recurring_gpu_operations,
+        "recurring_device_operations": trace.recurring_device_operations,
         "resources": dataclasses.asdict(compiled.resources),
     }
     (mode_dir / "summary.json").write_text(json.dumps(summary, indent=2, default=str) + "\n")
@@ -227,7 +235,6 @@ def _make_backend(mode: str, mode_dir: Path) -> Any:
         compile_kernel=True,
         cache=False,
         dump_dir=mode_dir,
-        scheduler="phase",
     )
 
 

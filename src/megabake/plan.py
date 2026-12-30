@@ -1,24 +1,27 @@
+"""Target-agnostic kernel plan data structures and bounded plan search."""
+
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import dataclass
-from itertools import product
+import threading
+import weakref
+from dataclasses import dataclass, replace
 from math import prod
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Protocol
 
-from .bodies.interface import (
-    AxisExpression,
+from .backends.interface import (
     BodyConfig,
     ParticipantContract,
-    ScratchContract,
+    PlanEstimate,
+    PlanMapping,
     SelectionPolicy,
-    TargetFacts,
+    TargetSpec,
     TensorLayout,
-    WorkItem,
 )
+from .backends.registry import backend_for_target
 from .graph import ComputeGraph
-from .ir import TensorProgram
+from .ir import RegionProgram
+from .safety import BarrierElisionSpec
 
 if TYPE_CHECKING:
     from .memory import LaunchRequirements, StoragePlan
@@ -29,30 +32,49 @@ class InvalidTileMap(ValueError):
     pass
 
 
-@dataclass(frozen=True)
-class AddressSwizzle:
-    """An XOR swizzle of element offsets: bits ``[shift, shift + log2 mask)``
-    of an offset flip by the bits ``shift`` above them. DSL-neutral: a CuTe
-    ``Swizzle``, a Triton or hand-written body can realize it alike."""
+class WeakMemoCache:
+    """Thread-safe per-object weak-keyed memoization cache shared across
+    planning and scheduling passes."""
 
-    mask: int
-    shift: int
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._entries: dict[int, tuple[weakref.ReferenceType[Any], dict[Any, Any]]] = {}
 
-    def apply(self, offset: int) -> int:
-        return offset ^ (((offset >> self.shift) & self.mask) << self.shift)
+    def _evict(self, owner_id: int) -> None:
+        with self._lock:
+            self._entries.pop(owner_id, None)
+
+    def get(self, owner: Any, key: Any = None) -> tuple[bool, Any]:
+        owner_id = id(owner)
+        with self._lock:
+            entry = self._entries.get(owner_id)
+            if entry is not None and entry[0]() is owner and key in entry[1]:
+                return True, entry[1][key]
+        return False, None
+
+    def put(self, owner: Any, key: Any, value: Any) -> None:
+        owner_id = id(owner)
+        with self._lock:
+            entry = self._entries.get(owner_id)
+            if entry is not None and entry[0]() is owner:
+                per_owner = entry[1]
+            else:
+                per_owner = {}
+                self._entries[owner_id] = (
+                    weakref.ref(owner, lambda _ref, oid=owner_id: self._evict(oid)),
+                    per_owner,
+                )
+            per_owner[key] = value
 
 
 @dataclass(frozen=True)
 class TensorBufferLayout:
-    """A buffer's dtype, row-major shape, element strides, alignment and
-    optional address swizzle, independent of the DSL a body is written in
-    (``cute_shape``/``cute_stride`` give CuTe's column-major order)."""
+    """A buffer's dtype, row-major shape, element strides, and alignment."""
 
     dtype: str
     shape: tuple[int, ...]
     strides: tuple[int, ...]
     alignment_bytes: int
-    swizzle: AddressSwizzle | None = None
 
     def __post_init__(self) -> None:
         if len(self.shape) != len(self.strides):
@@ -61,12 +83,6 @@ class TensorBufferLayout:
             raise InvalidTileMap("layout dimensions must be positive")
         if self.alignment_bytes <= 0 or self.alignment_bytes & (self.alignment_bytes - 1):
             raise InvalidTileMap("layout alignment must be a power of two")
-        if self.swizzle is not None and (
-            self.swizzle.mask <= 0
-            or self.swizzle.mask & (self.swizzle.mask - 1)
-            or self.swizzle.shift < 0
-        ):
-            raise InvalidTileMap("XOR address swizzle is invalid")
 
     @classmethod
     def from_contract(cls, layout: TensorLayout) -> TensorBufferLayout:
@@ -74,26 +90,6 @@ class TensorBufferLayout:
         if len(shape) != len(layout.axes) or len(shape) != len(layout.strides):
             raise InvalidTileMap(f"layout {layout.dtype} has mismatched axes, shape, and strides")
         return cls(layout.dtype, shape, layout.strides, layout.alignment_bytes)
-
-    @property
-    def cute_shape(self) -> tuple[int, ...]:
-        return tuple(reversed(self.shape))
-
-    @property
-    def cute_stride(self) -> tuple[int, ...]:
-        return tuple(reversed(self.strides))
-
-    def offset(self, coordinates: Sequence[int]) -> int:
-        if len(coordinates) != len(self.shape):
-            raise InvalidTileMap("coordinates do not match the layout rank")
-        for coordinate, size in zip(coordinates, self.shape, strict=True):
-            if not 0 <= coordinate < size:
-                raise InvalidTileMap("coordinates are outside the layout")
-        offset = sum(
-            coordinate * stride
-            for coordinate, stride in zip(coordinates, self.strides, strict=True)
-        )
-        return self.swizzle.apply(offset) if self.swizzle is not None else offset
 
     def same_dense_memory(self, other: TensorBufferLayout) -> bool:
         """Whether both layouts are row-major and dense over the same number
@@ -105,7 +101,7 @@ class TensorBufferLayout:
                 if size != 1 and actual != stride:
                     return False
                 stride *= size
-            return layout.swizzle is None
+            return True
 
         return (
             self.dtype == other.dtype
@@ -113,61 +109,6 @@ class TensorBufferLayout:
             and dense(self)
             and dense(other)
         )
-
-    def needs_conversion_to(self, other: TensorBufferLayout) -> bool:
-        if self.shape != other.shape and self.same_dense_memory(other):
-            # A GEMM with a fused epilogue stores its consumer's result as
-            # the 2-D GEMM output; consumers read the same memory reshaped.
-            return False
-        if self.dtype != other.dtype or self.shape != other.shape:
-            raise InvalidTileMap("conversion layouts must have the same value domain")
-
-        def normalize(layout):
-            return tuple(
-                stride if size != 1 else 0
-                for stride, size in zip(layout.strides, layout.shape, strict=True)
-            )
-
-        return (normalize(self), self.swizzle) != (normalize(other), other.swizzle)
-
-
-# The names before the core became DSL-neutral (external tests import them).
-CuTeLayout = TensorBufferLayout
-CuTeSwizzle = AddressSwizzle
-
-
-@dataclass(frozen=True)
-class LogicalTile:
-    value_id: str
-    axes: tuple[AxisExpression, ...]
-    layout: TensorBufferLayout
-    origin: tuple[int, ...]
-    shape: tuple[int, ...]
-
-    def element_offset(self, coordinates: Sequence[int]) -> int:
-        if len(coordinates) != len(self.origin):
-            raise InvalidTileMap("coordinates do not match the logical tile rank")
-        for coordinate, begin, extent, size in zip(
-            coordinates,
-            self.origin,
-            self.shape,
-            self.layout.shape,
-            strict=True,
-        ):
-            if not begin <= coordinate < begin + extent or not 0 <= coordinate < size:
-                raise InvalidTileMap("coordinates are outside the logical tile")
-        return self.layout.offset(coordinates)
-
-
-@dataclass(frozen=True)
-class TileAccess:
-    output: LogicalTile
-    inputs: tuple[LogicalTile, ...]
-    reduction_range: tuple[int, int] | None
-
-    @property
-    def work_item(self) -> WorkItem:
-        return WorkItem(self.output.origin, self.reduction_range)
 
 
 @dataclass(frozen=True)
@@ -186,21 +127,12 @@ class TileGrid:
             for dimension, tile in zip(self.shape, self.tile_shape, strict=True)
         )
 
-    def origins(self):
-        return product(
-            *(
-                range(0, dimension, tile)
-                for dimension, tile in zip(self.shape, self.tile_shape, strict=True)
-            )
-        )
-
 
 @dataclass(frozen=True)
 class ResourceRequirements:
-    shared_memory_bytes: int
-    pipeline_stages: int
-    barriers: tuple[str, ...]
-    maximum_active_blocks: int | None = None
+    scratch_bytes: int
+    private_state_per_thread: int = 0
+    maximum_active_workers: int | None = None
 
 
 @dataclass(frozen=True)
@@ -217,22 +149,11 @@ class UnsupportedRegion:
 
 
 @dataclass(frozen=True)
-class ConversionBody:
-    value_id: str
-    source_region_id: str
-    target_region_id: str
-    source_layout: TensorBufferLayout
-    target_layout: TensorBufferLayout
-    cost_bytes: int
-    dependencies: tuple[str, ...]
-
-
-@dataclass(frozen=True)
 class SelectedBody:
     region_id: str
     source_op_ids: tuple[str, ...]
     body: BodyConfig
-    program: TensorProgram
+    program: RegionProgram
     inputs: tuple[str, ...]
     outputs: tuple[str, ...]
     dependencies: tuple[str, ...]
@@ -242,10 +163,8 @@ class SelectedBody:
 
 @dataclass(frozen=True)
 class PlanReport:
-    selected_region_ids: tuple[str, ...]
     rejections: tuple[RejectionRecord, ...]
     unsupported_regions: tuple[UnsupportedRegion, ...]
-    conversions: tuple[ConversionBody, ...]
 
     @property
     def complete(self) -> bool:
@@ -257,35 +176,16 @@ class BodySelectionPlan:
     selections: tuple[SelectedBody, ...]
     rejections: tuple[RejectionRecord, ...]
     unsupported_regions: tuple[UnsupportedRegion, ...]
-    conversions: tuple[ConversionBody, ...]
     graph: ComputeGraph | None = None
-    target: TargetFacts | None = None
+    target: TargetSpec | None = None
+    target_options: Any = None
 
     @property
     def report(self) -> PlanReport:
         return PlanReport(
-            tuple(selection.region_id for selection in self.selections),
             self.rejections,
             self.unsupported_regions,
-            self.conversions,
         )
-
-
-@dataclass(frozen=True)
-class TileMap:
-    region_id: str
-    body: BodyConfig
-    participants: ParticipantContract
-    resources: ResourceRequirements
-    output_grid: TileGrid
-    output_layout: TensorBufferLayout
-    input_layouts: tuple[tuple[str, TensorBufferLayout], ...]
-    accesses: tuple[TileAccess, ...]
-    conversion_bodies: tuple[ConversionBody, ...] = ()
-
-    @property
-    def work_items(self) -> tuple[WorkItem, ...]:
-        return tuple(access.work_item for access in self.accesses)
 
 
 @dataclass(frozen=True)
@@ -293,20 +193,21 @@ class KernelPlan:
     selection: BodySelectionPlan
     dependencies: DependencyPlan
     phases: tuple[ScheduledPhase, ...]
-    tile_maps: tuple[TileMap, ...]
     storage: StoragePlan
     launch: LaunchRequirements
-    # What the planner decided with the device tree (``mapping.KernelMapping``):
-    # region mappings, the producer's staging, and the cost model's estimate.
-    # None when the launch was planned without a tree.
-    mapping: Any = None
+    # Opaque target-owned execution schedule populated once by TargetBackend.
+    target_execution: Any = None
+    # Barrier elisions declared by TargetBackend and verified by safety.py.
+    barrier_elisions: BarrierElisionSpec | None = None
+    # Target-produced mapping and cost estimate for this plan.
+    mapping: PlanMapping | None = None
 
     @property
     def bodies(self) -> tuple[BodyConfig, ...]:
         return tuple(phase.body for phase in self.phases)
 
     @property
-    def target(self) -> TargetFacts | None:
+    def target(self) -> TargetSpec | None:
         return self.selection.target
 
     @property
@@ -339,10 +240,8 @@ class PlanMeasurement:
     resources: Any | None = None
     correct: bool = False
     complete_call_samples_us: tuple[float, ...] = ()
-    device_event_span_samples_us: tuple[float, ...] = ()
     median_complete_call_us: float | None = None
     median_device_event_span_us: float | None = None
-    isolated_launch_samples_us: tuple[float, ...] = ()
     median_isolated_launch_us: float | None = None
     verification_complete_call_us: float | None = None
     error: str | None = None
@@ -433,17 +332,17 @@ def _resource_report(resources: Any) -> Any:
     return {
         name: getattr(resources, name)
         for name in (
-            "registers_per_thread",
-            "static_shared_memory_bytes",
-            "dynamic_shared_memory_bytes",
+            "private_state_per_thread",
+            "static_scratch_bytes",
+            "dynamic_scratch_bytes",
             "local_memory_bytes_per_thread",
-            "active_blocks_per_sm",
+            "active_blocks_per_unit",
             "max_cooperative_workers",
             "workspace_bytes",
             "peak_live_workspace_bytes",
             "body_variant_count",
             "phase_runner_count",
-            "compiled_code_bytes",
+            "code_bytes",
             "generated_code_bytes",
         )
         if hasattr(resources, name)
@@ -452,12 +351,12 @@ def _resource_report(resources: Any) -> Any:
 
 def search_plans(
     graph: ComputeGraph,
-    target: TargetFacts,
+    target: TargetSpec,
     policy: Any | None = None,
     budget: SearchBudget | int | None = None,
 ) -> PlanSearchResult:
     from .memory import assign_storage, verify_plan
-    from .planner import enumerate_body_selections, make_tile_maps
+    from .planner import enumerate_body_selections, region_tile_count
     from .schedule import derive_dependencies, make_phase_schedule
 
     if budget is None:
@@ -470,16 +369,33 @@ def search_plans(
         selected_budget = budget
 
     selected_policy = policy or SelectionPolicy()
-    selections = enumerate_body_selections(
-        graph, target, selected_policy, max_plans=selected_budget.max_plans
+    has_autotuned = bool(getattr(selected_policy, "autotuned_variants", ()))
+    use_option_list = (
+        has_autotuned
+        and selected_budget.evaluator is not None
+        and selected_budget.max_compilations > 1
     )
-    if selected_budget.evaluator is not None and selected_budget.max_compilations > 1:
-        selections = (*selections, *_split_selections(graph, target, selected_policy))
+    selections = enumerate_body_selections(
+        graph,
+        target,
+        selected_policy,
+        max_plans=1 if use_option_list else selected_budget.max_plans,
+    )
+    if (
+        selected_budget.evaluator is not None
+        and selected_budget.max_compilations > 1
+        and has_autotuned
+    ):
+        selections = (
+            *selections,
+            *_option_list_selections(graph, target, selected_policy),
+        )
     unique_selections: list[BodySelectionPlan] = []
     seen_selections: set[tuple[Any, ...]] = set()
     for selection in selections:
-        identity = tuple(
-            (selected.region_id, selected.body.name) for selected in selection.selections
+        identity = (
+            tuple((selected.region_id, selected.body.name) for selected in selection.selections),
+            selection.target_options,
         )
         if identity in seen_selections:
             continue
@@ -497,9 +413,10 @@ def search_plans(
     exhausted = False
 
     worker_variants: list[tuple[BodySelectionPlan, tuple[int, ...]]] = []
+    backend = backend_for_target(target)
     for selection in selections:
-        projected_shared_memory = _selection_projected_shared_memory(selection)
-        if projected_shared_memory > target.max_shared_memory_per_cta:
+        projected_leaf_memory = backend.projected_leaf_memory_bytes(selection)
+        if target.leaf_capacity_bytes and projected_leaf_memory > target.leaf_capacity_bytes:
             candidates.append(
                 PlanCandidate(
                     None,
@@ -507,32 +424,34 @@ def search_plans(
                     _selection_description(selection, 0),
                     "rejected",
                     (
-                        f"projected shared memory {projected_shared_memory} bytes "
-                        f"exceeds {target.max_shared_memory_per_cta}"
+                        f"projected on-chip memory {projected_leaf_memory} bytes "
+                        f"exceeds {target.leaf_capacity_bytes}"
                     ),
                 )
             )
             continue
         try:
-            tile_maps = make_tile_maps(selection)
-            maximum_work = max((len(tile_map.accesses) for tile_map in tile_maps), default=0)
-            active_blocks = min(
+            maximum_work = max(
+                (region_tile_count(selected) for selected in selection.selections), default=0
+            )
+            active_workers = min(
                 (
-                    selected.resources.maximum_active_blocks or 1
+                    selected.resources.maximum_active_workers or 1
                     for selected in selection.selections
                 ),
                 default=1,
             )
             default_workers = min(
                 maximum_work or 1,
-                target.multiprocessor_count * active_blocks,
+                target.worker_count * active_workers,
             )
             worker_counts = {default_workers}
-            if default_workers >= 2:
-                worker_counts.add(max(1, default_workers // 2))
-            if default_workers >= 4:
-                worker_counts.add(max(1, default_workers // 4))
-        except Exception as error:  # noqa: BLE001  # Preserve the diagnostic/fallback boundary for arbitrary backend failures.
+            if selected_budget.max_plans > 1:
+                if default_workers >= 2:
+                    worker_counts.add(max(1, default_workers // 2))
+                if default_workers >= 4:
+                    worker_counts.add(max(1, default_workers // 4))
+        except Exception as error:  # noqa: BLE001  # Preserve diagnostic/fallback boundary.
             candidates.append(
                 PlanCandidate(
                     None,
@@ -545,21 +464,26 @@ def search_plans(
             continue
 
         counts = tuple(sorted(worker_counts, reverse=selected_policy.mode != "decode"))
-        if min(selected_budget.max_plans, selected_budget.max_compilations) < len(counts):
-            # A budget too small to measure every count selects the first one
-            # unmeasured; decode's ascending order then left three quarters of
-            # the GPU idle. Try the full-machine default first.
+        if selected_policy.table_launch or min(
+            selected_budget.max_plans, selected_budget.max_compilations
+        ) < len(counts):
             counts = (default_workers,) + tuple(
                 count for count in counts if count != default_workers
             )
         worker_variants.append((selection, counts))
 
     worker_search_selections = max(1, selected_budget.max_compilations // 3)
-    search_variants = []
-    for selection, counts in worker_variants[:worker_search_selections]:
-        search_variants.extend((selection, worker_count) for worker_count in counts)
-    for selection, counts in worker_variants[worker_search_selections:]:
-        search_variants.append((selection, counts[0]))
+    if selected_policy.autotuned_variants:
+        search_variants = [(selection, counts[0]) for selection, counts in worker_variants]
+        for selection, counts in worker_variants[:worker_search_selections]:
+            search_variants.extend((selection, worker_count) for worker_count in counts[1:])
+    else:
+        search_variants = []
+        for selection, counts in worker_variants[:worker_search_selections]:
+            search_variants.extend((selection, worker_count) for worker_count in counts)
+        for selection, counts in worker_variants[worker_search_selections:]:
+            search_variants.append((selection, counts[0]))
+
     for selection, worker_count in search_variants:
         if legal_plan_count >= selected_budget.max_plans:
             exhausted = True
@@ -567,6 +491,7 @@ def search_plans(
         identity = (
             _selection_description(selection, worker_count),
             tuple(selected.body.name for selected in selection.selections),
+            selection.target_options,
         )
         if identity in seen_plans:
             continue
@@ -582,13 +507,15 @@ def search_plans(
                 device=selected_policy.device,
             )
             plan = assign_storage(schedule)
+            # Run target execution planning ONCE per candidate plan.
+            plan = backend.plan_target_execution(
+                plan,
+                selected_policy.device,
+                kv_valid_length=selected_policy.kv_valid_length,
+            )
             verify_plan(plan)
-            if selected_policy.device is not None:
-                from .planner import map_plan
-
-                plan = map_plan(plan, selected_policy.device)
-            projected_shared_memory = _projected_shared_memory(plan)
-            if projected_shared_memory > target.max_shared_memory_per_cta:
+            projected_leaf_memory = backend.projected_leaf_memory_bytes(plan)
+            if target.leaf_capacity_bytes and projected_leaf_memory > target.leaf_capacity_bytes:
                 candidates.append(
                     PlanCandidate(
                         plan,
@@ -596,13 +523,13 @@ def search_plans(
                         description,
                         "rejected",
                         (
-                            f"projected shared memory {projected_shared_memory} bytes "
-                            f"exceeds {target.max_shared_memory_per_cta}"
+                            f"projected on-chip memory {projected_leaf_memory} bytes "
+                            f"exceeds {target.leaf_capacity_bytes}"
                         ),
                     )
                 )
                 continue
-        except Exception as error:  # noqa: BLE001  # Preserve the diagnostic/fallback boundary for arbitrary backend failures.
+        except Exception as error:  # noqa: BLE001  # Preserve diagnostic/fallback boundary.
             candidates.append(
                 PlanCandidate(
                     None,
@@ -616,7 +543,7 @@ def search_plans(
         candidates.append(PlanCandidate(plan, worker_count, description, "unmeasured"))
         legal_plan_count += 1
 
-    if selected_policy.device is not None:
+    if selected_policy.device is not None and not has_autotuned:
         candidates = _rank_by_estimate(candidates)
 
     compiled_count = 0
@@ -657,9 +584,10 @@ def search_plans(
             continue
 
         compiled_count += 1
+        assert candidate.plan is not None
         try:
             measurement = selected_budget.evaluator(candidate.plan, selected_budget)
-        except Exception as error:  # noqa: BLE001  # Preserve the diagnostic/fallback boundary for arbitrary backend failures.
+        except Exception as error:  # noqa: BLE001  # Preserve diagnostic/fallback boundary.
             measurement = PlanMeasurement(error=f"evaluator failed: {error}")
         status = (
             "measured"
@@ -686,8 +614,6 @@ def search_plans(
     selected = None
     if measured:
         fastest = min(_measurement_rank(candidate.measurement) for candidate in measured)
-        # Plans within measurement noise of the fastest are equivalent; prefer
-        # the one with the fewest phases (fewer barriers and body transitions).
         close = [
             candidate
             for candidate in measured
@@ -702,7 +628,7 @@ def search_plans(
         )
     return PlanSearchResult(
         None if selected is None else selected.plan,
-        None if selected is None else selected.measurement.compiled,
+        None if selected is None or selected.measurement is None else selected.measurement.compiled,
         tuple(candidates),
         rejections,
         exhausted,
@@ -710,43 +636,45 @@ def search_plans(
     )
 
 
-def _split_selections(graph: ComputeGraph, target: TargetFacts, policy: Any) -> tuple:
-    """Selections at the target generation's alternative launch options (one
-    GEMM shape class at another K split), so a timed search can pick a
-    choice the cost model rejects."""
-    from dataclasses import replace
-
-    from .bodies.catalog import option_variants
+def _option_list_selections(
+    graph: ComputeGraph, target: TargetSpec, policy: Any
+) -> tuple[BodySelectionPlan, ...]:
+    """Selections built from empirically ranked ``policy.autotuned_variants``."""
     from .planner import enumerate_body_selections
 
     return tuple(
         selection
-        for options in option_variants(target, policy.target_options, graph, target.worker_count)
+        for options in policy.autotuned_variants
         for selection in enumerate_body_selections(
-            graph, target, replace(policy, target_options=options), max_plans=1
+            graph,
+            target,
+            replace(policy, target_options=options, autotuned_variants=()),
+            max_plans=1,
         )
     )
 
 
 def _rank_by_estimate(candidates: list[PlanCandidate]) -> list[PlanCandidate]:
-    """Legal plans in the order the cost model would compile them: the
-    default plan first, unless another is estimated faster by more than the
-    model's margin; then by estimate. Compilation is the expensive step, so
-    the budget goes to the plans the model ranks best."""
-    from .search import MARGIN
+    """Legal plans in the order the target backend's cost model ranks them."""
 
     def seconds(candidate: PlanCandidate) -> float:
         mapping = candidate.plan.mapping if candidate.plan is not None else None
-        if candidate.status != "unmeasured" or mapping is None or mapping.estimate is None:
+        if candidate.status != "unmeasured" or mapping is None:
             return float("inf")
-        return mapping.estimate.total_s
+        estimate = mapping.estimate
+        if not isinstance(estimate, PlanEstimate):
+            return float("inf")
+        return estimate.total_s
 
     legal = [candidate for candidate in candidates if seconds(candidate) != float("inf")]
     if len(legal) < 2:
         return candidates
+    margin = backend_for_target(
+        legal[0].plan.target if legal[0].plan is not None else None
+    ).estimate_margin()
     default = legal[0]
     ranked = sorted(legal[1:], key=seconds)
-    if seconds(ranked[0]) < seconds(default) * (1.0 - MARGIN):
+    if seconds(ranked[0]) < seconds(default) * (1.0 - margin):
         ranked = sorted(legal, key=seconds)
     else:
         ranked = [default, *ranked]
@@ -754,9 +682,7 @@ def _rank_by_estimate(candidates: list[PlanCandidate]) -> list[PlanCandidate]:
     return ranked + [candidate for candidate in candidates if id(candidate) not in chosen]
 
 
-def _selection_description(
-    selection: BodySelectionPlan, worker_count: int
-) -> str:
+def _selection_description(selection: BodySelectionPlan, worker_count: int) -> str:
     bodies = ",".join(
         f"{selected.region_id}:{selected.body.provider}/{selected.body.name}"
         for selected in selection.selections
@@ -768,7 +694,9 @@ def _selection_description(
 _TIE_TOLERANCE = 0.05
 
 
-def _measurement_rank(measurement: PlanMeasurement) -> float:
+def _measurement_rank(measurement: PlanMeasurement | None) -> float:
+    if measurement is None:
+        return float("inf")
     if measurement.median_isolated_launch_us is not None:
         return measurement.median_isolated_launch_us
     if measurement.median_device_event_span_us is not None:
@@ -776,66 +704,3 @@ def _measurement_rank(measurement: PlanMeasurement) -> float:
     if measurement.median_complete_call_us is not None:
         return measurement.median_complete_call_us
     return float("inf")
-
-
-def _pooled_bytes(bodies: Sequence[BodyConfig]) -> int | None:
-    """Bytes of the leaf-memory pools ``bodies`` declare
-    (``ScratchContract.pool``), or None when none declares one. A pool holds
-    one copy of each distinct variant: the largest when every variant says
-    ``pool_mode="max"``, else their sum."""
-    pools: dict[str, dict[tuple[Any, ...], ScratchContract]] = {}
-    for body in bodies:
-        scratch = body.scratch
-        if not scratch.pool:
-            continue
-        variant = (
-            body.provider,
-            body.tiles.cta_shape[:2],
-            body.tiles.cluster_shape[:2],
-            scratch.size_bytes,
-        )
-        pools.setdefault(scratch.pool, {})[variant] = scratch
-    if not pools:
-        return None
-    total = 0
-    for variants in pools.values():
-        sizes = [scratch.size_bytes for scratch in variants.values()]
-        if all(scratch.pool_mode == "max" for scratch in variants.values()):
-            total += max(sizes)
-        else:
-            total += sum(sizes)
-    return total
-
-
-def _projected_shared_memory(plan: KernelPlan) -> int:
-    pooled = _pooled_bytes([phase.body for phase in plan.phases])
-    if pooled is None:
-        return plan.launch.dynamic_shared_memory_bytes
-    phase_sizes = {
-        phase_layout.region_id: phase_layout.size_bytes
-        for phase_layout in plan.storage.worker_scratch[0].phases
-    }
-    union_bytes = max(
-        (
-            phase_sizes.get(phase.region_id, 0)
-            for phase in plan.phases
-            if not phase.body.scratch.pool
-        ),
-        default=0,
-    )
-    return pooled + union_bytes
-
-
-def _selection_projected_shared_memory(selection: BodySelectionPlan) -> int:
-    pooled = _pooled_bytes([selected.body for selected in selection.selections])
-    if pooled is None:
-        return 0
-    union_bytes = max(
-        (
-            selected.resources.shared_memory_bytes
-            for selected in selection.selections
-            if not selected.body.scratch.pool
-        ),
-        default=0,
-    )
-    return pooled + union_bytes

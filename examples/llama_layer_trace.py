@@ -46,13 +46,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from torch import nn
 from torch.autograd import DeviceType
 
 import megabake
+from megabake.canonicalize import canonicalize_graph
 from megabake.graph import dump_compute_graph, import_fx
-from megabake.lowering import canonicalize_semantics, dump_lowering_graph
+from megabake.lowering import dump_lowering_graph, lower_semantics
 from megabake.regions import dump_region_graph, form_regions
 
 # --------------------------------------------------------------------------
@@ -164,7 +165,7 @@ class SelfAttention(nn.Module):
 
         scores = torch.matmul(xq, keys.transpose(2, 3))
         if self.div_scale:
-            scores = scores / math.sqrt(self.head_dim)  # hkproj; MegaBake's matcher misses it
+            scores = scores / math.sqrt(self.head_dim)
         else:
             scores = scores * (1.0 / math.sqrt(self.head_dim))
         scores = scores + mask
@@ -198,10 +199,12 @@ class EncoderBlock(nn.Module):
         super().__init__()
         self.attention = SelfAttention(args, complex_rope, div_scale)
         self.attention_norm = RMSNorm(args.dim, eps=args.norm_eps)
+        self.feed_forward = FeedForward(args)
+        self.ffn_norm = RMSNorm(args.dim, eps=args.norm_eps)
 
     def forward(self, x, rope, mask):
         h = x + self.attention.forward(self.attention_norm(x), rope, mask)
-        return h 
+        return h + self.feed_forward(self.ffn_norm(h))
 
 
 # --------------------------------------------------------------------------
@@ -273,12 +276,11 @@ def trace_megabake(model, inputs, out: Path):
     rerun the stages ``compile_post_grad`` runs, on the same post-grad graph."""
     torch._dynamo.reset()
     backend = megabake.make_backend(
-        mode="decode",
+        mode="prefill",
         compile_kernel=True,
         cache=False,
         dump_dir=out / "fx",
         model_name="llama_layer",
-        scheduler="phase",
     )
     compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
     try:
@@ -290,7 +292,7 @@ def trace_megabake(model, inputs, out: Path):
         if prepared is not None:
             graph = import_fx(prepared.graph, prepared.context)
             dump_compute_graph(graph, out / "compute_graph.txt")
-            lowered = canonicalize_semantics(graph)
+            lowered = canonicalize_graph(lower_semantics(graph))
             dump_lowering_graph(lowered, out / "lowering_graph.txt")
             dump_region_graph(form_regions(lowered), out / "region_graph.txt")
 
@@ -298,9 +300,11 @@ def trace_megabake(model, inputs, out: Path):
     plan = kernel.plan
     lines = [
         f"generated module: {kernel.generated.source_path}",
-        f"grid: {plan.launch.grid_size} CTAs x {kernel.generated.launch.launch_threads} threads, "
-        f"{kernel.generated.launch.shared_memory_bytes} B shared, "
-        f"{kernel.resources.registers_per_thread} regs/thread",
+        (
+            f"grid: {plan.launch.worker_count} CTAs x {kernel.generated.launch.launch_threads} threads, "
+            f"{kernel.generated.launch.shared_memory_bytes} B shared, "
+            f"{kernel.resources.private_state_per_thread} regs/thread"
+        ),
         f"workspace: {plan.storage.workspace_bytes} B",
         f"phases: {len(plan.phases)}, grid barriers: {sum(p.barrier is not None for p in plan.phases)}",
         "",
@@ -309,7 +313,7 @@ def trace_megabake(model, inputs, out: Path):
     for phase in plan.phases:
         lines.append(
             f"{phase.index:>3}  {phase.body.provider + '/' + phase.body.name:<44} "
-            f"{len(phase.work_items):>5} {'yes' if phase.barrier else '':>7} "
+            f"{phase.work_item_count:>5} {'yes' if phase.barrier else '':>7} "
             f"{'yes' if phase.recompute else '':>9}  {phase.region_id}"
         )
     lines += ["", "region -> source ops:"]

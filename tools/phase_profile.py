@@ -35,8 +35,6 @@ import sys
 from pathlib import Path
 from statistics import median
 
-os.environ["MEGABAKE_PHASE_TIMER"] = "cta" if "--cta" in sys.argv else "1"
-
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -52,12 +50,12 @@ from benchmarks.backend_compare import (
     decode_setup,
 )
 from megabake import compiler, make_backend
-from megabake.bodies.catalog import is_table_gemm, table_gemm, tuner_for_device
-from megabake.bodies.cuda.sm90.gemm import split_k
-from megabake.runtime import (
+from megabake.backends.cuda.backend import is_table_gemm, table_gemm_adapter
+from megabake.backends.cuda.bodies.sm90.gemm import split_k
+from megabake.backends.cuda.runtime.state import (
     CTA_TIMER_STRIDE,
     GRID_TIMER_SLOTS,
-    PHASE_TIMER_SLOTS,
+    phase_timer_slots,
 )
 from tests.fixtures import SMOLLM_MODEL_NAME, SMOLLM_REVISION
 
@@ -87,17 +85,11 @@ class CompiledMegaBake:
 
     def __init__(self, target: torch.nn.Module, kwargs: dict, *, hoist_params: bool = True):
         torch._dynamo.reset()
-        self.backend = make_backend(cache=False, compile_kernel=True, cudagraphs=False)
+        self.backend = make_backend(
+            cache=False, compile_kernel=True, capture_graph=False, hoist_params=hoist_params
+        )
         self.module = torch.compile(target, backend=self.backend, fullgraph=True, dynamic=False)
-        previous = os.environ.get("MEGABAKE_HOIST_PARAMS")
-        os.environ["MEGABAKE_HOIST_PARAMS"] = "1" if hoist_params else "0"
-        try:
-            self.module(**kwargs)  # compiles
-        finally:
-            if previous is None:
-                os.environ.pop("MEGABAKE_HOIST_PARAMS", None)
-            else:
-                os.environ["MEGABAKE_HOIST_PARAMS"] = previous
+        self.module(**kwargs)  # compiles
         forward = self.backend.megabake_last_callable
         if forward is None or self.backend.megabake_last_compiled is None:
             raise SystemExit("MegaBake compiled no megakernel")
@@ -126,7 +118,7 @@ class _Runner:
 
 def _category(phase) -> str:
     name = re.sub(r"_\d+x\d+$", "", phase.body.name)
-    if phase.body.tiles.mma_family is not None:
+    if phase.body.tiles.accelerator_op_family is not None:
         return f"{name} (tensor-core GEMM)"
     kind = phase.region_id.rsplit(":", 1)[-1]
     if kind.startswith(("mm", "bmm", "addmm")) or kind in name:
@@ -136,7 +128,7 @@ def _category(phase) -> str:
 
 def _stamps(callable_, compiled) -> list[int]:
     state = callable_.megabake_runtime_state
-    workers = compiled.plan.launch.grid_size
+    workers = compiled.plan.launch.worker_count
     count = len(compiled.plan.phases)
     raw = state.ready[workers + 2 : workers + 3 + count].cpu().to(torch.int64)
     return [value & 0xFFFFFFFF for value in raw.tolist()]
@@ -145,7 +137,7 @@ def _stamps(callable_, compiled) -> list[int]:
 def _cta_stamps(callable_, compiled) -> list[list[int]]:
     """Per CTA: its start stamp, then (work done, left barrier) per phase."""
     state = callable_.megabake_runtime_state
-    workers = compiled.plan.launch.grid_size
+    workers = compiled.plan.launch.worker_count
     base = workers + 2 + GRID_TIMER_SLOTS
     width = 1 + 2 * len(compiled.plan.phases)
     raw = state.ready[base : base + workers * CTA_TIMER_STRIDE].view(workers, CTA_TIMER_STRIDE)
@@ -164,11 +156,13 @@ def cta_profile(callable_, compiled, run, calls: int) -> dict:
     busy time; straggler wait is how long the average CTA waits for it; the
     release latency runs from the last CTA's arrival to the first CTA's exit.
     """
+    from megabake.backends.cuda.runtime.metadata import cuda_metadata
+
     phases = compiled.plan.phases
     programs = {
         selection.region_id: selection.program for selection in compiled.plan.selection.selections
     }
-    barriers = [row[1] != 0 for row in compiled.generated.launch.phase_table]
+    barriers = [row[1] != 0 for row in cuda_metadata(compiled.generated.launch).phase_table]
     samples = []
     for _ in range(calls):
         run()
@@ -228,13 +222,13 @@ def cta_profile(callable_, compiled, run, calls: int) -> dict:
             # the fastest and the median CTA's time for the phase.
             "fastest_cta_us": median(fastest) / 1e3,
             "median_cta_us": median(typical) / 1e3,
-            "phase": f"{_category(phase)} tiles={len(phase.work_items)}",
+            "phase": f"{_category(phase)} tiles={phase.work_item_count}",
             "recompute": phase.recompute,
             "barrier": barriers[index],
         }
         program = programs.get(phase.region_id)
         if is_table_gemm(phase.body.provider) and program is not None:
-            gemm_impl = table_gemm(phase.body.provider)
+            gemm_impl = table_gemm_adapter(phase.body.provider)
             reduction = next(
                 domain.size
                 for domain in program.iteration_domains
@@ -242,10 +236,10 @@ def cta_profile(callable_, compiled, run, calls: int) -> dict:
             )
             row.update(
                 gemm_shape=[*program.store.shape, reduction],
-                feature_tile=phase.body.tiles.cta_shape[1],
+                feature_tile=phase.body.tiles.worker_shape[1],
                 split_k=split_k(phase.body)
                 if gemm_impl is None
-                else gemm_impl.gemm.split_k(phase.body),
+                else gemm_impl.split_k(phase.body),
             )
         phase_rows.append(row)
     totals = {
@@ -283,7 +277,7 @@ def cta_profile(callable_, compiled, run, calls: int) -> dict:
                 "busy_ctas": row["busy_ctas"],
                 "busy_per_cta_us": [round(value / 1e3, 3) for value in row["busy_per_cta"]],
                 "phase_indices": [phase.index for phase in group],
-                "phases": [f"{_category(phase)} tiles={len(phase.work_items)}" for phase in group],
+                "phases": [f"{_category(phase)} tiles={phase.work_item_count}" for phase in group],
             }
             for row, group in intervals
         ],
@@ -293,7 +287,7 @@ def cta_profile(callable_, compiled, run, calls: int) -> dict:
                 "critical_us": row["critical"] / 1e3,
                 "straggler_wait_us": row["straggler_wait"] / 1e3,
                 "busy_ctas": row["busy_ctas"],
-                "phases": [f"{_category(phase)} tiles={len(phase.work_items)}" for phase in group],
+                "phases": [f"{_category(phase)} tiles={phase.work_item_count}" for phase in group],
             }
             for row, group in sorted(intervals, key=lambda item: -item[0]["straggler_wait"])[:12]
         ],
@@ -301,8 +295,10 @@ def cta_profile(callable_, compiled, run, calls: int) -> dict:
 
 
 def profile(callable_, compiled, run, calls: int) -> dict:
+    from megabake.backends.cuda.runtime.metadata import cuda_metadata
+
     phases = compiled.plan.phases
-    barriers = [row[1] != 0 for row in compiled.generated.launch.phase_table]
+    barriers = [row[1] != 0 for row in cuda_metadata(compiled.generated.launch).phase_table]
     samples = []
     for _ in range(calls):
         run()
@@ -318,16 +314,16 @@ def profile(callable_, compiled, run, calls: int) -> dict:
     by_category: dict[str, float] = collections.defaultdict(float)
     counts: dict[str, int] = collections.Counter()
     for duration, group in intervals:
-        weights = [max(1, len(phase.work_items)) for phase in group]
+        weights = [max(1, phase.work_item_count) for phase in group]
         for phase, weight in zip(group, weights, strict=True):
             by_category[_category(phase)] += duration * weight / sum(weights)
             counts[_category(phase)] += 1
     total = sum(duration for duration, _ in intervals)
     gemm_tiles = collections.Counter(
-        len(phase.work_items) for phase in phases if phase.body.tiles.mma_family is not None
+        phase.work_item_count for phase in phases if phase.body.tiles.accelerator_op_family is not None
     )
     return {
-        "workers": compiled.plan.launch.grid_size,
+        "workers": compiled.plan.launch.worker_count,
         "phases": len(phases),
         "barrier_intervals": len(intervals),
         "timed_total_us": total / 1e3,
@@ -343,7 +339,7 @@ def profile(callable_, compiled, run, calls: int) -> dict:
         "slowest_intervals": [
             {
                 "us": duration / 1e3,
-                "phases": [f"{_category(phase)} tiles={len(phase.work_items)}" for phase in group],
+                "phases": [f"{_category(phase)} tiles={phase.work_item_count}" for phase in group],
             }
             for duration, group in sorted(intervals, key=lambda item: -item[0])[:12]
         ],
@@ -412,7 +408,7 @@ def sol_accounting(compiled, cta: dict, machine, kv_valid_length: int) -> dict:
         entry["intervals"] += 1
         for key in ("span_us", "t_sol_us", "coverage_loss_us", "body_loss_us", "sync_loss_us", "bytes"):
             entry[key] += row[key]
-    total = lambda key: sum(row[key] for row in rows)  # noqa: E731
+    total = lambda key: sum(row[key] for row in rows)
     span = total("span_us")
     return {
         "kv_valid_length": kv_valid_length,
@@ -435,7 +431,8 @@ def sol_accounting(compiled, cta: dict, machine, kv_valid_length: int) -> dict:
 
 def _kernel_device_us(run, calls: int) -> float:
     """Median device duration of the MegaBake kernel, from the CUDA profiler."""
-    from torch.profiler import ProfilerActivity, profile as torch_profile
+    from torch.profiler import ProfilerActivity
+    from torch.profiler import profile as torch_profile
 
     with torch_profile(activities=[ProfilerActivity.CUDA]) as prof:
         for _ in range(calls):
@@ -449,6 +446,31 @@ def _kernel_device_us(run, calls: int) -> float:
         return float("nan")
     longest = [value for value in durations if value >= 0.5 * durations[-1]]
     return longest[len(longest) // 2]
+
+
+def _tune_model_cli(args: argparse.Namespace) -> None:
+    """CLI entry point for ``tools/phase_profile.py --tune-model``."""
+    cap = args.capacity or decode_capacity(args.context, 9)
+    setup = decode_setup(
+        args.model, args.revision, args.attention, args.context, cap, args.batch, calls=1
+    )
+    kwargs, reset = setup.call_kwargs(0), setup.reset_counters
+    reset()
+    backend = make_backend(mode="decode", compile_kernel=True, cache=False, autotune=True)
+    mod = torch.compile(setup.model, backend=backend, fullgraph=True, dynamic=False)
+    with torch.no_grad():
+        mod(**kwargs)
+    compiled = backend.megabake_last_compiled
+    opts = compiled.plan.selection.target_options if compiled is not None else None
+    result = {
+        "model": args.model,
+        "batch": args.batch,
+        "context": args.context,
+        "selected_options": repr(opts),
+    }
+    print(json.dumps(result, indent=2))
+    if getattr(args, "out", None) is not None:
+        args.out.write_text(json.dumps(result, indent=2) + "\n")
 
 
 def main() -> None:
@@ -499,11 +521,12 @@ def main() -> None:
         help="profile a plan even if it fails the accuracy check (diagnostic only)",
     )
     args = parser.parse_args()
+    os.environ["MEGABAKE_PHASE_TIMER"] = "cta" if args.cta else "1"
     if args.capacity is None:
         # The cache backend_compare.py times at this context (its defaults).
         args.capacity = decode_capacity(args.context, calls_needed())
     if args.tune_model:
-        tuner_for_device().tune_model(args, Path(__file__).resolve())
+        _tune_model_cli(args)
         return
     if args.prompt_tokens < 1:
         parser.error("--prompt-tokens must be positive")
@@ -541,7 +564,7 @@ def main() -> None:
         run()
         if compiled.generated.launch.launch_policy != "megabake_cooperative_table":
             raise SystemExit("phase timing needs a table launch")
-        if len(compiled.plan.phases) >= min(PHASE_TIMER_SLOTS, GRID_TIMER_SLOTS):
+        if len(compiled.plan.phases) >= min(phase_timer_slots(), GRID_TIMER_SLOTS):
             raise SystemExit("plan has more phases than timer slots")
         for _ in range(3):
             run()
@@ -563,14 +586,14 @@ def main() -> None:
         resources = getattr(compiled, "resources", None)
         if resources is not None:
             report["resources"] = {
-                "registers": resources.registers_per_thread,
+                "registers": resources.private_state_per_thread,
                 "local_bytes": resources.local_memory_bytes_per_thread,
-                "code_bytes": resources.compiled_code_bytes,
+                "code_bytes": resources.generated_code_bytes,
             }
         if args.cta:
             report["cta"] = cta_profile(callable_, compiled, run, args.calls)
             if args.sol:
-                from megabake.machine import machine_model
+                from megabake.backends.cuda.hardware.machine import machine_model
 
                 # Every profiled call attends over the context and its new key.
                 valid = args.context + 1 if args.mode == "decode" else None

@@ -99,9 +99,6 @@ def test_split_argmax_keeps_each_row_apart(monkeypatch):
     """Batched decode logits (4 rows of 128,256), each row reduced by many
     CTAs: every row's partials and arrival counter stay its own, so each row
     gets its own index (row 3, the largest, must not leak into the others)."""
-    from megabake import compiler
-
-    monkeypatch.setattr(compiler, "_TABLE_LAUNCH_OPS", 0)
     torch.manual_seed(4)
     logits = torch.randn(4, 1, 128256, device="cuda", dtype=torch.bfloat16)
     for row, (index, peak) in enumerate(((198, 15.0), (662, 16.0), (90001, 17.0), (5, 18.0))):
@@ -109,7 +106,7 @@ def test_split_argmax_keeps_each_row_apart(monkeypatch):
     source = torch.randn(1, 2048, device="cuda", dtype=torch.bfloat16)
     model = _ArgmaxBesideGemv()
     torch._dynamo.reset()
-    backend = megabake.make_backend(compile_kernel=True, cache=False, mode="decode", scheduler="phase")
+    backend = megabake.make_backend(compile_kernel=True, cache=False, mode="decode")
     compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
     with torch.no_grad():
         for _ in range(3):
@@ -117,4 +114,52 @@ def test_split_argmax_keeps_each_row_apart(monkeypatch):
             assert indices.flatten().tolist() == [198, 662, 90001, 5]
     generated = backend.megabake_last_compiled.generated
     assert generated.launch.launch_policy == "megabake_cooperative_table"
-    assert "arrived ==" in generated.source  # the split body ran
+    assert "split_arrive_is_last(" in generated.source  # the split body ran
+
+
+class _LinearArgmax(torch.nn.Module):
+    """Single-row vocabulary projection followed directly by argmax(dim=-1),
+    exercising fused warp-row Contraction -> Argmax epilogue lowering."""
+
+    def __init__(self, hidden: int = 2048, vocab: int = 16384):
+        super().__init__()
+        self.weight = torch.nn.Parameter(
+            torch.randn(vocab, hidden, device="cuda", dtype=torch.bfloat16) / (hidden**0.5)
+        )
+
+    def forward(self, x):
+        return (x @ self.weight.t()).argmax(dim=-1)
+
+
+def test_argmax_folds_into_warp_row_contraction():
+    """Single-row decode lm_head -> argmax folds into the warp-row contraction
+    body, writing only the final Int64 index with exact BF16 tie-breaking."""
+    torch.manual_seed(5)
+    model = _LinearArgmax(hidden=2048, vocab=16384).eval()
+    # Force an exact tie at two rows across different CTAs so lowest-index
+    # ordering is exercised end-to-end.
+    with torch.no_grad():
+        model.weight[7123].copy_(model.weight[19])
+        model.weight[19].mul_(20.0)
+        model.weight[7123].mul_(20.0)
+    x = torch.randn(1, 2048, device="cuda", dtype=torch.bfloat16)
+    torch._dynamo.reset()
+    backend = megabake.make_backend(
+        compile_kernel=True, cache=False, mode="decode"
+    )
+    compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
+    with torch.no_grad():
+        expected = model(x)
+        for _ in range(3):
+            actual = compiled(x)
+            assert actual.dtype == torch.int64 and actual.shape == expected.shape
+            assert torch.equal(actual, expected), (actual, expected)
+    from megabake.backends.cuda.runtime.metadata import cuda_metadata
+
+    generated = backend.megabake_last_compiled.generated
+    assert generated.launch.launch_policy == "megabake_cooperative_table"
+    # The standalone argmax phase is folded into the contraction epilogue.
+    assert "phase_floats" in generated.source
+    assert "split_arrive_is_last(" in generated.source
+    assert sum(1 for row in cuda_metadata(generated.launch).phase_table if row[1] != 0) == 0
+

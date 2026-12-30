@@ -1,5 +1,0 @@
-repository: https://github.com/NVIDIA/cutlass
-revision: 0b55a2f691d69981583568fd9eb69687b1f0de8a
-path: examples/python/CuTeDSL/cute/hopper/kernel/dense_gemm/dense_gemm_persistent.py
-sha256: dense_gemm_persistent.py 65088a1fd7655ed46ad54fecd08e1461a334fb38f1b2d1da7cf252e465afc130
-license: BSD-3-Clause

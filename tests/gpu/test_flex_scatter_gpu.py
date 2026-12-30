@@ -17,7 +17,7 @@ def _compile(model, mode, *inputs):
     from megabake import make_backend
 
     torch._dynamo.reset()
-    backend = make_backend(mode=mode, compile_kernel=True, cache=False, scheduler="phase")
+    backend = make_backend(mode=mode, compile_kernel=True, cache=False)
     with torch.no_grad():
         actual = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)(*inputs)
     return backend, actual
@@ -71,10 +71,6 @@ def test_flex_prefill_mods_match_eager_flex():
 def test_flex_decode_bounds_keys_and_tests_the_rest(monkeypatch):
     from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 
-    from megabake import compiler
-
-    monkeypatch.setattr(compiler, "_TABLE_LAUNCH_OPS", 0)
-
     class Decode(torch.nn.Module):
         def forward(self, q, k, v, position, padding):
             def score_mod(score, b, h, q_idx, kv_idx):
@@ -116,10 +112,13 @@ def test_prefill_at_16384_keys_runs_in_constant_scratch():
     assert _rel(actual, exact) < 0.01
     (selected,) = [s for s in backend.megabake_last_compiled.plan.selection.selections if s.program.family == "attention"]
     # Constant in the keys: the row body's score tiles, or the tensor-core
-    # body's staged Q rows and one 64-key K and V tile (24 KiB at head_dim 64).
-    from megabake.bodies.cuda.attention_common import prefill_mma_scratch_bytes
+    # body's staged Q rows and double-buffered 64-key K and V tiles (48 KiB at head_dim 64).
+    from megabake.backends.cuda.bodies.attention.prefill import prefill_mma_target_scratch_bytes
 
-    assert selected.body.scratch.size_bytes <= max(4 * (128 + 64) * 4, prefill_mma_scratch_bytes(64))
+    assert selected.body.scratch.size_bytes <= max(
+        4 * (128 + 64) * 4,
+        prefill_mma_target_scratch_bytes(64, 228 * 1024),
+    )
 
 
 @pytest.mark.parametrize("kind", ["index_put_", "index_copy_", "slice_scatter"])

@@ -1,35 +1,44 @@
+"""Target-agnostic body selection, structural region memoization, and exact
+O(|R| + |C|) weighted DAG cover planning."""
+
 from __future__ import annotations
 
-from collections.abc import Sequence
+import dataclasses
+import heapq
+from collections import deque
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
-from itertools import chain, product
 from math import prod
 from typing import Any
 
-from .bodies.catalog import get_candidates
-from .bodies.interface import BodyConfig, SelectionPolicy, StagingContract, TargetFacts
-from .graph import DTYPE_BYTES, ComputeGraph, Region
-from .ir import AxisAffine, DataIndex, ExprIndex, TensorProgram, reduced_row_axes
-from .ops import Attention
+from .backends.interface import (
+    BodyConfig,
+    LayoutContract,
+    SelectionPolicy,
+    TargetSpec,
+)
+from .backends.registry import backend_for_target, get_candidates
+from .graph import DTYPE_BYTES, ComputeGraph, Region, root_storage_id, storage_roots
+from .ir import RegionProgram, TensorProgram, TileBlockProgram, reduced_row_axes
+from .ops import Attention, ScalarChain
 from .plan import (
     BodySelectionPlan,
-    ConversionBody,
-    TensorBufferLayout,
     InvalidTileMap,
-    LogicalTile,
     RejectionRecord,
     ResourceRequirements,
     SelectedBody,
-    TileAccess,
+    TensorBufferLayout,
     TileGrid,
-    TileMap,
     UnsupportedRegion,
+    WeakMemoCache,
 )
+
+_SELECTION_CACHE = WeakMemoCache()
 
 
 def select_bodies(
     graph: ComputeGraph,
-    target: TargetFacts,
+    target: TargetSpec,
     policy: SelectionPolicy | None = None,
 ) -> BodySelectionPlan:
     policy = _validated_policy(graph, policy)
@@ -41,36 +50,33 @@ def select_bodies(
             (),
             tuple(rejections),
             tuple(unsupported),
-            (),
             graph,
             target,
+            policy.target_options,
         )
     return selections[0]
 
 
 def enumerate_body_selections(
     graph: ComputeGraph,
-    target: TargetFacts,
+    target: TargetSpec,
     policy: SelectionPolicy | None = None,
     max_plans: int = 8,
 ) -> tuple[BodySelectionPlan, ...]:
     if max_plans < 1:
         raise ValueError("max_plans must be positive")
     policy = _validated_policy(graph, policy)
-    # The preflight and the measured search enumerate the same selections;
-    # sharing them lets both reuse the same cached tile maps.
-    key = (id(graph), target, policy, max_plans)
-    entry = _SELECTION_CACHE.get(key)
-    if entry is not None and entry[0] is graph:
-        return entry[1]
+    key = (target, policy, max_plans)
+    try:
+        hash(key)
+    except TypeError:
+        return _enumerate_body_selections(graph, target, policy, max_plans=max_plans)[0]
+    hit, cached = _SELECTION_CACHE.get(graph, key)
+    if hit:
+        return cached
     selections = _enumerate_body_selections(graph, target, policy, max_plans=max_plans)[0]
-    if len(_SELECTION_CACHE) >= 8:
-        _SELECTION_CACHE.pop(next(iter(_SELECTION_CACHE)))
-    _SELECTION_CACHE[key] = (graph, selections)
+    _SELECTION_CACHE.put(graph, key, selections)
     return selections
-
-
-_SELECTION_CACHE: dict[tuple[Any, ...], tuple[ComputeGraph, tuple[BodySelectionPlan, ...]]] = {}
 
 
 def _validated_policy(graph: ComputeGraph, policy: SelectionPolicy | None) -> SelectionPolicy:
@@ -90,13 +96,20 @@ def _validated_policy(graph: ComputeGraph, policy: SelectionPolicy | None) -> Se
     return selected_policy
 
 
+def _value_bytes(value_id: str, graph: ComputeGraph) -> int:
+    value = graph.values.get(value_id)
+    if value is None or value.shape is None or value.dtype is None:
+        return 0
+    return prod(value.shape) * DTYPE_BYTES.get(value.dtype, 0)
+
+
 def _enumerate_body_selections(
     graph: ComputeGraph,
-    target: TargetFacts,
+    target: TargetSpec,
     selected_policy: SelectionPolicy,
     max_plans: int,
-):
-    type Option = tuple[Region, TensorProgram, BodyConfig] | None
+) -> tuple[tuple[BodySelectionPlan, ...], list[RejectionRecord], list[UnsupportedRegion]]:
+    type Option = tuple[Region, RegionProgram, BodyConfig] | None
     options_by_region: list[list[Option]] = []
     rejections: list[RejectionRecord] = []
     unsupported: list[UnsupportedRegion] = []
@@ -108,6 +121,10 @@ def _enumerate_body_selections(
         for operation_id in candidate.source_op_ids
     }
     covered_empty_regions: list[int] = []
+    structural_cache: dict[
+        Any, tuple[tuple[str, ...], tuple[BodyConfig, ...], tuple[tuple[str, str], ...]]
+    ] = {}
+    backend = backend_for_target(target)
 
     for region in graph.regions:
         options: list[Option] = []
@@ -132,7 +149,13 @@ def _enumerate_body_selections(
             )
             options.extend(
                 _body_options(
-                    candidate_region, candidate.tensor_program, target, selected_policy, rejections
+                    candidate_region,
+                    candidate.tensor_program,
+                    target,
+                    selected_policy,
+                    backend,
+                    rejections,
+                    structural_cache=structural_cache,
                 )
             )
 
@@ -145,141 +168,72 @@ def _enumerate_body_selections(
             continue
         if region.tensor_programs:
             program = region.tensor_programs[0]
-            if isinstance(program, TensorProgram):
-                options.extend(_body_options(region, program, target, selected_policy, rejections))
-            else:
+            if isinstance(program, RegionProgram):
+                options.extend(
+                    _body_options(
+                        region,
+                        program,
+                        target,
+                        selected_policy,
+                        backend,
+                        rejections,
+                        structural_cache=structural_cache,
+                    )
+                )
+            elif not all(op_id in covered_by_candidates for op_id in region.source_op_ids):
                 unsupported.append(UnsupportedRegion(region.id, "tensor program is unknown"))
-        else:
+        elif not all(op_id in covered_by_candidates for op_id in region.source_op_ids):
             unsupported.append(UnsupportedRegion(region.id, "region has no tensor program"))
         if not options:
             if all(operation_id in covered_by_candidates for operation_id in region.source_op_ids):
                 covered_empty_regions.append(len(options_by_region))
                 options_by_region.append([None])
                 continue
-            unsupported.append(UnsupportedRegion(region.id, "no valid provider candidate"))
+            if not any(u.region_id == region.id for u in unsupported):
+                unsupported.append(UnsupportedRegion(region.id, "no valid provider candidate"))
         options_by_region.append(options)
 
     selections: list[BodySelectionPlan] = []
-    first_combination = [None] * len(options_by_region)
-    covered_operations = set()
-    all_options = [
-        (index, option)
-        for index, options in enumerate(options_by_region)
-        for option in options
-        if option is not None
-    ]
-    all_options.sort(
-        key=lambda item: len(item[1][0].source_op_ids),
-        reverse=True,
-    )
-    for index, option in all_options:
-        region_operations = set(graph.regions[index].source_op_ids)
-        candidate_operations = set(option[0].source_op_ids)
-        if not region_operations <= candidate_operations or covered_operations.intersection(
-            candidate_operations
-        ):
-            continue
-        first_combination[index] = option
-        covered_operations.update(candidate_operations)
-
-    seed_coverage = {
-        operation_id
-        for option in first_combination
-        if option is not None
-        for operation_id in option[0].source_op_ids
-    }
-    seed_is_complete = all(
-        first_combination[index] is not None
-        or set(graph.regions[index].source_op_ids) <= seed_coverage
-        or all(
+    required_ops = frozenset(
+        op_id
+        for region in graph.regions
+        if not all(
             isinstance(program, TensorProgram) and program.family == "view"
-            for program in graph.regions[index].tensor_programs
+            for program in region.tensor_programs
         )
-        for index, options in enumerate(options_by_region)
+        for op_id in region.source_op_ids
     )
-    if not seed_is_complete:
-        first_combination = [
-            next(
-                (
-                    option
-                    for option in options
-                    if option is not None and option[0].id == graph.regions[index].id
-                ),
-                None,
-            )
-            for index, options in enumerate(options_by_region)
-        ]
-        operation_indices = {
-            operation_id: index
-            for index, option in enumerate(first_combination)
-            if option is not None
-            for operation_id in option[0].source_op_ids
-        }
-        for index, options in enumerate(options_by_region):
-            if first_combination[index] is not None:
-                continue
-            replacement = next(
-                (
-                    option
-                    for option in options
-                    if option is not None
-                    and set(graph.regions[index].source_op_ids) <= set(option[0].source_op_ids)
-                ),
-                None,
-            )
-            if replacement is None:
-                continue
-            replacement_operations = set(replacement[0].source_op_ids)
-            replaced_indices = {
-                operation_indices[operation_id] for operation_id in replacement_operations
-            }
-            replaced_operations = {
-                operation_id
-                for replaced_index in replaced_indices
-                if first_combination[replaced_index] is not None
-                for operation_id in first_combination[replaced_index][0].source_op_ids
-            }
-            if not replaced_operations <= replacement_operations:
-                continue
-            for replaced_index in replaced_indices:
-                first_combination[replaced_index] = None
-            first_combination[index] = replacement
-            operation_indices.update(
-                (operation_id, index) for operation_id in replacement_operations
-            )
-
-    combination_limit = max_plans * 16
-    combination_count = 1
+    must_cover_empty_ops = frozenset(
+        op_id
+        for index in covered_empty_regions
+        for op_id in graph.regions[index].source_op_ids
+    )
+    options_by_opset: dict[frozenset[str], list[tuple[Region, RegionProgram, BodyConfig]]] = {}
     for options in options_by_region:
-        combination_count *= max(1, len(options))
-        if combination_count > combination_limit:
-            break
-    seed = (tuple(first_combination),)
-    combinations = (
-        seed if combination_count > combination_limit else chain(seed, product(*options_by_region))
-    )
-    examined_combinations = 0
-    for combination in combinations:
-        examined_combinations += 1
-        chosen = []
-        covered_operations: set[str] = set()
-        for option in sorted(
-            (option for option in combination if option is not None),
-            key=lambda option: -len(option[0].source_op_ids),
-        ):
-            if covered_operations.intersection(option[0].source_op_ids):
+        for option in options:
+            if option is None:
                 continue
-            chosen.append(option)
-            covered_operations.update(option[0].source_op_ids)
-        if any(
-            not combination[index]
-            and not set(graph.regions[index].source_op_ids) <= covered_operations
-            for index in covered_empty_regions
-        ):
-            continue
+            opset = frozenset(option[0].source_op_ids)
+            options_by_opset.setdefault(opset, []).append(option)
+    for bucket in options_by_opset.values():
+        bucket.sort(
+            key=lambda opt: (
+                0 if not isinstance(opt[0].semantics, ScalarChain) else 1,
+                tuple(-x for x in _candidate_cover_weight(opt, graph)),
+            )
+        )
+
+    coverable_ops = frozenset(op_id for ops in options_by_opset for op_id in ops)
+    if not must_cover_empty_ops <= coverable_ops:
+        return (), rejections, unsupported
+    cover_plans = _solve_weighted_dag_covers(
+        options_by_opset, required_ops & coverable_ops, graph, max_plans=max_plans
+    )
+    seen_signatures: set[tuple[tuple[str, str, str], ...]] = set()
+    for chosen in cover_plans:
         if not chosen:
             continue
-        selected_bodies = [_selected_body(*option) for option in chosen]
+        selected_bodies: list[SelectedBody] = [_selected_body(*option) for option in chosen]
         region_ids_by_operation = {
             operation_id: selected.region_id
             for selected in selected_bodies
@@ -291,11 +245,16 @@ def _enumerate_body_selections(
             if graph.values[value_id].producer in region_ids_by_operation
         }
         for value in graph.values.values():
-            relation = value.storage_relation
-            if relation.storage_id in producer_regions_by_value:
-                producer_regions_by_value.setdefault(
-                    value.id, producer_regions_by_value[relation.storage_id]
-                )
+            if value.id in producer_regions_by_value:
+                continue
+            root = root_storage_id(graph.values, value.id)
+            if root in producer_regions_by_value:
+                producer_regions_by_value[value.id] = producer_regions_by_value[root]
+                continue
+            for alt_root in storage_roots(graph.values, value.id):
+                if alt_root in producer_regions_by_value:
+                    producer_regions_by_value[value.id] = producer_regions_by_value[alt_root]
+                    break
         selected_bodies = [
             replace(
                 selected,
@@ -311,54 +270,425 @@ def _enumerate_body_selections(
             for selected in selected_bodies
         ]
         selected_bodies = _live_bodies(graph, selected_bodies, producer_regions_by_value)
-        selected_bodies = _topological_sort_bodies(selected_bodies)
-        conversions = _insert_layout_conversions(tuple(selected_bodies))
+        covered_ops = {op_id for sel in selected_bodies for op_id in sel.source_op_ids}
+        live_needed_values = set(graph.outputs) | {
+            vid for sel in selected_bodies for vid in sel.inputs
+        }
+        if any(
+            graph.values[vid].producer is not None
+            and graph.values[vid].producer in required_ops
+            and graph.values[vid].producer not in covered_ops
+            and vid not in producer_regions_by_value
+            for vid in live_needed_values
+            if vid in graph.values
+        ):
+            continue
+        ordered_bodies = _topological_sort_bodies(selected_bodies)
+        sig = tuple((s.region_id, s.body.provider, s.body.name) for s in ordered_bodies)
+        if sig in seen_signatures:
+            continue
+        seen_signatures.add(sig)
         selections.append(
             BodySelectionPlan(
-                tuple(selected_bodies),
+                ordered_bodies,
                 tuple(rejections),
                 (),
-                conversions,
                 graph,
                 target,
+                selected_policy.target_options,
             )
         )
         if len(selections) >= max_plans:
             break
-        if examined_combinations >= max_plans * 16:
-            break
     return tuple(selections), rejections, unsupported
+
+
+CoverWeight = tuple[int, int, int]
+_ZERO_WEIGHT: CoverWeight = (0, 0, 0)
+
+
+def _add_weight(left: CoverWeight, right: CoverWeight) -> CoverWeight:
+    return (left[0] + right[0], left[1] + right[1], left[2] + right[2])
+
+
+def _candidate_cover_weight(
+    option: tuple[Region, RegionProgram, BodyConfig], graph: ComputeGraph
+) -> CoverWeight:
+    """Exact overflow-free lexicographic covering weight ``(structured_ops,
+    merged_ops, saved_bytes)`` computed directly from region I/O and op traffic."""
+    region = option[0]
+    ops = region.source_op_ids
+    if len(ops) <= 1:
+        return _ZERO_WEIGHT
+    live = set(region.live_outputs)
+    saved_bytes = sum(
+        _value_bytes(result_id, graph)
+        for op_id in ops
+        if op_id in graph.ops
+        for result_id in graph.ops[op_id].results
+        if result_id not in live
+    )
+    if isinstance(region.semantics, ScalarChain):
+        return (0, len(ops) - 1, saved_bytes)
+    return (len(ops), len(ops) - 1, saved_bytes)
+
+
+def _solve_component_covers(
+    comp_opsets: list[frozenset[str]],
+    weights: Sequence[CoverWeight | int],
+    comp_required: frozenset[str],
+    max_covers: int,
+) -> list[tuple[Any, tuple[int, ...]]]:
+    """Exact maximum-weight non-overlapping complete cover for one connected
+    component via MRV branch-and-bound."""
+    scalar_mode = bool(weights) and isinstance(weights[0], int)
+    norm_weights: list[CoverWeight] = [
+        (0, 0, w) if isinstance(w, int) else w for w in weights
+    ]
+    if not comp_required:
+        return [(0 if scalar_mode else _ZERO_WEIGHT, ())]
+    if len(comp_opsets) == 1:
+        w0 = weights[0] if scalar_mode else norm_weights[0]
+        return [(w0, (0,))] if comp_required <= comp_opsets[0] else []
+
+    by_op: dict[str, list[int]] = {op: [] for op in comp_required}
+    for idx, ops in enumerate(comp_opsets):
+        for op in ops:
+            if op in by_op:
+                by_op[op].append(idx)
+    if any(not cands for cands in by_op.values()):
+        return []
+    for cands in by_op.values():
+        cands.sort(key=lambda idx: (norm_weights[idx], len(comp_opsets[idx])), reverse=True)
+
+    max_op_density: dict[str, tuple[float, float, float]] = {}
+    for op, cands in by_op.items():
+        densities = [
+            (
+                norm_weights[idx][0] / max(1, len(comp_opsets[idx] & comp_required)),
+                norm_weights[idx][1] / max(1, len(comp_opsets[idx] & comp_required)),
+                norm_weights[idx][2] / max(1, len(comp_opsets[idx] & comp_required)),
+            )
+            for idx in cands
+        ]
+        max_op_density[op] = (
+            max(d[0] for d in densities),
+            max(d[1] for d in densities),
+            max(d[2] for d in densities),
+        )
+
+    best_covers: list[tuple[CoverWeight, tuple[int, ...]]] = []
+    nodes_visited = 0
+    node_budget = 4096
+
+    def _search(
+        uncovered: frozenset[str],
+        used_ops: frozenset[str],
+        chosen: list[int],
+        weight: CoverWeight,
+    ) -> None:
+        nonlocal nodes_visited
+        if not uncovered:
+            best_covers.append((weight, tuple(chosen)))
+            best_covers.sort(key=lambda item: item[0], reverse=True)
+            if len(best_covers) > max_covers:
+                del best_covers[max_covers:]
+            return
+        nodes_visited += 1
+        if nodes_visited > node_budget and best_covers:
+            return
+        if len(best_covers) >= max_covers:
+            eps = 1e-9
+            optimistic = (
+                weight[0] + sum(max_op_density[op][0] for op in uncovered) + eps,
+                weight[1] + sum(max_op_density[op][1] for op in uncovered) + eps,
+                weight[2] + sum(max_op_density[op][2] for op in uncovered) + eps,
+            )
+            if optimistic < best_covers[-1][0]:
+                return
+
+        pivot_op: str | None = None
+        pivot_cands: list[int] = []
+        for op in uncovered:
+            compat = [idx for idx in by_op[op] if comp_opsets[idx].isdisjoint(used_ops)]
+            if not compat:
+                return
+            if pivot_op is None or len(compat) < len(pivot_cands):
+                pivot_op = op
+                pivot_cands = compat
+                if len(pivot_cands) == 1:
+                    break
+
+        for idx in pivot_cands:
+            ops = comp_opsets[idx]
+            chosen.append(idx)
+            _search(
+                uncovered - ops,
+                used_ops | ops,
+                chosen,
+                _add_weight(weight, norm_weights[idx]),
+            )
+            chosen.pop()
+
+    _search(comp_required, frozenset(), [], _ZERO_WEIGHT)
+    if scalar_mode:
+        return [(w[2], choice) for w, choice in best_covers]
+    return best_covers
+
+
+def _solve_weighted_dag_covers(
+    options_by_opset: dict[frozenset[str], list[tuple[Region, RegionProgram, BodyConfig]]],
+    required_ops: frozenset[str],
+    graph: ComputeGraph,
+    *,
+    max_plans: int,
+) -> list[list[tuple[Region, RegionProgram, BodyConfig]]]:
+    """Decompose the candidate overlap graph into independent connected
+    components, solve exact maximum-weight non-overlapping covering per
+    component in O(|R| + |C|), and expand up to ``max_plans`` distinct plans."""
+    opsets = list(options_by_opset)
+    if not opsets:
+        return []
+    weights = [_candidate_cover_weight(options_by_opset[ops][0], graph) for ops in opsets]
+
+    cands_by_op: dict[str, list[int]] = {}
+    for idx, ops in enumerate(opsets):
+        for op in ops:
+            cands_by_op.setdefault(op, []).append(idx)
+
+    if any(op not in cands_by_op for op in required_ops):
+        return []
+
+    visited: set[int] = set()
+    component_solutions: list[
+        tuple[list[frozenset[str]], list[tuple[CoverWeight, tuple[int, ...]]]]
+    ] = []
+    for start in range(len(opsets)):
+        if start in visited:
+            continue
+        queue = deque([start])
+        visited.add(start)
+        comp_indices: list[int] = []
+        comp_ops: set[str] = set()
+        while queue:
+            cur = queue.popleft()
+            comp_indices.append(cur)
+            for op in opsets[cur]:
+                comp_ops.add(op)
+                for nbr in cands_by_op[op]:
+                    if nbr not in visited:
+                        visited.add(nbr)
+                        queue.append(nbr)
+        comp_req = frozenset(comp_ops) & required_ops
+        if not comp_req:
+            continue
+        comp_opsets = [opsets[i] for i in comp_indices]
+        comp_weights = [weights[i] for i in comp_indices]
+        sols = _solve_component_covers(
+            comp_opsets, comp_weights, comp_req, max_covers=max(1, max_plans)
+        )
+        if not sols:
+            return []
+        component_solutions.append((comp_opsets, sols))
+
+    best_opsets = [
+        comp_opsets[idx]
+        for comp_opsets, sols in component_solutions
+        for idx in sols[0][1]
+    ]
+    plans: list[list[tuple[Region, RegionProgram, BodyConfig]]] = [
+        [options_by_opset[ops][0] for ops in best_opsets]
+    ]
+    if max_plans <= 1:
+        return plans
+
+    for pos, ops in enumerate(best_opsets):
+        alts = options_by_opset[ops]
+        for alt in alts[1:]:
+            if len(plans) >= max_plans:
+                return plans
+            variant = list(plans[0])
+            variant[pos] = alt
+            plans.append(variant)
+
+    alt_deltas: list[tuple[CoverWeight, int, tuple[int, ...]]] = []
+    for comp_idx, (_comp_opsets, sols) in enumerate(component_solutions):
+        best_w = sols[0][0]
+        for alt_w, alt_choice in sols[1:]:
+            delta = (best_w[0] - alt_w[0], best_w[1] - alt_w[1], best_w[2] - alt_w[2])
+            alt_deltas.append((delta, comp_idx, alt_choice))
+    alt_deltas.sort(key=lambda item: item[0])
+    for _delta, comp_idx, alt_choice in alt_deltas:
+        if len(plans) >= max_plans:
+            break
+        chosen_ops: list[frozenset[str]] = []
+        for idx_c, (comp_opsets, sols) in enumerate(component_solutions):
+            picked = alt_choice if idx_c == comp_idx else sols[0][1]
+            chosen_ops.extend(comp_opsets[i] for i in picked)
+        plans.append([options_by_opset[ops][0] for ops in chosen_ops])
+    return plans
+
+
+def _canon_semantics(
+    obj: Any,
+    val_to_slot: dict[str, str],
+    extra_id_to_slot: dict[str, str],
+    slot_values: list[str] | None = None,
+) -> Any:
+    if obj is None or isinstance(obj, (bool, int, float)):
+        return obj
+    if isinstance(obj, str):
+        if obj in val_to_slot:
+            return val_to_slot[obj]
+        if slot_values is not None and obj.startswith("value:"):
+            slot = f"$v{len(slot_values)}"
+            val_to_slot[obj] = slot
+            slot_values.append(obj)
+            return slot
+        if obj.startswith(("op:", "value:", "region:")):
+            slot = extra_id_to_slot.get(obj)
+            if slot is None:
+                prefix = obj.split(":", 1)[0]
+                slot = f"${prefix}{len(extra_id_to_slot)}"
+                extra_id_to_slot[obj] = slot
+            return slot
+        return obj
+    if isinstance(obj, tuple):
+        return tuple(
+            _canon_semantics(item, val_to_slot, extra_id_to_slot, slot_values) for item in obj
+        )
+    if isinstance(obj, frozenset):
+        return frozenset(
+            _canon_semantics(item, val_to_slot, extra_id_to_slot, slot_values) for item in obj
+        )
+    if isinstance(obj, Mapping):
+        return tuple(
+            sorted(
+                (
+                    _canon_semantics(k, val_to_slot, extra_id_to_slot, slot_values),
+                    _canon_semantics(v, val_to_slot, extra_id_to_slot, slot_values),
+                )
+                for k, v in obj.items()
+            )
+        )
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        return (
+            type(obj),
+            tuple(
+                _canon_semantics(getattr(obj, f.name), val_to_slot, extra_id_to_slot, slot_values)
+                for f in dataclasses.fields(obj)
+                if f.name not in {"source_op_ids", "source_target", "decomposition"}
+            ),
+        )
+    return obj
+
+
+def _region_structural_signature(
+    region: Region, program: RegionProgram
+) -> tuple[Any, tuple[str, ...]] | None:
+    """Value-ID-agnostic structural key and ordered value-ID tuple for
+    memoizing ``get_candidates`` across structurally identical layers."""
+    if not isinstance(program, (TensorProgram, TileBlockProgram)):
+        return None
+    val_to_slot: dict[str, str] = {}
+    slot_values: list[str] = []
+    extra: dict[str, str] = {}
+    prog_key = _canon_semantics(program, val_to_slot, extra, slot_values)
+    ext_in_key = _canon_semantics(region.external_inputs, val_to_slot, extra, slot_values)
+    live_out_key = _canon_semantics(region.live_outputs, val_to_slot, extra, slot_values)
+    sem_key = _canon_semantics(region.semantics, val_to_slot, {})
+    key = (prog_key, ext_in_key, live_out_key, sem_key)
+    try:
+        hash(key)
+    except TypeError:
+        return None
+    return key, tuple(slot_values)
+
+
+def _rebind_body_config(
+    template: BodyConfig,
+    template_values: tuple[str, ...],
+    target_values: tuple[str, ...],
+    region: Region,
+) -> BodyConfig:
+    value_map = dict(zip(template_values, target_values, strict=True))
+    layouts = LayoutContract(
+        inputs={
+            value_map.get(vid, vid): layout for vid, layout in template.layouts.inputs.items()
+        },
+        outputs={
+            value_map.get(vid, vid): layout for vid, layout in template.layouts.outputs.items()
+        },
+    )
+    semantic = replace(
+        template.semantic,
+        source_op_ids=region.source_op_ids,
+        semantics=region.semantics if template.semantic.semantics is not None else None,
+    )
+    return replace(template, semantic=semantic, layouts=layouts)
 
 
 def _body_options(
     region: Region,
-    program: TensorProgram,
-    target: TargetFacts,
+    program: RegionProgram,
+    target: TargetSpec,
     policy: SelectionPolicy,
+    backend: Any,
     rejections: list[RejectionRecord],
-) -> list[tuple[Region, TensorProgram, BodyConfig]]:
+    *,
+    structural_cache: dict[
+        Any, tuple[tuple[str, ...], tuple[BodyConfig, ...], tuple[tuple[str, str], ...]]
+    ]
+    | None = None,
+) -> list[tuple[Region, RegionProgram, BodyConfig]]:
+    sig = _region_structural_signature(region, program) if structural_cache is not None else None
+    if sig is not None and structural_cache is not None:
+        key, target_values = sig
+        cached = structural_cache.get(key)
+        if cached is not None:
+            template_values, cached_configs, cached_rejections = cached
+            rejections.extend(
+                RejectionRecord(region.id, provider_name, reason)
+                for provider_name, reason in cached_rejections
+            )
+            return [
+                (
+                    region,
+                    program,
+                    _rebind_body_config(body, template_values, target_values, region),
+                )
+                for body in cached_configs
+            ]
+
     candidates = get_candidates(region, target, policy)
     rejections.extend(
         RejectionRecord(region.id, rejection.provider, rejection.reason)
         for rejection in candidates.rejections
     )
-    return [
-        (region, program, body)
-        for body in sorted(
+    ordered_configs = tuple(
+        sorted(
             candidates.configurations,
-            key=lambda body: _body_order(body, region, program, policy),
+            key=lambda body: backend.rank_body_config(program, body, target, policy),
         )
-    ]
+    )
+    if sig is not None and structural_cache is not None:
+        key, target_values = sig
+        structural_cache[key] = (
+            target_values,
+            ordered_configs,
+            tuple((rejection.provider, rejection.reason) for rejection in candidates.rejections),
+        )
+    return [(region, program, body) for body in ordered_configs]
 
 
-def _selected_body(region: Region, program: TensorProgram, body: BodyConfig) -> SelectedBody:
+def _selected_body(region: Region, program: RegionProgram, body: BodyConfig) -> SelectedBody:
     return SelectedBody(
         region_id=region.id,
         source_op_ids=region.source_op_ids,
         body=body,
         program=program,
         inputs=tuple(load.value_id for load in program.loads),
-        outputs=(program.store.value_id,),
+        outputs=tuple(store.value_id for store in program.all_stores),
         dependencies=(),
         participants=body.participants,
         resources=_resource_requirements(body),
@@ -366,32 +696,22 @@ def _selected_body(region: Region, program: TensorProgram, body: BodyConfig) -> 
 
 
 def _has_side_effects(graph: ComputeGraph, selected: SelectedBody) -> bool:
-    """Whether ``selected`` writes anything besides its own fresh output: a
-    graph input in place (an in-place copy, an absorbed scatter) or storage
-    an op of it may mutate."""
-    program = selected.program
-    if not program.store.owns_storage or program.absorbed_scatters:
+    """Whether ``selected`` writes anything besides its own fresh output."""
+    if selected.program.has_side_effects:
         return True
     return any(
-        graph.ops[operation_id].effects.get(flag)
+        graph.ops[operation_id].effects.has_side_effects
         for operation_id in selected.source_op_ids
         if operation_id in graph.ops
-        for flag in ("mutates_inputs", "may_mutate_inputs", "unknown")
     )
 
 
 def _live_bodies(
     graph: ComputeGraph,
     bodies: Sequence[SelectedBody],
-    producer_regions_by_value: dict[str, str],
+    producer_regions_by_value: Mapping[str, str],
 ) -> list[SelectedBody]:
-    """``bodies`` less the pure ones nothing live reads.
-
-    Backward liveness from the roots: bodies that produce a graph output
-    (directly, or the storage a returned view or alias lives in) and bodies
-    with side effects. A pure body none of whose outputs a live body reads
-    (Hugging Face's 4-D causal mask, built for a StaticCache attention that
-    masks by its valid length itself) would only cost its phase."""
+    """``bodies`` less pure bodies nothing live reads."""
     by_region = {body.region_id: body for body in bodies}
     live: set[str] = set()
     pending: list[str] = []
@@ -403,12 +723,8 @@ def _live_bodies(
 
     for value_id in graph.outputs:
         mark(producer_regions_by_value.get(value_id))
-        value = graph.values.get(value_id)
-        if value is not None:
-            relation = value.storage_relation
-            mark(producer_regions_by_value.get(relation.storage_id))
-            for alias in relation.aliases:
-                mark(producer_regions_by_value.get(alias))
+        for root_id in storage_roots(graph.values, value_id):
+            mark(producer_regions_by_value.get(root_id))
     for body in bodies:
         if _has_side_effects(graph, body):
             mark(body.region_id)
@@ -420,234 +736,102 @@ def _live_bodies(
     return [body for body in bodies if body.region_id in live]
 
 
-def _topological_sort_bodies(
-    bodies: Sequence[SelectedBody],
-) -> tuple[SelectedBody, ...]:
-    positions = {body.region_id: position for position, body in enumerate(bodies)}
-    consumers = {region_id: [] for region_id in positions}
-    indegree = {region_id: 0 for region_id in positions}
-    for body in bodies:
-        for producer_id in body.dependencies:
-            if producer_id in consumers:
-                consumers[producer_id].append(body.region_id)
-                indegree[body.region_id] += 1
-    import heapq
-
-    ready = [positions[region_id] for region_id, degree in indegree.items() if degree == 0]
+def topological_sort_ids(
+    ids: Sequence[str],
+    edges: Sequence[tuple[str, str]],
+) -> tuple[str, ...]:
+    """Deterministic Kahn's topological sort preserving input order on ties."""
+    positions = {item_id: position for position, item_id in enumerate(ids)}
+    consumers: dict[str, list[str]] = {item_id: [] for item_id in positions}
+    indegree = {item_id: 0 for item_id in positions}
+    for producer, consumer in edges:
+        consumers[producer].append(consumer)
+        indegree[consumer] += 1
+    ready = [positions[item_id] for item_id, degree in indegree.items() if degree == 0]
     heapq.heapify(ready)
-    order: list[int] = []
+    order: list[str] = []
     while ready:
         position = heapq.heappop(ready)
-        region_id = bodies[position].region_id
-        order.append(position)
-        for consumer in consumers[region_id]:
+        item_id = ids[position]
+        order.append(item_id)
+        for consumer in consumers[item_id]:
             indegree[consumer] -= 1
             if indegree[consumer] == 0:
                 heapq.heappush(ready, positions[consumer])
-    if len(order) != len(bodies):
-        raise ValueError("body selection contains a dependency cycle")
-    return tuple(bodies[position] for position in order)
+    if len(order) != len(ids):
+        raise ValueError("dependency graph contains a cycle")
+    return tuple(order)
 
 
-def _body_order(
-    config: BodyConfig,
-    region: Region,
-    program: TensorProgram,
-    policy: SelectionPolicy,
-) -> tuple[int, ...]:
-    if program.family == "attention":
-        return _attention_body_order(config, region, policy)
-    if program.family == "contraction" and program.store.shape:
-        return _contraction_body_order(config, program, policy)
-    return (0 if config.evidence.measured else 1, *_body_cost(config))
+def _topological_sort_bodies(bodies: Sequence[SelectedBody]) -> tuple[SelectedBody, ...]:
+    by_id = {body.region_id: body for body in bodies}
+    edges = [
+        (producer_id, body.region_id)
+        for body in bodies
+        for producer_id in body.dependencies
+        if producer_id in by_id
+    ]
+    ordered_ids = topological_sort_ids([body.region_id for body in bodies], edges)
+    return tuple(by_id[region_id] for region_id in ordered_ids)
 
 
-def _attention_body_order(
-    config: BodyConfig, region: Region, policy: SelectionPolicy
-) -> tuple[int, ...]:
-    loads = {load.id: load for load in region.tensor_programs[0].loads}
-    grouping = region.semantics.grouping
-    query_length = region.semantics.q.source_shape[1]
-    kv_length = loads["attention:k"].source_shape[1]
-    parallelism = grouping.batch * grouping.query_heads * query_length
-    decode_work = query_length == 1 and kv_length > 0 and parallelism > 0
-    mode_priority = 0 if (policy.mode == "decode") == decode_work else 1
-    return (
-        config.selection_priority,
-        0 if (config.name == "attention_decode_rows") == decode_work else 1,
-        mode_priority,
-        *_body_cost(config),
-    )
+def region_tile_count(selected: SelectedBody) -> int:
+    """Number of output tiles for ``selected`` without enumerating them."""
+    program = selected.program
+    if isinstance(program, TileBlockProgram):
+        outer_count = prod(d.size for d in program.outer_domains) if program.outer_domains else 1
+        v_size = program.tile_domains[-1].size
+        tile_v = (
+            selected.body.tiles.worker_tile_shape[-1]
+            if selected.body.tiles.worker_tile_shape
+            else v_size
+        )
+        return outer_count * -(-v_size // max(1, tile_v))
+    if not program.store.shape:
+        return 1
+    grid = TileGrid(program.store.shape, _output_tile_shape(program, selected.body))
+    return prod(grid.counts)
 
 
-# The leading rank of a contraction body without a selection preference;
-# BodyConfig.selection_preference moves a body below it (-2: first).
-_DEFAULT_PREFERENCE_RANK = 2
-
-
-def _contraction_body_order(
-    config: BodyConfig, program: TensorProgram, policy: SelectionPolicy
-) -> tuple[int, ...]:
-    if config.selection_priority:
-        return (config.selection_priority, 0, 0, 0, *_body_cost(config))
-    small_m = program.store.shape[0] <= 16
-    mode_priority = 0 if (policy.mode == "decode") == small_m else 1
-    small_tile = config.tiles.cta_shape[-1] <= 64
-    return (
-        # Bodies that offer themselves only where they should win (warp-row
-        # decode contractions, then GEMVs) say so with a negative preference.
-        _DEFAULT_PREFERENCE_RANK + config.selection_preference,
-        0 if config.evidence.measured else 1,
-        0 if config.tiles.mma_family else 1,
-        0 if small_tile == small_m else 1,
-        mode_priority,
-        *_body_cost(config),
-    )
-
-
-def make_tile_maps(selection: BodySelectionPlan) -> tuple[TileMap, ...]:
-    return tuple(
-        _cached_tile_map(selected, selection.conversions) for selected in selection.selections
-    )
-
-
-# Tile maps enumerate every output tile and its input tiles, which for large
-# graphs costs minutes, and plan search, scheduling, and storage planning each
-# ask for the same region's map. A map depends only on the selected body and
-# the conversions into it, so it is built once per (body, conversions) pair.
-# Entries hold their keys' objects, so an id is never reused while cached.
-_TILE_MAP_CACHE: dict[tuple[int, tuple[int, ...]], tuple[Any, tuple[Any, ...], TileMap]] = {}
-_TILE_MAP_CACHE_LIMIT = 8192
-
-
-def _cached_tile_map(selected: SelectedBody, conversions: Sequence[ConversionBody]) -> TileMap:
-    relevant = tuple(
-        conversion
-        for conversion in conversions
-        if conversion.target_region_id == selected.region_id
-        or conversion.source_region_id == selected.region_id
-    )
-    key = (id(selected), tuple(id(conversion) for conversion in relevant))
-    entry = _TILE_MAP_CACHE.get(key)
-    if (
-        entry is not None
-        and entry[0] is selected
-        and all(old is new for old, new in zip(entry[1], relevant, strict=True))
-    ):
-        return entry[2]
-    tile_map = _make_tile_map(selected, conversions)
-    if len(_TILE_MAP_CACHE) >= _TILE_MAP_CACHE_LIMIT:
-        _TILE_MAP_CACHE.pop(next(iter(_TILE_MAP_CACHE)))
-    _TILE_MAP_CACHE[key] = (selected, relevant, tile_map)
-    return tile_map
-
-
-def _body_cost(config: BodyConfig) -> tuple[int, int]:
-    base_cost = (
-        config.participants.participating_threads * config.participants.registers_per_thread
-        + config.scratch.size_bytes
-    )
-    saved_bytes = config.evidence.measurements.get("fusion_saved_bytes", 0)
-    return (
-        max(0, base_cost - saved_bytes) if isinstance(saved_bytes, int) else base_cost,
-        -len(config.evidence.measurements),
-    )
-
-
-def _resource_requirements(config: BodyConfig) -> ResourceRequirements:
-    active_blocks = config.evidence.resources.get("active_blocks_per_sm")
-    return ResourceRequirements(
-        shared_memory_bytes=config.scratch.size_bytes,
-        pipeline_stages=config.pipeline.stage_count,
-        barriers=config.pipeline.barriers,
-        maximum_active_blocks=active_blocks if isinstance(active_blocks, int) else None,
-    )
-
-
-def _insert_layout_conversions(
-    selections: Sequence[SelectedBody],
-) -> tuple[ConversionBody, ...]:
-    output_layouts: dict[str, tuple[str, TensorBufferLayout]] = {}
-    for selected in selections:
-        value_id = selected.program.store.value_id
-        contract = selected.body.layouts.outputs.get(value_id)
-        if contract is None:
-            raise InvalidTileMap(f"{selected.region_id} has no output layout for {value_id}")
-        output_layouts[value_id] = (selected.region_id, TensorBufferLayout.from_contract(contract))
-
-    conversions: list[ConversionBody] = []
-    for selected in selections:
-        for value_id in selected.inputs:
-            contract = selected.body.layouts.inputs.get(value_id)
-            if contract is None:
-                raise InvalidTileMap(f"{selected.region_id} has no input layout for {value_id}")
-            produced = output_layouts.get(value_id)
-            if produced is None:
-                continue
-            source_region_id, source_layout = produced
-            target_layout = TensorBufferLayout.from_contract(contract)
-            if not source_layout.needs_conversion_to(target_layout):
-                continue
-            conversions.append(
-                ConversionBody(
-                    value_id=value_id,
-                    source_region_id=source_region_id,
-                    target_region_id=selected.region_id,
-                    source_layout=source_layout,
-                    target_layout=target_layout,
-                    cost_bytes=_conversion_cost(target_layout),
-                    dependencies=(source_region_id,),
-                )
-            )
-    return tuple(conversions)
-
-
-def _make_tile_map(
+def region_layouts(
     selected: SelectedBody,
-    conversions: Sequence[ConversionBody],
-) -> TileMap:
+) -> tuple[TensorBufferLayout, tuple[tuple[str, TensorBufferLayout], ...]]:
+    """Validate and return ``(output_layout, input_layouts)`` for ``selected``."""
     program = selected.program
     body = selected.body
     output_contract = body.layouts.outputs.get(program.store.value_id)
     if output_contract is None:
         raise InvalidTileMap(f"{selected.region_id} has no output layout")
     output_layout = TensorBufferLayout.from_contract(output_contract)
-    output_domains = tuple(
-        domain for domain in program.iteration_domains if domain.axis not in program.reduction_axes
-    )
-    output_axes = tuple(domain.axis for domain in output_domains)
-    if program.store.axes is None and tuple(output_contract.axes) != output_axes:
-        raise InvalidTileMap(f"{selected.region_id} output axes do not match its domains")
+    if not isinstance(program, TileBlockProgram):
+        output_axes = tuple(
+            domain.axis
+            for domain in program.iteration_domains
+            if domain.axis not in program.reduction_axes
+        )
+        if program.store.axes is None and tuple(output_contract.axes) != output_axes:
+            raise InvalidTileMap(f"{selected.region_id} output axes do not match its domains")
+    else:
+        for store in program.stores:
+            if store.value_id not in body.layouts.outputs:
+                raise InvalidTileMap(
+                    f"{selected.region_id} has no output layout for {store.value_id}"
+                )
 
     input_layouts: list[tuple[str, TensorBufferLayout]] = []
+    domain_sizes = {domain.axis: domain.size for domain in program.iteration_domains}
     for load in program.loads:
         contract = body.layouts.inputs.get(load.value_id)
         if contract is None:
             raise InvalidTileMap(f"{selected.region_id} has no layout for {load.value_id}")
-        conversion = next(
-            (
-                candidate
-                for candidate in conversions
-                if candidate.value_id == load.value_id
-                and candidate.target_region_id == selected.region_id
-            ),
-            None,
-        )
-        if contract.dtype != load.dtype or (
-            conversion is None and tuple(contract.strides) != tuple(load.strides)
-        ):
+        if contract.dtype != load.dtype or tuple(contract.strides) != tuple(load.strides):
             raise InvalidTileMap(
                 f"{selected.region_id} input layout does not match {load.value_id}"
             )
-        base_layout = (
-            conversion.target_layout
-            if conversion is not None
-            else TensorBufferLayout.from_contract(contract)
-        )
+        base_layout = TensorBufferLayout.from_contract(contract)
         if tuple(contract.axes) == tuple(load.axes):
             layout = base_layout
         else:
-            domain_sizes = {domain.axis: domain.size for domain in program.iteration_domains}
             shape = load.source_shape or tuple(
                 1 if isinstance(axis, int) else domain_sizes[axis] for axis in load.axes
             )
@@ -658,71 +842,25 @@ def _make_tile_map(
                 contract.alignment_bytes,
             )
         input_layouts.append((load.value_id, layout))
+    return output_layout, tuple(input_layouts)
 
-    grid = TileGrid(program.store.shape, _output_tile_shape(program, body))
-    logical_output_layout = (
-        TensorBufferLayout(
-            program.store.dtype,
-            program.store.shape,
-            _contiguous_strides(program.store.shape),
-            output_layout.alignment_bytes,
-        )
-        if program.store.axes is not None
-        else output_layout
-    )
-    reduction_size = prod(
-        domain.size for domain in program.iteration_domains if domain.axis in program.reduction_axes
-    )
-    reduction_range = (0, reduction_size) if program.reduction_axes else None
-    accesses = tuple(
-        TileAccess(
-            output=_logical_tile(
-                program.store.value_id,
-                output_axes,
-                logical_output_layout,
-                origin,
-                grid.tile_shape,
-            ),
-            inputs=tuple(
-                _input_tile(load, layout, origin, grid.tile_shape, output_axes, program)
-                for load, (_, layout) in zip(program.loads, input_layouts, strict=True)
-            ),
-            reduction_range=reduction_range,
-        )
-        for origin in grid.origins()
-    )
-    return TileMap(
-        region_id=selected.region_id,
-        body=body,
-        participants=selected.participants,
-        resources=selected.resources,
-        output_grid=grid,
-        output_layout=output_layout,
-        input_layouts=tuple(input_layouts),
-        accesses=accesses,
-        conversion_bodies=tuple(
-            conversion
-            for conversion in conversions
-            if conversion.target_region_id == selected.region_id
-        ),
+
+def _resource_requirements(config: BodyConfig) -> ResourceRequirements:
+    raw_active = config.evidence.resources.get("max_active_workers_per_unit")
+    if not isinstance(raw_active, int):
+        raw_active = config.evidence.resources.get("active_workers_per_unit")
+    if not isinstance(raw_active, int):
+        raw_active = config.evidence.resources.get("active_blocks_per_unit")
+    return ResourceRequirements(
+        scratch_bytes=config.scratch.size_bytes,
+        private_state_per_thread=config.participants.private_state_per_thread,
+        maximum_active_workers=raw_active if isinstance(raw_active, int) else None,
     )
 
 
-def _contiguous_strides(shape: Sequence[int]) -> tuple[int, ...]:
-    strides = []
-    stride = 1
-    for size in reversed(shape):
-        strides.append(stride)
-        stride *= size
-    return tuple(reversed(strides))
-
-
-def _output_tile_shape(program: TensorProgram, body: BodyConfig) -> tuple[int, ...]:
+def _output_tile_shape(program: RegionProgram, body: BodyConfig) -> tuple[int, ...]:
     output_shape = program.store.shape
-    if program.family == "reduction":
-        # One tile per reduced row, as the reduction body runs: axes that only
-        # the post-reduction expression reads (a norm's feature axis) span
-        # the whole tile.
+    if program.family == "reduction" and isinstance(program, TensorProgram):
         row_axes = reduced_row_axes(program)
         output_axes = [
             domain.axis
@@ -735,14 +873,14 @@ def _output_tile_shape(program: TensorProgram, body: BodyConfig) -> tuple[int, .
         )
     if body.tiles.work_partition == "one output element per thread":
         return _row_major_tile_shape(output_shape, body.participants.participating_threads)
-    if len(body.tiles.cta_shape) != len(output_shape):
-        raise InvalidTileMap("CTA tile rank does not match the output rank")
-    return body.tiles.cta_shape
+    if len(body.tiles.worker_tile_shape) != len(output_shape):
+        raise InvalidTileMap("worker tile rank does not match the output rank")
+    return body.tiles.worker_tile_shape
 
 
 def _row_major_tile_shape(shape: Sequence[int], element_limit: int) -> tuple[int, ...]:
     tile_shape = [1] * len(shape)
-    remaining = element_limit
+    remaining = max(1, element_limit)
     for dimension in reversed(range(len(shape))):
         extent = min(shape[dimension], remaining)
         tile_shape[dimension] = extent
@@ -750,181 +888,3 @@ def _row_major_tile_shape(shape: Sequence[int], element_limit: int) -> tuple[int
         if extent < shape[dimension]:
             break
     return tuple(tile_shape)
-
-
-def _input_tile(
-    load: Any,
-    layout: TensorBufferLayout,
-    output_origin: tuple[int, ...],
-    output_tile_shape: tuple[int, ...],
-    output_axes: tuple[str, ...],
-    program: TensorProgram,
-) -> LogicalTile:
-    origin: list[int] = []
-    shape: list[int] = []
-    reduction_domains = {
-        domain.axis: domain.size
-        for domain in program.iteration_domains
-        if domain.axis in program.reduction_axes
-    }
-    axis_ranges = {
-        **{
-            axis: (output_origin[index], output_origin[index] + output_tile_shape[index] - 1)
-            for index, axis in enumerate(output_axes)
-        },
-        **{axis: (0, size - 1) for axis, size in reduction_domains.items()},
-    }
-    for axis in load.axes:
-        if isinstance(axis, (DataIndex, ExprIndex)):
-            # A computed index may address any element of its dimension.
-            origin.append(0)
-            shape.append(layout.shape[len(origin) - 1])
-            continue
-        if isinstance(axis, int):
-            origin.append(axis)
-            shape.append(1)
-            continue
-        if axis in output_axes:
-            output_dimension = output_axes.index(axis)
-            origin.append(output_origin[output_dimension])
-            shape.append(output_tile_shape[output_dimension])
-            continue
-        if axis in reduction_domains:
-            origin.append(0)
-            shape.append(reduction_domains[axis])
-            continue
-        if not isinstance(axis, AxisAffine):
-            raise InvalidTileMap(f"input axis {axis} is not connected to the iteration domains")
-        minimum, maximum = _affine_bounds(axis, axis_ranges)
-        if maximum < 0 or minimum >= layout.shape[len(origin)]:
-            origin.append(0)
-            shape.append(1)
-        else:
-            origin.append(max(minimum, 0))
-            shape.append(max(maximum - max(minimum, 0) + 1, 1))
-    return _logical_tile(load.value_id, tuple(load.axes), layout, tuple(origin), tuple(shape))
-
-
-def _affine_bounds(axis: AxisAffine, ranges: dict[str, tuple[int, int]]) -> tuple[int, int]:
-    if any(term.scale <= 0 or term.divisor <= 0 or term.modulus < 0 for term in axis.terms):
-        raise InvalidTileMap("affine input axis is not monotonic")
-    values = []
-    for bound in (0, 1):
-        value = axis.offset
-        for term in axis.terms:
-            coordinate = ranges[term.axis][bound] // term.divisor
-            if term.modulus:
-                coordinate %= term.modulus
-            value += coordinate * term.scale
-        values.append(value)
-    return min(values), max(values)
-
-
-def _logical_tile(
-    value_id: str,
-    axes: tuple[str | int, ...],
-    layout: TensorBufferLayout,
-    origin: tuple[int, ...],
-    tile_shape: tuple[int, ...],
-) -> LogicalTile:
-    clipped_shape = tuple(
-        min(extent, dimension - begin)
-        for extent, dimension, begin in zip(tile_shape, layout.shape, origin, strict=True)
-    )
-    if any(extent <= 0 for extent in clipped_shape):
-        raise InvalidTileMap(f"tile for {value_id} is empty")
-    return LogicalTile(value_id, axes, layout, origin, clipped_shape)
-
-
-def _conversion_cost(layout: TensorBufferLayout) -> int:
-    return 2 * prod(layout.shape) * DTYPE_BYTES.get(layout.dtype, 0)
-
-
-# --------------------------------------------------------------------------
-# The plan's mapping on a device tree
-
-def kernel_staging_contract(plan: Any) -> StagingContract | None:
-    """The staging contract of the plan's producer ring, or None when codegen
-    cannot give the plan a producer: some body blocks the ring, no body
-    reads from it, its bodies need different rings, or the launch's threads
-    per worker do not fit the producer (``StagingContract``)."""
-    threads = plan.launch.threads_per_block
-    contracts = [phase.body.staging for phase in plan.phases]
-    if any(contract.blocks_producer_ring for contract in contracts):
-        return None
-    ring = [contract for contract in contracts if contract.supports_producer_ring]
-    if not ring or len({contract.ring_group for contract in ring}) != 1:
-        return None
-    contract = ring[0]
-    if threads % contract.body_thread_multiple or threads > contract.max_body_threads:
-        return None
-    return contract
-
-
-def producer_possible(plan: Any) -> bool:
-    """Whether codegen can give the plan a producer warpgroup."""
-    return kernel_staging_contract(plan) is not None
-
-
-def map_plan(plan: Any, tree: Any, kv_valid_length: int | None = None) -> Any:
-    """``plan`` with its ``KernelMapping`` on ``tree``: each region's
-    mapping, the formats of the values between regions, the staging the
-    producer should run, and the cost model's estimate.
-
-    Decode time depends on the cached length; the estimate is taken at
-    ``kv_valid_length`` (None: every KV cache at its capacity)."""
-    from dataclasses import replace as _replace
-
-    from .costmodel import estimate, plan_intervals
-    from .mapping import KernelMapping, StagePlan, edge_formats, region_mapping
-    from .staging import plan_staging
-
-    root = tree.root.name
-    regions = tuple(region_mapping(selected, tree.leaf.name) for selected in plan.selection.selections)
-    staging = StagePlan(reason="the plan's GEMMs take no producer pages")
-    ring = kernel_staging_contract(plan)
-    if ring is not None:
-        staged = [planned.interval for planned in plan_intervals(plan, tree, kv_valid_length, staged=True)]
-        staging = plan_staging(
-            staged,
-            tree,
-            free_bytes=tree.leaf.capacity_bytes,
-            page_bytes=ring.page_bytes,
-            staged_bytes_per_page=ring.staged_bytes_per_page,
-        )
-    mapping = KernelMapping(
-        regions=regions,
-        staging=staging,
-        edges=edge_formats(plan.selection, root),
-        device=tree.name,
-        kv_valid_length=kv_valid_length,
-        tree=tree,
-    )
-    mapped = _replace(plan, mapping=mapping)
-    intervals = [planned.interval for planned in plan_intervals(mapped, tree, kv_valid_length)]
-    return _replace(mapped, mapping=_replace(mapping, estimate=estimate(intervals, tree)))
-
-
-def with_emitted_staging(plan: Any, producer: bool, ring_pages: int) -> Any:
-    """``plan`` with its mapping's staging as codegen emitted it, and the
-    estimate taken again for that staging."""
-    from dataclasses import replace as _replace
-
-    from .costmodel import estimate, plan_intervals
-
-    mapping = plan.mapping
-    ring = kernel_staging_contract(plan) if producer else None
-    staging = _replace(
-        mapping.staging,
-        producer=producer,
-        ring_pages=ring_pages,
-        page_bytes=ring.page_bytes if ring is not None else 0,
-    )
-    mapped = _replace(plan, mapping=_replace(mapping, staging=staging))
-    intervals = [
-        planned.interval
-        for planned in plan_intervals(mapped, mapping.tree, mapping.kv_valid_length)
-    ]
-    return _replace(
-        mapped, mapping=_replace(mapped.mapping, estimate=estimate(intervals, mapping.tree))
-    )

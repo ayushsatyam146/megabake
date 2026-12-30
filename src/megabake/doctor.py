@@ -11,7 +11,6 @@ import torch
 from .frontend import PINNED_TORCH, torch_version
 
 Status = Literal["ok", "warn", "fail"]
-
 SUPPORTED_PYTHON = ((3, 12), (3, 14))
 
 
@@ -38,13 +37,16 @@ def _check_torch() -> Check:
     return Check("torch", "fail", f"{detail}; need {PINNED_TORCH[0]}.{PINNED_TORCH[1]}")
 
 
-def run_checks(*, require_cuda: bool = False) -> list[Check]:
-    """Check the environment. The device backends' checks (driver, GPU,
-    toolkit) warn unless `require_cuda` is set."""
-    from .bodies.catalog import doctor_checks
+def run_checks(*, require_device: bool = False) -> list[Check]:
+    from .backends.registry import registered_backends
 
-    required: Status = "fail" if require_cuda else "warn"
-    return [_check_python(), _check_torch(), *doctor_checks(required)]
+    required: Status = "fail" if require_device else "warn"
+    backend_checks = [
+        check
+        for backend in registered_backends()
+        for check in backend.doctor_checks(required)
+    ]
+    return [_check_python(), _check_torch(), *backend_checks]
 
 
 def format_checks(checks: list[Check]) -> str:

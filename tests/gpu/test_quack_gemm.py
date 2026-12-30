@@ -24,9 +24,6 @@ FEATURES = 1536
 
 @pytest.fixture
 def quack_launch(monkeypatch):
-    from megabake import compiler
-
-    monkeypatch.setattr(compiler, "_TABLE_LAUNCH_OPS", 0)
     monkeypatch.setenv("MEGABAKE_QUACK_GEMM", "1")
     # Every projection stays a table GEMM (no CUDA-core GEMV).
     monkeypatch.setenv("MEGABAKE_GEMV", "0")
@@ -60,7 +57,7 @@ def _run(tokens, tmp_path):
         parameter.data.mul_(0.05)
     exact_model = copy.deepcopy(model).float()
     backend = make_backend(
-        mode="decode", compile_kernel=True, cache=False, dump_dir=tmp_path, scheduler="phase"
+        mode="decode", compile_kernel=True, cache=False, dump_dir=tmp_path
     )
     optimized = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
     with torch.no_grad():

@@ -25,26 +25,21 @@ _DECODE = """
 import sys
 sys.path.insert(0, {root!r})
 import torch
-import megabake.compiler
+torch.backends.cuda.enable_cudnn_sdp(False)
 from megabake import make_backend
 from tests.fixtures import StatefulSmolLMArchitecture
-
-# Real models take the table launch, which carries the checks; make this
-# 2-layer model take it too.
-megabake.compiler._TABLE_LAUNCH_OPS = 0
 
 torch.manual_seed(3)
 layers = 2
 model = StatefulSmolLMArchitecture(layers=layers, device="cuda", dtype=torch.bfloat16)
-keys = tuple(torch.zeros(1, 4, 3, 64, device="cuda", dtype=torch.bfloat16) for _ in range(layers))
-values = tuple(torch.zeros(1, 4, 3, 64, device="cuda", dtype=torch.bfloat16) for _ in range(layers))
-lengths = tuple(torch.zeros(1, device="cuda", dtype=torch.int32) for _ in range(layers))
-backend = make_backend(mode="decode", compile_kernel=True, cache=False, scheduler="phase")
+keys = tuple(torch.zeros(model.cache_shape(3), device="cuda", dtype=torch.bfloat16) for _ in range(layers))
+values = tuple(torch.zeros(model.cache_shape(3), device="cuda", dtype=torch.bfloat16) for _ in range(layers))
+backend = make_backend(mode="decode", compile_kernel=True, cache=False)
 optimized = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
 with torch.no_grad():
     for position in range(2):
         token = torch.tensor([[position + 1]], device="cuda")
-        optimized(token, torch.tensor([[position]], device="cuda"), *keys, *values, *lengths)
+        optimized(token, torch.tensor([[position]], device="cuda"), *keys, *values)
     torch.cuda.synchronize()
 assert backend.megabake_last_compiled.generated.launch.launch_policy == "megabake_cooperative_table"
 print("decode finished")
@@ -54,6 +49,7 @@ print("decode finished")
 def _run(**environment):
     return subprocess.run(
         [sys.executable, "-c", _DECODE.format(root=str(ROOT))],
+        check=False,
         capture_output=True,
         text=True,
         timeout=1800,
@@ -72,33 +68,11 @@ def test_injected_missing_arrival_is_reported_and_traps():
     rows = [line.split() for line in report.splitlines()[2:] if "grid barrier" in line]
     # Every CTA waits at the same barrier, one arrival short of its target.
     assert len(rows) == 1, report[:800]
-    call, _, _, phase, ordinal, target, observed = rows[0][:7]
+    _call, _, _, phase, ordinal, target, observed = rows[0][:7]
     workers = int(header.group(2))
     assert int(phase) >= 0 and "closes after" in report
     assert int(target) == (int(ordinal) + 1) * workers
     assert int(observed) == int(target) - 1
-
-
-def test_producer_ring_stall_names_the_unreleased_page():
-    # X1.1: the MMA warps never release page 0, so the producer warp waits
-    # for it on its next lap and reports it.
-    completed = _run(
-        MEGABAKE_PRODUCER_WARP="1", MEGABAKE_STALL_INJECT_RING="1", MEGABAKE_STALL_TIMEOUT_S="0.3"
-    )
-    assert completed.returncode != 0
-    assert "decode finished" not in completed.stdout
-    report = completed.stderr[completed.stderr.index("MegaBake stall report"):]
-    rows = [line.split() for line in report.splitlines()[2:] if "ring page empty" in line]
-    assert rows, report[:800]
-    # call kind(3 words) phase counter(page) target(parity) observed
-    assert all(row[5] == "0" for row in rows), report[:800]
-
-
-def test_producer_ring_decode_runs_with_checked_waits():
-    completed = _run(MEGABAKE_PRODUCER_WARP="1", MEGABAKE_STALL_TIMEOUT_S="0.3")
-    assert completed.returncode == 0, completed.stderr[-2000:]
-    assert "decode finished" in completed.stdout
-    assert "MegaBake stall report" not in completed.stderr
 
 
 def test_checked_waits_leave_normal_decode_untouched():

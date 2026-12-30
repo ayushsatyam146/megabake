@@ -76,7 +76,7 @@ if __package__ in {None, ""}:
     # This checkout's sources, not whatever ``megabake`` the environment installed.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from megabake.machine import cached_machine_model
+from megabake.backends.cuda.hardware.machine import cached_machine_model
 
 PROMPT = [1, 504, 3458, 314]
 
@@ -174,15 +174,30 @@ def _sol_floor(model: torch.nn.Module, mode: str, tokens: int, context: int, bat
     head_dim = getattr(cfg, "head_dim", None) or (cfg.hidden_size // heads if heads else 0)
     kinds = layer_types(model)
     attn_layers = sum(1 for k in kinds if k in {"full_attention", "sliding_attention"}) or layers
+    lin_layers = sum(1 for k in kinds if k == "linear_attention")
     kv_bytes = batch * (context + tokens) * attn_layers * 2 * kv_heads * head_dim * 2 if mode == "decode" else 0
+    # Compulsory recurrent + depthwise-conv state read+write traffic on hybrid
+    # linear-attention / DeltaNet layers (FP32 recurrent state, BF16 conv state).
+    state_bytes = 0
+    if mode == "decode" and lin_layers > 0:
+        lin_k_heads = getattr(cfg, "linear_num_key_heads", 0)
+        lin_v_heads = getattr(cfg, "linear_num_value_heads", 0)
+        lin_k_dim = getattr(cfg, "linear_key_head_dim", 0)
+        lin_v_dim = getattr(cfg, "linear_value_head_dim", 0)
+        lin_conv_k = getattr(cfg, "linear_conv_kernel_dim", 0)
+        rec_bytes = 2 * batch * lin_v_heads * lin_k_dim * lin_v_dim * 4
+        conv_channels = lin_k_heads * lin_k_dim * 2 + lin_v_heads * lin_v_dim
+        conv_bytes = 2 * batch * conv_channels * lin_conv_k * 2
+        state_bytes = lin_layers * (rec_bytes + conv_bytes)
     machine = cached_machine_model()
     hbm_bw = machine.hbm_read_bytes_per_s if machine is not None else 4.39e12
     peak = (machine.tensor_peak_flops.get("bfloat16") if machine is not None else None) or 989e12
     flops = 2 * param_count * tokens * batch
-    floor_s = max((param_bytes + kv_bytes) / hbm_bw, flops / peak if mode == "prefill" else 0.0)
+    floor_s = max((param_bytes + kv_bytes + state_bytes) / hbm_bw, flops / peak if mode == "prefill" else 0.0)
     return {
         "param_bytes": param_bytes,
         "active_kv_bytes": kv_bytes,
+        "state_bytes": state_bytes,
         "flops": flops,
         "hbm_bw_tb_s": round(hbm_bw / 1e12, 3),
         "peak_tflop_s": round(peak / 1e12, 1),
@@ -225,6 +240,16 @@ def _load(name: str, revision: str | None, attention: str | None = None, config=
     return model.to("cuda").eval()
 
 
+def _layer_cache_tensors(layer) -> tuple[tuple[str, torch.Tensor], ...]:
+    """Named mutable cache tensors of one StaticCache layer (KV or linear attention)."""
+    result: list[tuple[str, torch.Tensor]] = []
+    for attr in ("keys", "values", "conv_states", "recurrent_states"):
+        tensor = getattr(layer, attr, None)
+        if isinstance(tensor, torch.Tensor):
+            result.append((attr, tensor))
+    return tuple(result)
+
+
 @dataclass
 class DecodeSetup:
     """The benchmark's decode cell: the unmodified Hugging Face model over a
@@ -238,10 +263,11 @@ class DecodeSetup:
     # The per-layer token counters StaticCache writes at and masks up to.
     counters: list[torch.Tensor]
     kv_layers: list[tuple[torch.Tensor, torch.Tensor]]
-    # Every tensor one step writes: the KV caches, then the counters.
+    # Every tensor one step writes: cache tensors (KV + recurrent/conv), then counters.
     state: list[torch.Tensor]
     filled: list[tuple[torch.Tensor, torch.Tensor]]
     context: int = 0
+    is_kv_slot_tensor: tuple[bool, ...] = ()
 
     def reset_counters(self) -> None:
         """Back to ``context`` cached tokens: StaticCache writes at, and masks
@@ -298,15 +324,36 @@ def decode_setup(
     # rest of the cache stays zero: a mis-indexed or transposed cached key
     # changes the result, and so does a read past the context.
     generator = torch.Generator().manual_seed(0)
+    filled: list[tuple[torch.Tensor, torch.Tensor]] = []
+    cache_tensors: list[torch.Tensor] = []
+    is_kv_slot_tensor: list[bool] = []
     for layer in cache_.layers:
-        for tensor in (layer.keys, layer.values):
-            tensor.zero_()
-            rows = torch.randn(tensor[:, :, :context].shape, generator=generator) * 0.02
-            tensor[:, :, :context].copy_(rows.to(tensor.dtype))
-    filled = [(t, t.clone()) for layer in cache_.layers for t in (layer.keys, layer.values)]
-    state = [tensor for layer in cache_.layers for tensor in (layer.keys, layer.values)] + counters
+        for attr, tensor in _layer_cache_tensors(layer):
+            if attr in {"keys", "values"}:
+                tensor.zero_()
+                rows = torch.randn(tensor[:, :, :context].shape, generator=generator) * 0.02
+                tensor[:, :, :context].copy_(rows.to(tensor.dtype))
+                is_kv_slot_tensor.append(True)
+            else:
+                init = torch.randn(tensor.shape, generator=generator) * 0.02
+                tensor.copy_(init.to(tensor.dtype))
+                is_kv_slot_tensor.append(False)
+            filled.append((tensor, tensor.clone()))
+            cache_tensors.append(tensor)
+    state = cache_tensors + counters
     kv_layers = [(layer.keys, layer.values) for layer in cache_.layers if hasattr(layer, "keys")]
-    return DecodeSetup(model, cache_, capacity, call_kwargs, counters, kv_layers, state, filled, context)
+    return DecodeSetup(
+        model,
+        cache_,
+        capacity,
+        call_kwargs,
+        counters,
+        kv_layers,
+        state,
+        filled,
+        context,
+        tuple(is_kv_slot_tensor),
+    )
 
 BACKENDS = ("inductor", "megabake")
 ATTENTIONS = ("eager", "sdpa", "flex_attention")
@@ -403,12 +450,12 @@ def fp32_reference(model: torch.nn.Module, setup: DecodeSetup, steps: int) -> di
     afterwards; the cell's own bf16 cache is restored."""
     reference = copy.deepcopy(model).float()
     layers = list(setup.cache.layers)
-    originals = [(layer.keys, layer.values) for layer in layers]
+    originals = [_layer_cache_tensors(layer) for layer in layers]
     saved = iter(start for _, start in setup.filled)
     try:
-        for layer in layers:
-            layer.keys = next(saved).float()
-            layer.values = next(saved).float()
+        for layer, entries in zip(layers, originals, strict=True):
+            for attr, _ in entries:
+                setattr(layer, attr, next(saved).float())
         setup.reset_counters()
         tokens = [setup.call_kwargs(0)["input_ids"].clone()]
         logits = []
@@ -418,45 +465,68 @@ def fp32_reference(model: torch.nn.Module, setup: DecodeSetup, steps: int) -> di
             if index + 1 < steps:
                 tokens.append(logits[-1].argmax(-1, keepdim=True))
         torch.cuda.synchronize()
-        cache = [tensor.clone() for layer in layers for tensor in (layer.keys, layer.values)]
+        cache = [tensor.clone() for layer in layers for _, tensor in _layer_cache_tensors(layer)]
     finally:
-        for layer, (keys, values) in zip(layers, originals, strict=True):
-            layer.keys, layer.values = keys, values
+        for layer, entries in zip(layers, originals, strict=True):
+            for attr, tensor in entries:
+                setattr(layer, attr, tensor)
         setup.reset()
         del reference
         torch.cuda.empty_cache()
     return {"tokens": tokens, "logits": logits, "cache": cache}
 
 
-def _worst_slot(run: dict, reference: dict, context: int, steps: int) -> tuple[float, int | None, int | None]:
-    """The written cache slot (slot dimension 2, StaticCache's
-    ``[batch, kv_heads, capacity, head_dim]``) farthest from the reference."""
+def _worst_slot(
+    run: dict,
+    reference: dict,
+    context: int,
+    steps: int,
+    is_kv_slot_tensor: tuple[bool, ...] = (),
+) -> tuple[float, int | None, int | None]:
+    """The written cache slot (or full recurrent/conv state tensor) farthest
+    from the reference."""
     worst: tuple[float, int | None, int | None] = (0.0, None, None)
     for index, (actual, expected) in enumerate(zip(run["cache"], reference["cache"], strict=True)):
-        for slot in range(context, context + steps):
-            error = relative_l2(actual[:, :, slot], expected[:, :, slot])
+        is_kv = is_kv_slot_tensor[index] if index < len(is_kv_slot_tensor) else True
+        if is_kv:
+            for slot in range(context, context + steps):
+                error = relative_l2(actual[:, :, slot], expected[:, :, slot])
+                if error > worst[0]:
+                    worst = (error, index, slot)
+        else:
+            error = relative_l2(actual, expected)
             if error > worst[0]:
-                worst = (error, index, slot)
+                worst = (error, index, None)
     return worst
 
 
-def compare_decode(reference: dict, eager: dict, compiled: dict, initial: list[torch.Tensor], context: int) -> dict:
+def compare_decode(
+    reference: dict,
+    eager: dict,
+    compiled: dict,
+    initial: list[torch.Tensor],
+    context: int,
+    is_kv_slot_tensor: tuple[bool, ...] = (),
+) -> dict:
     """Judge a compiled decode replay against the fp32 ``reference``, with
     the bf16 ``eager`` replay of the same tokens as the noise floor.
 
     ``initial`` holds the bf16 cache tensors as the cell starts; the replay
     wrote slots ``context`` up to ``context + steps`` and nothing else."""
     steps = len(reference["logits"])
-    slot_error, slot_tensor, slot = _worst_slot(compiled, reference, context, steps)
-    eager_slot_error = _worst_slot(eager, reference, context, steps)[0]
+    slot_error, slot_tensor, slot = _worst_slot(compiled, reference, context, steps, is_kv_slot_tensor)
+    eager_slot_error = _worst_slot(eager, reference, context, steps, is_kv_slot_tensor)[0]
     slot_limit = max(NOISE_FACTOR * eager_slot_error, NOISE_FLOOR)
+    kv_indices = [
+        i for i in range(len(initial)) if (is_kv_slot_tensor[i] if i < len(is_kv_slot_tensor) else True)
+    ]
     context_intact = all(
-        torch.equal(actual[:, :, :context], start[:, :, :context])
-        for actual, start in zip(compiled["cache"], initial, strict=True)
+        torch.equal(compiled["cache"][i][:, :, :context], initial[i][:, :, :context])
+        for i in kv_indices
     )
     empty_untouched = all(
-        torch.equal(actual[:, :, context + steps :], start[:, :, context + steps :])
-        for actual, start in zip(compiled["cache"], initial, strict=True)
+        torch.equal(compiled["cache"][i][:, :, context + steps :], initial[i][:, :, context + steps :])
+        for i in kv_indices
     )
     logits_error = max(relative_l2(a, r) for a, r in zip(compiled["logits"], reference["logits"], strict=True))
     eager_logits_error = max(relative_l2(e, r) for e, r in zip(eager["logits"], reference["logits"], strict=True))
@@ -599,7 +669,9 @@ def run_backend(backend: str, cell: dict, args) -> dict:
 
                 compiled_run = decode_replay(compiled_step, setup, reference["tokens"])
                 initial = [start for _, start in setup.filled]
-                entry["decode_check"] = compare_decode(reference, eager_run, compiled_run, initial, cell["context"])
+                entry["decode_check"] = compare_decode(
+                    reference, eager_run, compiled_run, initial, cell["context"], setup.is_kv_slot_tensor
+                )
     except Exception as error:  # noqa: BLE001 - report it, keep going
         traceback.print_exc()
         entry["error"] = f"{type(error).__name__}: {str(error)[:2000]}"

@@ -72,10 +72,8 @@ def _filled_cache(model, capacity: int) -> object:
 
 
 def test_flash_decode_runs_many_items_at_a_long_context(monkeypatch):
-    from megabake import compiler, make_backend
+    from megabake import make_backend
 
-    # The flash body is table-launch only.
-    monkeypatch.setattr(compiler, "_TABLE_LAUNCH_OPS", 0)
     # Pin the stage size that used to deadlock with the too-tight register
     # budget. If the lent shared memory cannot hold it, codegen lowers it and
     # the tile_n assertion below fails rather than silently skipping the path.
@@ -86,7 +84,7 @@ def test_flash_decode_runs_many_items_at_a_long_context(monkeypatch):
     cache = _filled_cache(model, CAPACITY)
 
     torch._dynamo.reset()
-    backend = make_backend(mode="decode", compile_kernel=True, cache=False, scheduler="phase")
+    backend = make_backend(mode="decode", compile_kernel=True, cache=False)
     compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
     with torch.no_grad():
         expected = model(**_step_inputs(reference_cache, CONTEXT)).logits
@@ -108,6 +106,5 @@ def test_flash_decode_runs_many_items_at_a_long_context(monkeypatch):
     assert ".prepare(dynamic_addresses)" in source
     assert "flash_values[0]" in source
     assert "phase_descriptors(" in source
-    # The integration must not regress to the exact 64K register budget that
-    # left ptxas free to drop setmaxnreg from the flash body.
-    assert "setmaxregister_increase(216)" in source
+    assert "block=[256, 1, 1]" in source
+    assert "setmaxregister_increase" not in source

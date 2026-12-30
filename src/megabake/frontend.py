@@ -1,10 +1,20 @@
+"""Target-agnostic Dynamo / AOTAutograd / post-grad FX capture frontend.
+
+Captures unmodified ``torch.nn.Module`` instances via ``torch.compile`` using
+AOTAutograd and Inductor's post-grad passes (``online_softmax=False``,
+``keep_inference_input_mutations=True``), normalizes splits to slices, runs
+versioned O(N) common subexpression elimination across mutated buffers, and
+delegates device-specific FX hooks, compile option translation, and execution
+wrapping to the active ``TargetBackend`` from ``backends.registry``.
+"""
+
 from __future__ import annotations
 
 import hashlib
 import operator
-import os
 import re
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
@@ -13,8 +23,9 @@ from typing import Any
 import torch
 from torch.utils import _pytree as pytree
 
-from .diagnostics import CompilerError
-from .fx_handler.utils import dump_graph
+from .diagnostics import CompilerDiagnostic, CompilerError
+from .fx_aliases import alias_input_nodes as _alias_input_nodes
+from .fx_aliases import mutated_alias_roots as _mutated_alias_roots
 
 PINNED_TORCH = (2, 14)
 
@@ -47,11 +58,13 @@ class CaptureContext:
     parameter_names: set[str]
     output_structure: str
     output_count: int
-    num_model_outputs: int
     prepared_graph_hash: str
     output_tree_spec: Any = None
     runtime_output_tree_spec: Any = None
-    requirements: dict[str, Any] = field(default_factory=dict)
+    hoisted_inputs: tuple[str, ...] = ()
+    execution: str = "reference"
+    generic_coverage: float | None = None
+    fallback_reason: str | None = None
     phase: str = "prepared"
     cache_state: str = "miss"
     graph_hash: str = ""
@@ -69,7 +82,6 @@ class CaptureContext:
 
 @dataclass
 class CaptureCacheEntry:
-    prepared_graph_hash: str
     post_grad_graph: Any
     fx_forward: Callable[..., Any]
 
@@ -101,6 +113,9 @@ class PreparedFX:
 
 
 _SPLITS = frozenset({torch.ops.aten.split.Tensor, torch.ops.aten.split_with_sizes.default})
+_NON_CSE_ALLOC_PACKETS = frozenset(
+    {"empty", "empty_like", "empty_strided", "new_empty", "new_empty_strided"}
+)
 
 
 def split_to_slices(graph_module: Any) -> None:
@@ -137,116 +152,82 @@ def split_to_slices(graph_module: Any) -> None:
 
 
 def eliminate_common_subexpressions(graph_module: Any) -> None:
-    """Merge pure ATen nodes that apply one op to the same arguments.
+    """Merge pure ATen nodes that apply one op to the same arguments under the
+    same memory versions in O(N) time.
 
     Models often recompute one value per layer (RoPE cosines and sines from
-    the positions, say); each copy would cost a kernel phase. Random ops,
-    mutating ops, and nodes whose result a mutating op writes are left alone;
-    views merge too, so that the computations reading them can.
-    """
+    the positions, say); each copy would cost a kernel phase. Only arguments
+    actually mutated by an in-place op (per ATen schema ``alias_info.is_write``)
+    and their aliased view ancestors carry a monotonic mutation version so
+    read-only operands like ``cache_position`` still share CSE across layers."""
     graph = graph_module.graph
-    written = {
-        argument
-        for node in graph.nodes
-        if node.op == "call_function" and _is_mutating(node.target)
-        for argument in node.all_input_nodes
-    }
+    written: set[Any] = set()
+    mutated_roots_of_op: dict[Any, frozenset[Any]] = {}
+    for node in graph.nodes:
+        if node.op != "call_function" or not _is_mutating(node.target):
+            continue
+        roots = _mutated_alias_roots(node)
+        if not roots and node.args and isinstance(node.args[0], torch.fx.Node):
+            fallback_roots: set[Any] = set()
+            stack = [node.args[0]]
+            while stack:
+                cur = stack.pop()
+                if cur in fallback_roots:
+                    continue
+                fallback_roots.add(cur)
+                stack.extend(_alias_input_nodes(cur))
+            roots = frozenset(fallback_roots)
+        mutated_roots_of_op[node] = roots
+        written.update(roots)
+
+    output_nodes: set[Any] = set()
+    for node in graph.nodes:
+        if node.op == "output":
+            output_nodes.update(node.all_input_nodes)
+
+    version: dict[Any, int] = {w: 0 for w in written}
+    mutated_deps: dict[Any, frozenset[Any]] = {}
     seen: dict[Any, Any] = {}
     for node in list(graph.nodes):
+        deps: set[Any] = set()
+        if node in written:
+            deps.add(node)
+        for inp in node.all_input_nodes:
+            inp_deps = mutated_deps.get(inp)
+            if inp_deps:
+                deps.update(inp_deps)
+        node_deps = frozenset(deps)
+        mutated_deps[node] = node_deps
+
         target = node.target
+        if node.op == "call_function" and _is_mutating(target):
+            for root in mutated_roots_of_op.get(node, ()):
+                version[root] = version.get(root, 0) + 1
+            continue
         if (
             node.op != "call_function"
             or not isinstance(target, torch._ops.OpOverload)
-            or _is_mutating(target)
             or torch.Tag.nondeterministic_seeded in target.tags
+            or getattr(target.overloadpacket, "__name__", "") in _NON_CSE_ALLOC_PACKETS
             or node in written
         ):
             continue
-        key = _cse_key(target, node.args, node.kwargs)
-        if key is None:
+        base_key = _cse_key(target, node.args, node.kwargs)
+        if base_key is None:
             continue
+        key = (
+            (base_key, frozenset((w, version[w]) for w in node_deps))
+            if node_deps
+            else base_key
+        )
         original = seen.setdefault(key, node)
         if original is not node:
+            # Never merge two distinct returned outputs into one aliased tensor.
+            if node in output_nodes and original in output_nodes:
+                continue
             node.replace_all_uses_with(original)
             graph.erase_node(node)
     graph.lint()
-
-
-def prune_unread_flex_block_mask(graph_module: Any) -> None:
-    """Detach the sparse block indices from each ``flex_attention`` call's
-    block mask and erase what computed only them: ``create_block_mask``'s
-    ``aten.sort``, ``index_put_`` and friends, which have no lowering.
-
-    MegaBake's lowering (lowering._flex_attention_canonical_program) reads
-    only ``(Q_LEN, KV_LEN, ..., Q_BLOCK_SIZE, KV_BLOCK_SIZE, mask_mod)`` of
-    ``BlockMask.as_tuple()``, and so does flex_attention's math path, which
-    teacher-forced verification evaluates (mask_mod over every key): the
-    block counts and indices (slots 2 to len - 4) serve only the Triton
-    kernel, which never runs. Their construction would otherwise run on
-    every call, and its multi-axis block sums have no generic body."""
-    flex = getattr(getattr(torch.ops, "higher_order", None), "flex_attention", None)
-    if flex is None:
-        return
-    graph = graph_module.graph
-    detached: list[torch.fx.Node] = []
-    for node in graph.nodes:
-        if node.op != "call_function" or node.target is not flex or len(node.args) < 5:
-            continue
-        block_mask = node.args[4]
-        if not isinstance(block_mask, (tuple, list)) or len(block_mask) < 6:
-            continue
-        sparse = range(2, len(block_mask) - 3)
-        detached.extend(block_mask[i] for i in sparse if isinstance(block_mask[i], torch.fx.Node))
-        node.args = (
-            *node.args[:4],
-            tuple(None if i in sparse else entry for i, entry in enumerate(block_mask)),
-            *node.args[5:],
-        )
-    if not detached:
-        return
-    # Only what the detached indices were computed from can have died, with
-    # the in-place writes into those tensors (their readers name the tensor,
-    # not the write, so a write is no argument of what it feeds).
-    candidates: set[torch.fx.Node] = set()
-    pending = list(detached)
-    while pending:
-        node = pending.pop()
-        if node in candidates or node.op in {"placeholder", "output"}:
-            continue
-        candidates.add(node)
-        pending.extend(node.all_input_nodes)
-        pending.extend(user for user in node.users if node in _mutated_arguments(user))
-    # Live: read by a node outside the candidates, or a mutation of a live
-    # tensor or of one the candidates did not create (so not private to them).
-    live: set[torch.fx.Node] = set()
-    changed = True
-    while changed:
-        changed = False
-        for node in candidates - live:
-            outside_reader = any(user not in candidates or user in live for user in node.users)
-            mutated = _mutated_arguments(node)
-            needed_mutation = any(arg not in candidates or arg in live for arg in mutated)
-            if outside_reader or needed_mutation:
-                live.add(node)
-                changed = True
-    order = {node: index for index, node in enumerate(graph.nodes)}
-    for node in sorted(candidates - live, key=order.__getitem__, reverse=True):
-        graph.erase_node(node)
-    graph.lint()
-
-
-def _mutated_arguments(node: torch.fx.Node) -> list[torch.fx.Node]:
-    """The node arguments an in-place op's schema says it writes."""
-    schema = getattr(node.target, "_schema", None)
-    if node.op != "call_function" or schema is None or not schema.is_mutable:
-        return []
-    return [
-        argument
-        for argument, declared in zip(node.args, schema.arguments)
-        if isinstance(argument, torch.fx.Node)
-        and declared.alias_info is not None
-        and declared.alias_info.is_write
-    ]
 
 
 def _is_mutating(target: Any) -> bool:
@@ -302,7 +283,6 @@ def _torch_internals() -> SimpleNamespace:
         _recursive_post_grad_passes,
         _recursive_record_original_output_strides,
         fake_tensor_prop,
-        get_cuda_device_context,
         graph_returns_tuple,
         make_graph_return_tuple,
         partition_fn,
@@ -318,7 +298,6 @@ def _torch_internals() -> SimpleNamespace:
         recursive_post_grad_passes=_recursive_post_grad_passes,
         record_original_output_strides=_recursive_record_original_output_strides,
         fake_tensor_prop=fake_tensor_prop,
-        cuda_device_context=get_cuda_device_context,
         graph_returns_tuple=graph_returns_tuple,
         make_graph_return_tuple=make_graph_return_tuple,
         partition_fn=partition_fn,
@@ -410,6 +389,7 @@ def _make_context(
     names, specs, kinds, inferred_parameters = _placeholder_specs(
         graph, example_inputs, input_kinds
     )
+    resolved_parameters = inferred_parameters if parameter_names is None else set(parameter_names)
     output_structure, output_count, output_tree_spec = _output_structure(graph)
     return CaptureContext(
         mode=options["mode"],
@@ -417,30 +397,55 @@ def _make_context(
         input_order=names,
         input_specs=specs,
         input_kinds=kinds,
-        parameter_names=(inferred_parameters if parameter_names is None else parameter_names),
+        parameter_names=resolved_parameters,
         output_structure=output_structure,
         output_count=output_count,
         output_tree_spec=output_tree_spec,
-        num_model_outputs=output_count,
         prepared_graph_hash=_graph_hash(graph),
-        requirements={
-            "inference_only": True,
-            "preserve_argument_wrappers": True,
-            "preserve_output_wrappers": True,
-            "preserve_mutation_and_alias_semantics": True,
-            "execution": "reference",
-        },
+        execution="reference",
     )
 
 
+_ALLOWED_BACKEND_OPTIONS = frozenset(
+    {
+        "mode",
+        "fallback",
+        "cache",
+        "model_name",
+        "dump_dir",
+        "compile_kernel",
+        "capture_graph",
+        "autotune",
+        "hoist_params",
+        "target",
+        "search_budget",
+        "verify",
+        "allow_generic",
+        "allow_tuned",
+        "table_launch",
+        "require_measured",
+    }
+)
+
+
 def _validate_options(options: Mapping[str, Any]) -> dict[str, Any]:
-    mode = options.get("mode", "prefill")
-    fallback = options.get("fallback", "error")
+    unknown = set(options) - _ALLOWED_BACKEND_OPTIONS
+    if unknown:
+        unexpected = ", ".join(sorted(unknown))
+        raise TypeError(f"Unsupported backend options: {unexpected}")
+    raw_mode = options.get("mode")
+    mode = "prefill" if raw_mode is None else raw_mode
     if mode not in {"prefill", "decode"}:
         raise ValueError(f"Unsupported mode {mode!r}; expected 'prefill' or 'decode'")
-    if fallback not in {"error", "inductor"}:
-        raise ValueError(f"Unsupported fallback {fallback!r}; expected 'error' or 'inductor'")
-    if not isinstance(options.get("cache", True), bool):
+    raw_fallback = options.get("fallback", "error")
+    if isinstance(raw_fallback, bool):
+        fallback = "inductor" if raw_fallback else "error"
+    elif raw_fallback in {"error", "inductor"}:
+        fallback = raw_fallback
+    else:
+        raise ValueError(f"Unsupported fallback {raw_fallback!r}; expected 'error' or 'inductor'")
+    cache = options.get("cache", True)
+    if not isinstance(cache, bool):
         raise TypeError("cache must be a boolean")
     model_name = options.get("model_name", "model")
     if not isinstance(model_name, str) or not model_name:
@@ -448,30 +453,47 @@ def _validate_options(options: Mapping[str, Any]) -> dict[str, Any]:
     dump_dir = options.get("dump_dir")
     if dump_dir is not None and not isinstance(dump_dir, (str, Path)):
         raise TypeError("dump_dir must be a path or None")
-    compile_kernel = options.get("compile_kernel", None)
-    if compile_kernel not in {None, True, False}:
+    compile_kernel = options.get("compile_kernel")
+    if compile_kernel is not None and not isinstance(compile_kernel, bool):
         raise TypeError("compile_kernel must be True, False, or None for automatic")
-    scheduler = options.get("scheduler", "auto")
-    if scheduler not in {"phase", "region-events", "auto"}:
-        raise ValueError("scheduler must be 'phase', 'region-events', or 'auto'")
-    cudagraphs = options.get("cudagraphs", False)
-    if not isinstance(cudagraphs, bool):
-        raise TypeError("cudagraphs must be a boolean")
+    capture_graph = options.get("capture_graph")
+    if capture_graph is not None and not isinstance(capture_graph, bool):
+        raise TypeError("capture_graph must be a boolean or None")
+    raw_autotune = options.get("autotune")
+    autotune = "auto" if raw_autotune is None else raw_autotune
+    if not (isinstance(autotune, bool) or autotune == "auto"):
+        raise ValueError("autotune must be True, False, 'auto', or None")
+    hoist_params = options.get("hoist_params", True)
+    if not isinstance(hoist_params, bool):
+        raise TypeError("hoist_params must be a boolean")
+    for flag_name, default in (
+        ("verify", True),
+        ("allow_generic", True),
+        ("allow_tuned", True),
+        ("table_launch", True),
+        ("require_measured", False),
+    ):
+        flag_val = options.get(flag_name, default)
+        if not isinstance(flag_val, bool):
+            raise TypeError(f"{flag_name} must be a boolean")
     return {
         "mode": mode,
         "fallback": fallback,
-        "cache": options.get("cache", True),
+        "cache": cache,
         "model_name": model_name,
         "dump_dir": dump_dir,
         "compile_kernel": compile_kernel,
-        "scheduler": scheduler,
-        "cudagraphs": cudagraphs,
+        "capture_graph": capture_graph,
+        "autotune": autotune,
+        "hoist_params": hoist_params,
+        "target": options.get("target"),
+        "search_budget": options.get("search_budget"),
+        "verify": options.get("verify", True),
+        "allow_generic": options.get("allow_generic", True),
+        "allow_tuned": options.get("allow_tuned", True),
+        "table_launch": options.get("table_launch", True),
+        "require_measured": options.get("require_measured", False),
     }
-
-
-def _safe_model_name(model_name: str) -> str:
-    safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "__", model_name).strip("._")
-    return safe_name or "model"
 
 
 def _infer_parameter_bindings(
@@ -500,7 +522,14 @@ def _reject_symbolic_shapes(graph: Any) -> None:
             if isinstance(leaf, torch.Tensor) and any(
                 not isinstance(dimension, int) for dimension in leaf.shape
             ):
-                raise ValueError("Symbolic tensor shape is unsupported")
+                raise CompilerError(
+                    CompilerDiagnostic(
+                        "capture",
+                        "Symbolic tensor shape is unsupported",
+                        requirement="static tensor shapes",
+                    ),
+                    safe_for_fallback=True,
+                )
 
 
 def _infer_graph_mode(
@@ -508,15 +537,25 @@ def _infer_graph_mode(
 ) -> str:
     """Infer ``'decode'`` vs. ``'prefill'`` when ``mode`` was not explicitly set.
 
-    Enables ``torch.compile(model, backend='megabake')`` without callers having
-    to construct separate prefill and decode backend instances.
+    Enables ``torch.compile(model, backend='megabake')`` without callers
+    having to construct separate prefill and decode backend instances.
     """
     if explicit_mode in {"prefill", "decode"}:
         return explicit_mode
-    env_mode = os.environ.get("MEGABAKE_MODE")
-    if env_mode in {"prefill", "decode"}:
-        return env_mode
+    int_2d_seq_lens = [
+        int(v.shape[1])
+        for v in example_inputs
+        if isinstance(v, torch.Tensor) and v.ndim == 2 and not v.is_floating_point()
+    ]
+    is_multitoken_prefill = bool(int_2d_seq_lens) and all(s > 1 for s in int_2d_seq_lens)
     for node in graph.graph.nodes:
+        if node.op == "call_method" and str(node.target) in {
+            "copy_",
+            "index_copy_",
+            "index_put_",
+            "scatter_",
+        }:
+            return "prefill" if is_multitoken_prefill else "decode"
         if node.op != "call_function":
             continue
         target = str(node.target)
@@ -524,7 +563,7 @@ def _infer_graph_mode(
         if any(name in target for name in ("index_put", "index_copy", "scatter")) or target.endswith(
             "copy_.default"
         ):
-            return "decode"
+            return "prefill" if is_multitoken_prefill else "decode"
     shapes = [tuple(v.shape) for v in example_inputs if isinstance(v, torch.Tensor)]
     has_single_token = any(len(s) == 2 and s[1] == 1 for s in shapes)
     has_4d_cache = sum(1 for s in shapes if len(s) == 4 and max(s[1], s[2]) > 1) >= 2
@@ -544,17 +583,11 @@ def _prepare_fx_graph(
     output_tree_spec: Any = None,
     model_name: str | None = None,
 ) -> PreparedFX:
+    del model_name
     internals = _torch_internals()
     _reject_symbolic_shapes(graph)
-    dump_directory = (
-        Path(options["dump_dir"]) / _safe_model_name(model_name or options["model_name"])
-        if options["dump_dir"] is not None
-        else None
-    )
-    dump_graph("input", graph, dump_directory, "Initial FX graph received by MegaBake.")
     if not internals.graph_returns_tuple(graph):
         internals.make_graph_return_tuple(graph, example_inputs, lambda value, _: value)
-    dump_graph("normalized", graph, dump_directory, "Normalized FX graph return.")
     context = _make_context(graph, example_inputs, options, input_kinds, parameter_names)
     if contexts is not None:
         contexts.append(context)
@@ -564,75 +597,58 @@ def _prepare_fx_graph(
 
     def pre_grad_callback(pre_grad_graph: Any, inputs: Sequence[Any]) -> Any:
         transformed = internals.run_pre_grad_passes(pre_grad_graph, inputs)
-        dump_graph("pre_grad", transformed, dump_directory)
         context.captures.append(CaptureRecord("pre_grad", "miss", _graph_hash(transformed)))
         return transformed
 
     def prepare_aot_graph(prepared_graph: Any, inputs: Sequence[Any]) -> Callable[..., Any]:
-        dump_graph(
-            "aot",
-            prepared_graph,
-            dump_directory,
-            "AOTAutograd inference FX graph after decomposition.",
-        )
         key = _capture_key(prepared_graph, inputs)
-        cache_state = "disabled"
         if options["cache"]:
             entry = cache.get(key)
-            cache_state = "hit" if entry is not None else "miss"
-            dump_graph(
-                "cache",
-                prepared_graph,
-                dump_directory,
-                f"cache_state={cache_state}\nkey={key}",
-            )
             if entry is not None:
-                dump_graph("prepared", prepared_graph, dump_directory)
                 final_graphs.append(entry.post_grad_graph)
-                dump_graph(
-                    "post_grad",
-                    entry.post_grad_graph,
-                    dump_directory,
-                    "Cache hit; reusing the transformed post-grad FX graph.",
-                )
                 context.record(entry.post_grad_graph, "post_grad", "hit")
                 return entry.fx_forward
         else:
             cache.misses += 1
-            dump_graph(
-                "cache",
-                prepared_graph,
-                dump_directory,
-                "cache_state=disabled",
-            )
 
-        dump_graph("prepared", prepared_graph, dump_directory)
+        from .backends.registry import backend_for_inputs
+
+        target_backend = backend_for_inputs(example_inputs) if example_inputs else None
+        device_ctx = (
+            target_backend.fx_device_context(prepared_graph)
+            if target_backend is not None
+            else nullcontext()
+        )
         context.record(prepared_graph, "prepared", "miss")
         internals.view_to_reshape(prepared_graph)
         fake_mode = internals.fake_tensor_prop(prepared_graph, inputs)
         internals.record_original_output_strides(prepared_graph)
-        with internals.V.set_fake_mode(fake_mode), internals.cuda_device_context(prepared_graph):
+        with internals.V.set_fake_mode(fake_mode), device_ctx:
             internals.recursive_post_grad_passes(prepared_graph, is_inference=True)
+        from .graph import _decompose_var_mean
+
         split_to_slices(prepared_graph)
-        prune_unread_flex_block_mask(prepared_graph)
+        _decompose_var_mean(prepared_graph)
+        if target_backend is not None:
+            target_backend.prepare_fx_graph(prepared_graph, example_inputs)
         eliminate_common_subexpressions(prepared_graph)
         prepared_graph.recompile()
         final_graphs.append(prepared_graph)
-        dump_graph("post_grad", prepared_graph, dump_directory)
         context.record(prepared_graph, "post_grad", "miss")
         fx_forward = internals.make_boxed_func(prepared_graph.forward)
         if options["cache"]:
             cache.put(
                 key,
                 CaptureCacheEntry(
-                    prepared_graph_hash=context.prepared_graph_hash,
                     post_grad_graph=prepared_graph,
                     fx_forward=fx_forward,
                 ),
             )
         return fx_forward
 
-    with torch.no_grad(), internals.inductor_config.patch({"fx_graph_cache": False}):
+    with torch.no_grad(), internals.inductor_config.patch(
+        {"fx_graph_cache": False, "online_softmax": False}
+    ):
         aot_forward = internals.aot_module_simplified(
             graph,
             example_inputs,
@@ -661,11 +677,50 @@ def _prepare_fx_graph(
     )
 
 
-def make_backend(**options: Any) -> Callable[..., Any]:
+def make_backend(
+    mode: str | None = None,
+    *,
+    compile_kernel: bool | None = None,
+    fallback: str | bool = "error",
+    cache: bool = True,
+    autotune: bool | str | None = None,
+    capture_graph: bool | None = None,
+    hoist_params: bool = True,
+    model_name: str = "model",
+    target: Any = None,
+    options: Mapping[str, Any] | None = None,
+    search_budget: Any = None,
+    dump_dir: str | Path | None = None,
+    verify: bool = True,
+    allow_generic: bool = True,
+    allow_tuned: bool = True,
+    table_launch: bool = True,
+    require_measured: bool = False,
+) -> Callable[..., Any]:
     _check_torch_version()
-    explicit_mode = options.get("mode")
-    validated_options = _validate_options(options)
-    cache = CaptureCache()
+    raw_options: dict[str, Any] = {
+        "mode": mode,
+        "compile_kernel": compile_kernel,
+        "fallback": fallback,
+        "cache": cache,
+        "autotune": autotune,
+        "capture_graph": capture_graph,
+        "hoist_params": hoist_params,
+        "model_name": model_name,
+        "target": target,
+        "search_budget": search_budget,
+        "dump_dir": dump_dir,
+        "verify": verify,
+        "allow_generic": allow_generic,
+        "allow_tuned": allow_tuned,
+        "table_launch": table_launch,
+        "require_measured": require_measured,
+    }
+    if options:
+        raw_options.update(options)
+    explicit_mode = raw_options.get("mode")
+    validated_options = _validate_options(raw_options)
+    capture_cache = CaptureCache()
     plan_cache = None
     if validated_options["cache"]:
         from .cache import PlanCache
@@ -683,12 +738,12 @@ def make_backend(**options: Any) -> Callable[..., Any]:
         model_name: str | None = None,
         options_override: Mapping[str, Any] | None = None,
     ) -> PreparedFX:
-        effective_options = validated_options if options_override is None else options_override
+        effective_options = validated_options if options_override is None else dict(options_override)
         return _prepare_fx_graph(
             graph,
             example_inputs,
             effective_options,
-            cache,
+            capture_cache,
             contexts,
             input_kinds=input_kinds,
             parameter_names=parameter_names,
@@ -733,29 +788,13 @@ def make_backend(**options: Any) -> Callable[..., Any]:
             options_override={**merged_options, "mode": inferred_mode},
         )
         original_context = prepared.context
-        from .bodies.catalog import backend_for_inputs, supports_norm_absorption
-        from .prepare import absorb_rms_norms
-
-        # The target the inputs' device compiles for decides whether its GEMM
-        # bodies absorb norms; any target's when it cannot be probed.
-        target = None
-        if _can_auto_compile(example_inputs):
-            try:
-                input_backend = backend_for_inputs(example_inputs)
-                target = input_backend.probe_target(input_backend.input_device(example_inputs))
-            except Exception:  # noqa: BLE001  # absorption falls back to any target's support
-                target = None
-        prepared, _absorbed_norms = absorb_rms_norms(
-            prepared, backend_supported=supports_norm_absorption(target)
-        )
-        hoisted = None
-        if parameter_names:
-            from .hoist import hoist_prepared, hoisting_enabled
-
-            if hoisting_enabled():
-                # Parameter-only work becomes extra parameter inputs (hoist.py).
-                prepared, hoisted = hoist_prepared(prepared)
         original_inputs = tuple(example_inputs)
+        hoisted = None
+        if parameter_names and merged_options["hoist_params"]:
+            from .hoist import hoist_prepared
+
+            # Parameter-only work becomes extra parameter inputs (hoist.py).
+            prepared, hoisted = hoist_prepared(prepared)
 
         def wrap(forward: Callable[..., Any]) -> Callable[..., Any]:
             if hoisted is None:
@@ -765,9 +804,9 @@ def make_backend(**options: Any) -> Callable[..., Any]:
             return WithHoistedParameters(forward, hoisted, original_inputs)
 
         backend.megabake_last_prepared = prepared
-        compile_kernel = merged_options["compile_kernel"]
-        should_compile = compile_kernel is True or (
-            compile_kernel is None and _can_auto_compile(example_inputs)
+        compile_flag = merged_options["compile_kernel"]
+        should_compile = compile_flag is True or (
+            compile_flag is None and _can_auto_compile(example_inputs)
         )
         compiled = None
         if should_compile:
@@ -777,47 +816,66 @@ def make_backend(**options: Any) -> Callable[..., Any]:
             backend.megabake_last_compile_us = None
             backend.megabake_last_trace = None
             backend.megabake_last_callable = None
+            compile_kwargs: dict[str, Any] = {
+                "output_dir": (
+                    Path(merged_options["dump_dir"]) / "generated"
+                    if merged_options["dump_dir"] is not None
+                    else None
+                ),
+                "cache": plan_cache,
+                "autotune": merged_options["autotune"],
+            }
+            if merged_options["target"] is not None:
+                compile_kwargs["target"] = merged_options["target"]
+            if merged_options["search_budget"] is not None:
+                compile_kwargs["search_budget"] = merged_options["search_budget"]
+            for extra_key in (
+                "verify",
+                "allow_generic",
+                "allow_tuned",
+                "table_launch",
+                "require_measured",
+            ):
+                compile_kwargs[extra_key] = merged_options[extra_key]
             try:
-                compiled = compile_post_grad(
-                    prepared,
-                    output_dir=(
-                        Path(merged_options["dump_dir"]) / "generated"
-                        if merged_options["dump_dir"] is not None
-                        else None
-                    ),
-                    scheduler=merged_options["scheduler"],
-                    cache=plan_cache,
-                )
+                compiled = compile_post_grad(prepared, **compile_kwargs)
             except CompilerError as error:
                 if merged_options["fallback"] != "inductor" or not error.safe_for_fallback:
                     raise
                 forward = wrap(compile_inductor_fallback(prepared, str(error)))
+                prepared.context.execution = "inductor_fallback"
+                prepared.context.fallback_reason = str(error)
+                original_context.execution = "inductor_fallback"
+                original_context.fallback_reason = str(error)
                 backend.megabake_last_fallback = forward
                 forward.megabake_contexts = contexts
-                forward.megabake_cache = cache
+                forward.megabake_cache = capture_cache
                 forward.megabake_plan_cache = plan_cache
                 return forward
             forward = compiled
-            prepared.context.requirements["execution"] = "megakernel"
+            prepared.context.execution = "megakernel"
+            original_context.execution = "megakernel"
             backend.megabake_last_fallback = None
         else:
             forward = prepared.forward
             backend.megabake_last_fallback = None
         forward = wrap(forward)
-        use_cudagraphs = (
-            merged_options["cudagraphs"] or os.environ.get("MEGABAKE_CUDAGRAPHS") == "1"
-        )
-        if compiled is not None and use_cudagraphs:
-            forward = backend_for_inputs(original_inputs).wrap_cudagraphs(
-                forward,
-                compiled,
-                graph,
-                original_context,
-                original_inputs,
-                compiled.megabake_compiled,
-            )
+        use_capture_graph = bool(merged_options["capture_graph"])
+        if compiled is not None and use_capture_graph:
+            from .backends.registry import backend_for_inputs
+
+            target_backend = backend_for_inputs(original_inputs)
+            if target_backend is not None:
+                forward = target_backend.wrap_execution(
+                    forward,
+                    compiled,
+                    graph,
+                    original_context,
+                    original_inputs,
+                    compiled.megabake_compiled,
+                )
         forward.megabake_contexts = contexts
-        forward.megabake_cache = cache
+        forward.megabake_cache = capture_cache
         forward.megabake_plan_cache = plan_cache
         if compiled is not None:
             backend.megabake_last_compiled = compiled.megabake_compiled
@@ -826,7 +884,7 @@ def make_backend(**options: Any) -> Callable[..., Any]:
             backend.megabake_last_callable = forward
         return forward
 
-    backend.megabake_cache = cache
+    backend.megabake_cache = capture_cache
     backend.megabake_plan_cache = plan_cache
     backend.megabake_contexts = contexts
     backend.megabake_options = MappingProxyType(validated_options)
@@ -837,18 +895,6 @@ def make_backend(**options: Any) -> Callable[..., Any]:
 
 _DEFAULT_BACKEND: Callable[..., Any] | None = None
 _DYNAMO_REGISTERED = False
-_ALLOWED_BACKEND_OPTIONS = frozenset(
-    {
-        "mode",
-        "fallback",
-        "cache",
-        "model_name",
-        "dump_dir",
-        "compile_kernel",
-        "scheduler",
-        "cudagraphs",
-    }
-)
 
 
 def default_backend(
@@ -862,14 +908,12 @@ def default_backend(
 
     Shares one persistent ``CaptureCache`` and ``PlanCache`` across compilations,
     auto-infers ``prefill`` vs. ``decode`` when ``options['mode']`` is omitted, and
-    translates ``torch.compile(..., mode='max-autotune' | 'reduce-overhead')``
-    CUDA-graph flags into ``cudagraph_trees`` wrapping while ignoring Inductor-only
-    tuning keys so callers can swap ``backend='inductor'`` and ``backend='megabake'``
-    without changing compile arguments.
+    delegates target-specific compile option translation (such as device-graph
+    capture and autotuning presets) to ``TargetBackend.parse_compile_options``.
     """
     global _DEFAULT_BACKEND
     if _DEFAULT_BACKEND is None:
-        _DEFAULT_BACKEND = make_backend(scheduler="phase")
+        _DEFAULT_BACKEND = make_backend()
     raw_options = dict(options or {})
     # torch.compile(..., mode=...) reaches a custom backend as a ``mode`` kwarg.
     # It names an Inductor preset, not MegaBake's prefill/decode mode.
@@ -879,14 +923,19 @@ def default_backend(
 
         for key, value in list_mode_options(compile_mode).items():
             raw_options.setdefault(key, value)
-    if raw_options.pop("triton.cudagraphs", False):
-        raw_options.setdefault("cudagraphs", True)
+    from .backends.registry import backend_for_inputs
+
+    target_backend = backend_for_inputs(example_inputs) if example_inputs else None
+    if target_backend is not None:
+        raw_options = dict(target_backend.parse_compile_options(raw_options))
+    if raw_options.pop("max_autotune", False) or raw_options.pop("coordinate_descent_tuning", False):
+        raw_options.setdefault("autotune", True)
     filtered = {k: v for k, v in raw_options.items() if k in _ALLOWED_BACKEND_OPTIONS}
     return _DEFAULT_BACKEND(graph, example_inputs, options=filtered, **kwargs)
 
 
 def register_dynamo_backend(name: str = "megabake") -> None:
-    """Idempotently register ``name`` with ``torch._dynamo``."""
+    """Idempotently register ``name`` with ``torch._dynamo`` without importing any target backend."""
     global _DYNAMO_REGISTERED
     if _DYNAMO_REGISTERED and name == "megabake":
         return
@@ -897,10 +946,11 @@ def register_dynamo_backend(name: str = "megabake") -> None:
 
 
 def _can_auto_compile(example_inputs: Sequence[Any]) -> bool:
-    """Whether a target backend generates kernels for the inputs' device."""
-    from .bodies.catalog import can_auto_compile
+    """Whether a registered target backend generates kernels for the inputs' device."""
+    from .backends.registry import backend_for_inputs
 
-    return can_auto_compile(example_inputs)
+    target_backend = backend_for_inputs(example_inputs)
+    return target_backend is not None and target_backend.can_auto_compile(example_inputs)
 
 
 def prepare_fx_graph(
@@ -920,7 +970,7 @@ def prepare_fx_graph(
         backend = make_backend(**options)
     prepare = getattr(backend, "megabake_prepare", None)
     if prepare is None:
-        raise TypeError("backend must be created by megabake.make_backend")
+        raise TypeError("backend must be created by make_backend")
     return prepare(
         graph,
         example_inputs,
@@ -929,3 +979,21 @@ def prepare_fx_graph(
         output_tree_spec=output_tree_spec,
         model_name=model_name,
     )
+
+
+__all__ = [
+    "PINNED_TORCH",
+    "CaptureCache",
+    "CaptureCacheEntry",
+    "CaptureContext",
+    "CaptureRecord",
+    "PreparedFX",
+    "TensorInputSpec",
+    "default_backend",
+    "eliminate_common_subexpressions",
+    "make_backend",
+    "prepare_fx_graph",
+    "register_dynamo_backend",
+    "split_to_slices",
+    "torch_version",
+]

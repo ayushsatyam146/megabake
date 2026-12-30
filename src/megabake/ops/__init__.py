@@ -2,17 +2,11 @@
 
 Each module owns one family: its typed descriptor, which device bodies read
 instead of re-deriving the computation from the graph, and how regions
-recognize it in the lowered graph. Every family is recognized in the
-captured post-grad FX graph; none is declared by the model.
-
-A computation earns a family when a generic body cannot make it fast and its
-variants fit in a descriptor's fields; everything else stays per-op regions
-and elementwise chains.
+recognize it in the canonicalized lowered graph.
 """
 
 from .attention import (
     FLEX_NUMERICS,
-    HF_EAGER_NUMERICS,
     SDPA_NUMERICS,
     Attention,
     CacheEffects,
@@ -20,21 +14,24 @@ from .attention import (
     Mask,
     NumericalPolicy,
     Prologue,
+    PrologueStage,
 )
 from .elementwise import ScalarChain
 from .flex_mod import RAW_SCORE
 from .gemm import GemmEpilogue, ViewPlusGemm
-from .norm import RMSNorm, Rstd
-from .prologue import ReductionPrologue
+from .norm import RMSNorm
 from .rope import Rope
+from .tile_block_builder import TileBlock
 
-# The descriptor a region or fusion candidate carries, if any.
-Semantics = Attention | GemmEpilogue | ReductionPrologue | RMSNorm | Rstd | Rope | ScalarChain | ViewPlusGemm
+# The typed semantic descriptor a region or fusion candidate carries, if any.
+Semantics = (
+    Attention | GemmEpilogue | RMSNorm | Rope | ScalarChain | TileBlock | ViewPlusGemm
+)
 
 __all__ = [
     "FLEX_NUMERICS",
-    "HF_EAGER_NUMERICS",
     "RAW_SCORE",
+    "SDPA_NUMERICS",
     "Attention",
     "CacheEffects",
     "GemmEpilogue",
@@ -42,12 +39,11 @@ __all__ = [
     "Mask",
     "NumericalPolicy",
     "Prologue",
+    "PrologueStage",
     "RMSNorm",
-    "Rstd",
     "Rope",
-    "ReductionPrologue",
-    "SDPA_NUMERICS",
     "ScalarChain",
     "Semantics",
+    "TileBlock",
     "ViewPlusGemm",
 ]

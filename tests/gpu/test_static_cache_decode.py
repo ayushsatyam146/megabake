@@ -35,14 +35,6 @@ STEPS = 3
 SHAPES = {"registers": (40, 20), "staged": (320, 264)}
 
 
-@pytest.fixture(autouse=True)
-def table_launch(monkeypatch):
-    from megabake import compiler
-
-    # The absorbed attention runs the table launch's split-context body.
-    monkeypatch.setattr(compiler, "_TABLE_LAUNCH_OPS", 0)
-
-
 def _model(attention: str, capacity: int) -> torch.nn.Module:
     from transformers import LlamaConfig, LlamaForCausalLM
 
@@ -112,7 +104,7 @@ def _step_inputs(cache, position: int) -> dict:
 @pytest.mark.parametrize("shape", list(SHAPES))
 def test_static_cache_decode_absorbs_scatters_and_rope(shape, attention, ragged):
     from megabake import make_backend
-    from megabake.bodies.cuda.sm90.attention import (
+    from megabake.backends.cuda.bodies.attention.common import (
         ATTENTION_STAGING_SYMBOL,
         DECODE_STAGED_KEYS,
         DECODE_STAGED_MIN,
@@ -127,7 +119,7 @@ def test_static_cache_decode_absorbs_scatters_and_rope(shape, attention, ragged)
     reference_cache = _filled_cache(model.inner, counters, capacity)
     cache = _filled_cache(model.inner, counters, capacity)
     torch._dynamo.reset()
-    backend = make_backend(mode="decode", compile_kernel=True, cache=False, scheduler="phase")
+    backend = make_backend(mode="decode", compile_kernel=True, cache=False)
     compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
     with torch.no_grad():
         for step in range(STEPS):
@@ -150,7 +142,11 @@ def test_static_cache_decode_absorbs_scatters_and_rope(shape, attention, ragged)
     assert not [phase.region_id for phase in phases if phase.region_id.endswith(":rope")]
     # FlashAttention serves SDPA's and flex_attention's numerics; HF eager's
     # BF16 scores stay on the attention provider.
-    expected_provider = "flash_decode" if attention in {"sdpa", "flex_attention"} else "attention"
+    expected_provider = (
+        "flash_decode"
+        if attention in {"sdpa", "flex_attention"} and shape == "staged"
+        else "attention"
+    )
     attention_phases = [phase for phase in phases if phase.body.provider == expected_provider]
     assert len(attention_phases) == LAYERS
     assert not [
@@ -174,7 +170,7 @@ def test_static_cache_decode_absorbs_scatters_and_rope(shape, attention, ragged)
         assert {scatter.target_value_id for scatter in scatters} <= set(selected.inputs)
     # The argmax over the 8,192-entry row runs on several CTAs.
     source = compiled_kernel.generated.source
-    assert "bits_to_f32(low_i32)" in source
+    assert "split_arrive_is_last(" in source and "f32_to_bits(" in source
     # The kernel lends the staged body enough shared memory exactly when the
     # cache is long enough to stage (head_dim 64: a stage is 64 rows of 128 B).
     lent = re.search(rf"^{ATTENTION_STAGING_SYMBOL} = (\d+)$", source, re.MULTILINE)
@@ -184,7 +180,7 @@ def test_static_cache_decode_absorbs_scatters_and_rope(shape, attention, ragged)
         assert ".prepare(dynamic_addresses)" in source
         assert "phase_descriptors(" in source
     else:
-        assert (stages >= DECODE_STAGED_MIN and "cp_async_16(" in source) == (shape == "staged")
+        assert (stages >= DECODE_STAGED_MIN and "mma_16816(" in source) == (shape == "staged")
 
 
 # Measured on an H200: logits within 0.02 of eager Hugging Face and written
@@ -192,3 +188,45 @@ def test_static_cache_decode_absorbs_scatters_and_rope(shape, attention, ragged)
 # the ragged layer's row at layer 0's slot instead moves the logits by 0.48.
 LOGIT_ATOL = 0.0625
 CACHE_ATOL = 0.0625
+
+
+def test_direct_cudagraph_zero_copy_ring_wraparound():
+    """Direct CUDAGraph replay patches the 64-slot pinned dynamic-address ring
+    in-place across >64 calls with distinct caller pointers (no DtoD copy) and
+    falls back cleanly when a caller passes a non-contiguous input tensor."""
+    import megabake
+    from megabake.backends.cuda.runtime.state import DYNAMIC_ADDRESS_RING
+
+    class _AddScale(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(
+                torch.randn(1024, 1024, device="cuda", dtype=torch.bfloat16) / 32.0
+            )
+
+        def forward(self, x, bias):
+            return (x @ self.weight.t()) + bias
+
+    torch.manual_seed(7)
+    model = _AddScale().eval()
+    torch._dynamo.reset()
+    backend = megabake.make_backend(
+        compile_kernel=True,
+        cache=False,
+        mode="decode",
+        capture_graph=True,
+    )
+    compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
+    # Run > DYNAMIC_ADDRESS_RING calls with fresh allocations every step so
+    # ring wrap-around, per-slot CUDA event guards, and keepalives are tested.
+    with torch.no_grad():
+        for step in range(DYNAMIC_ADDRESS_RING + 12):
+            x = torch.randn(1, 1024, device="cuda", dtype=torch.bfloat16)
+            bias = torch.randn(1, 1024, device="cuda", dtype=torch.bfloat16)
+            if step == DYNAMIC_ADDRESS_RING + 5:
+                # Non-contiguous view triggers the copy-buffer fallback cleanly.
+                x = torch.randn(2, 1024, device="cuda", dtype=torch.bfloat16).t()[::1, :1].t()
+            actual = compiled(x, bias)
+            expected = model(x, bias)
+            assert torch.allclose(actual, expected, atol=0.0625, rtol=0.05), f"step {step}"
+

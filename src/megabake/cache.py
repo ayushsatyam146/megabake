@@ -1,8 +1,8 @@
+"""Thread-safe single-flight plan cache and canonical SHA-256 plan keying."""
+
 from __future__ import annotations
 
 import hashlib
-import os
-import json
 import platform
 import threading
 from collections.abc import Callable, Mapping, Sequence
@@ -12,9 +12,9 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
-from .graph import ComputeGraph
+from .backends.registry import backend_for_target
+from .graph import ComputeGraph, Op
 from .plan import BodySelectionPlan, KernelPlan
-from .runtime import PHASE_TIMER_SLOTS, stall_inject_phase, stall_timeout_ns
 
 if TYPE_CHECKING:
     from .frontend import CaptureContext
@@ -42,70 +42,89 @@ class PlanCache:
 
     def __post_init__(self) -> None:
         self._lock = threading.Lock()
+        self._inflight: dict[str, threading.Event] = {}
 
     def get_or_compile(self, key: str, compiler: Callable[[], Any]) -> PlanCacheResult:
-        with self._lock:
-            entry = self.entries.get(key)
-            if entry is not None:
-                self.hits += 1
-                return PlanCacheResult(entry.compiled, True, entry.diagnostics)
-            self.misses += 1
+        while True:
+            with self._lock:
+                entry = self.entries.get(key)
+                if entry is not None:
+                    self.hits += 1
+                    return PlanCacheResult(entry.compiled, True, entry.diagnostics)
+                event = self._inflight.get(key)
+                if event is None:
+                    event = threading.Event()
+                    self._inflight[key] = event
+                    self.misses += 1
+                    break
+            event.wait()
+        try:
             compiled = compiler()
             diagnostics = _diagnostics(compiled)
             entry = PlanCacheEntry(key, compiled, diagnostics)
-            self.entries[key] = entry
+            with self._lock:
+                self.entries[key] = entry
+                self._inflight.pop(key, None)
             return PlanCacheResult(compiled, False, diagnostics)
+        except BaseException:
+            with self._lock:
+                self._inflight.pop(key, None)
+            raise
+        finally:
+            event.set()
 
 
 def make_plan_key(
     plan: KernelPlan | BodySelectionPlan,
     context: CaptureContext,
     *,
-    scheduler: str = "phase",
     toolchain: Mapping[str, str] | None = None,
     body_revisions: Sequence[tuple[str, str, str]] | None = None,
     device: str | None = None,
+    kv_valid_length: int | None = None,
+    autotune: bool = False,
+    search_budget: tuple[int, int] | None = None,
+    policy: Any = None,
 ) -> str:
+    policy_data = (
+        {
+            "table_launch": getattr(policy, "table_launch", True),
+            "allow_generic": getattr(policy, "allow_generic", True),
+            "allow_tuned": getattr(policy, "allow_tuned", True),
+            "numerical_policy": getattr(policy, "numerical_policy", None),
+            "require_measured": getattr(policy, "require_measured", False),
+            "autotuned_variants": getattr(policy, "autotuned_variants", ()),
+        }
+        if policy is not None
+        else None
+    )
     payload = {
         "plan": _plan_data(plan, body_revisions),
         "context": _context_data(context),
-        "scheduler": scheduler,
         "toolchain": dict(toolchain or {}) or _toolchain_versions(),
-        # Timed kernels write stamps past the barrier state of an untimed buffer.
-        "phase_timer_slots": PHASE_TIMER_SLOTS,
-        # Stall checks (X0.3) are compiled in or out when the kernel is generated.
-        "stall_timeout_ns": stall_timeout_ns(),
-        "stall_inject": stall_inject_phase(),
-        # The device tree's digest: the planner's choices follow its numbers.
         "device": device,
-        "counted_batch": os.environ.get("MEGABAKE_COUNTED_BATCH", "1"),
-        # Counted GEMMs change the schedule's barriers.
-        "counted_gemm": os.environ.get("MEGABAKE_COUNTED_GEMM", "1"),
-        # Counted GEMVs drop the barriers before o and down projections.
-        "counted_gemv": os.environ.get("MEGABAKE_COUNTED_GEMV", "1"),
-        # Generation-time knobs and toolchain of the target's backend.
+        "kv_valid_length": kv_valid_length,
+        "autotune": autotune,
+        "search_budget": search_budget,
+        "policy": policy_data,
         "backend": _backend_data(plan),
     }
-    encoded = json.dumps(
-        _canonical(payload), sort_keys=True, separators=(",", ":"), allow_nan=False
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
+    hasher = hashlib.sha256()
+    _hash_value(hasher, payload)
+    return hasher.hexdigest()
 
 
 def _context_data(context: CaptureContext) -> dict[str, Any]:
-    requirements = {key: value for key, value in context.requirements.items() if key != "execution"}
     return {
         "mode": context.mode,
-        "fallback": context.fallback,
         "input_order": context.input_order,
         "input_specs": context.input_specs,
         "input_kinds": context.input_kinds,
         "parameter_names": context.parameter_names,
         "output_structure": context.output_structure,
         "output_count": context.output_count,
-        "num_model_outputs": context.num_model_outputs,
         "prepared_graph_hash": context.prepared_graph_hash,
-        "requirements": requirements,
+        "hoisted_inputs": getattr(context, "hoisted_inputs", ()),
     }
 
 
@@ -120,6 +139,7 @@ def _plan_data(
     return {
         "graph": graph,
         "target": selection.target,
+        "target_options": getattr(selection, "target_options", None),
         "body_revisions": tuple(body_revisions or ())
         or tuple(
             (
@@ -140,10 +160,8 @@ def _toolchain_versions() -> dict[str, str]:
 
 
 def _backend_data(plan: KernelPlan | BodySelectionPlan) -> Any:
-    from .bodies.catalog import cache_key_data
-
     selection = plan.selection if isinstance(plan, KernelPlan) else plan
-    return dict(cache_key_data(selection.target))
+    return dict(backend_for_target(selection.target).cache_key_data(selection.target))
 
 
 def _diagnostics(compiled: Any) -> Mapping[str, Any]:
@@ -152,51 +170,97 @@ def _diagnostics(compiled: Any) -> Mapping[str, Any]:
     if callable(report):
         try:
             return report()
-        except Exception:  # noqa: BLE001  # Preserve the diagnostic/fallback boundary for arbitrary backend failures.
+        except Exception:  # noqa: BLE001  # Preserve diagnostic/fallback boundary.
             return {}
     return {}
 
 
-def _canonical(value: Any) -> Any:
-    if isinstance(value, ComputeGraph):
-        excluded = {
-            "output_reconstruction",
-            "output_tree_spec",
-            "runtime_context",
-            "source_nodes",
-        }
-        return {
-            field.name: _canonical(getattr(value, field.name))
-            for field in fields(value)
-            if field.name not in excluded
-        }
-    if is_dataclass(value) and not isinstance(value, type):
-        return {
-            "__dataclass__": type(value).__qualname__,
-            **{field.name: _canonical(getattr(value, field.name)) for field in fields(value)},
-        }
-    if isinstance(value, Mapping):
-        items = [(_canonical(key), _canonical(item)) for key, item in value.items()]
-        return {"__map__": sorted(items, key=lambda item: repr(item[0]))}
-    if isinstance(value, (set, frozenset)):
-        return {"__set__": sorted(_canonical(item) for item in value)}
-    if isinstance(value, (tuple, list)):
-        return [_canonical(item) for item in value]
-    if isinstance(value, torch.Tensor):
-        return {
-            "__tensor__": str(value.dtype),
-            "shape": tuple(value.shape),
-            "strides": tuple(value.stride()),
-            "device": str(value.device),
-        }
-    if isinstance(value, (str, bool, int)) or value is None:
-        return value
+_EXCLUDED_GRAPH_FIELDS = frozenset(
+    {"output_reconstruction", "output_tree_spec", "runtime_context", "source_nodes"}
+)
+_EXCLUDED_OP_FIELDS = frozenset({"source_location"})
+
+
+def _hash_value(hasher: Any, value: Any) -> None:
+    """Stream canonical tagged representation directly into ``hasher``."""
+    if value is None:
+        hasher.update(b"N;")
+        return
+    if isinstance(value, bool):
+        hasher.update(b"B1;" if value else b"B0;")
+        return
+    if isinstance(value, int):
+        hasher.update(f"I{value};".encode())
+        return
     if isinstance(value, float):
-        return value if value == value and abs(value) != float("inf") else str(value)  # noqa: PLR0124  # Self-comparison intentionally detects NaN.
+        if value != value or abs(value) == float("inf"):  # noqa: PLR0124
+            hasher.update(f"FS{value};".encode())
+        else:
+            hasher.update(f"F{value!r};".encode())
+        return
+    if isinstance(value, str):
+        raw = value.encode("utf-8")
+        hasher.update(f"S{len(raw)}:".encode())
+        hasher.update(raw)
+        hasher.update(b";")
+        return
+    if isinstance(value, ComputeGraph):
+        hasher.update(b"G{")
+        for f in fields(value):
+            if f.name in _EXCLUDED_GRAPH_FIELDS:
+                continue
+            hasher.update(f.name.encode("utf-8"))
+            hasher.update(b"=")
+            _hash_value(hasher, getattr(value, f.name))
+        hasher.update(b"}")
+        return
+    if is_dataclass(value) and not isinstance(value, type):
+        excluded = _EXCLUDED_OP_FIELDS if isinstance(value, Op) else ()
+        hasher.update(b"D")
+        hasher.update(type(value).__qualname__.encode("utf-8"))
+        hasher.update(b"{")
+        for f in fields(value):
+            if f.name in excluded:
+                continue
+            hasher.update(f.name.encode("utf-8"))
+            hasher.update(b"=")
+            _hash_value(hasher, getattr(value, f.name))
+        hasher.update(b"}")
+        return
+    if isinstance(value, Mapping):
+        hasher.update(b"M{")
+        for key in sorted(value.keys(), key=repr):
+            _hash_value(hasher, key)
+            hasher.update(b":")
+            _hash_value(hasher, value[key])
+        hasher.update(b"}")
+        return
+    if isinstance(value, (set, frozenset)):
+        hasher.update(b"E{")
+        digests = []
+        for item in value:
+            sub = hashlib.sha256()
+            _hash_value(sub, item)
+            digests.append(sub.digest())
+        for digest in sorted(digests):
+            hasher.update(digest)
+        hasher.update(b"}")
+        return
+    if isinstance(value, (tuple, list)):
+        hasher.update(b"L[")
+        for item in value:
+            _hash_value(hasher, item)
+        hasher.update(b"]")
+        return
+    if isinstance(value, torch.Tensor):
+        hasher.update(
+            f"T:{value.dtype}:{tuple(value.shape)}:{tuple(value.stride())}:{value.device};".encode()
+        )
+        return
     if isinstance(value, (type, Callable)):
-        return {
-            "__callable__": type(value).__qualname__,
-            "module": getattr(value, "__module__", None),
-            "name": getattr(value, "__qualname__", None),
-        }
-    return {"__object__": type(value).__qualname__, "repr": repr(value)}
+        hasher.update(
+            f"C:{type(value).__qualname__}:{getattr(value, '__module__', None)}:"
+            f"{getattr(value, '__qualname__', None)};".encode()
+        )
+        return
+    hasher.update(f"O:{type(value).__qualname__}:{value!r};".encode())
